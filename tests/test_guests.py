@@ -86,7 +86,7 @@ def test_proxy_zones_resolve_internal_names_only(facts):
 
 @pytest.mark.parametrize("cls", ["mid", "large-torrents"])
 def test_each_zone_asks_for_names_at_its_own_leg_only(facts, cls):
-    # dnsmasq's bind-interfaces does not check where an IPv4 query arrived: a
+    # dnsmasq, binding addresses, does not check where an IPv4 query arrived: a
     # guest with internal names only asking the forwarding instance at
     # another zone's address got every name outside.
     if cls == "large-torrents":

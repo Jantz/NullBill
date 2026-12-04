@@ -54,3 +54,11 @@ PY
   cmp -s "$broken" "/ansible/roles/router/tests/files$broken" || fail "the working $broken was kept"
 done
 pass "a broken ruleset or dnsmasq file is refused and the working one stays"
+
+# The container's one card is none of the legs' cards: with the check on,
+# nothing is placed and the run names a leg.
+if ansible-playbook -i localhost, -c local -e router_manage_services=false -e router_check_legs=true -e @/tmp/vars.json /ansible/router.yml >/tmp/legs.log 2>&1; then
+  fail "settings for legs without a network card were placed"
+fi
+grep -q "The router VM has no network card for nb-" /tmp/legs.log || fail "the leg check failed for another reason: $(tail -5 /tmp/legs.log)"
+pass "settings for a leg whose card the VM lacks are refused"

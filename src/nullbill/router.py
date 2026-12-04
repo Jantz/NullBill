@@ -33,10 +33,14 @@ def _links(plan: dict, model: dict) -> dict[str, str]:
 
 
 def _interfaces(plan: dict) -> str:
+    # Each leg is allow-hotplug: udev brings it up in a unit of its own when
+    # its card appears. As `auto`, one leg without a card failed
+    # networking.service, whose end took the uplink's DHCP client with it;
+    # a day later the lease ran out and the router had no way out.
     out = [HEADER, "auto lo\niface lo inet loopback\n\n", f"auto {UPLINK}\niface {UPLINK} inet dhcp\n"]
     for zone, z in plan["zones"].items():
         prefix = z["subnet"].split("/")[1]
-        out.append(f"\nauto {_iface(zone)}\niface {_iface(zone)} inet static\n    address {z['gateway']}/{prefix}\n")
+        out.append(f"\nallow-hotplug {_iface(zone)}\niface {_iface(zone)} inet static\n    address {z['gateway']}/{prefix}\n")
     return "".join(out)
 
 
@@ -61,7 +65,7 @@ def _nftables(plan: dict, model: dict) -> str:
         lines.append(f"        iifname {{ {pools} }} udp dport 67 accept # DHCP for pool clones\n")
     for flow in flows:
         if flow.dest == "router" and flow.ref == ZONES:
-            # Each zone asks its own leg only. dnsmasq's bind-interfaces does
+            # Each zone asks its own leg only. dnsmasq, binding addresses, does
             # not check where an IPv4 query arrived, so a guest of a zone with
             # internal names only could otherwise ask the forwarding instance
             # at another zone's address and reach any name outside.
@@ -128,8 +132,11 @@ def _nftables(plan: dict, model: dict) -> str:
 
 def _dnsmasq(plan: dict, model: dict, zones: list[str], external: bool) -> str:
     domain = model["network"]["domain"]
-    # except-interface=lo: both instances would otherwise claim 127.0.0.1:53.
-    lines = [HEADER, "bind-interfaces\nexcept-interface=lo\n", "domain-needed\nbogus-priv\n", f"local=/{domain}/\ndomain={domain}\n"]
+    # bind-dynamic binds each leg's address as it appears: bind-interfaces
+    # refuses to start while one named leg is missing, and with it went the
+    # names of every zone the instance serves. except-interface=lo: both
+    # instances would otherwise claim 127.0.0.1:53.
+    lines = [HEADER, "bind-dynamic\nexcept-interface=lo\n", "domain-needed\nbogus-priv\n", f"local=/{domain}/\ndomain={domain}\n"]
     lines += [f"interface={_iface(z)}\n" for z in zones]
     if not external:
         lines.append("# Internal names only: nothing here forwards upstream.\nno-resolv\n")

@@ -5,22 +5,22 @@ iface lo inet loopback
 auto nb-uplink
 iface nb-uplink inet dhcp
 
-auto nb-mgmt
+allow-hotplug nb-mgmt
 iface nb-mgmt inet static
     address 10.42.1.1/24
 
-auto nb-services
+allow-hotplug nb-services
 iface nb-services inet static
     address 10.42.2.1/24
 
-auto nb-build
+allow-hotplug nb-build
 iface nb-build inet static
     address 10.42.3.1/24
 
-auto nb-access
+allow-hotplug nb-access
 iface nb-access inet static
     address 10.42.6.1/24
 
-auto nb-media
+allow-hotplug nb-media
 iface nb-media inet static
     address 10.42.7.1/24

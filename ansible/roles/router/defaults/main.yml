@@ -2,3 +2,6 @@
 # apply passes them. The role places them and starts what they describe.
 router_files: {}
 router_manage_services: true
+# Refuse settings for a leg whose network card the VM lacks. The role's
+# container check, which has no such cards, turns it off.
+router_check_legs: "{{ router_manage_services }}"

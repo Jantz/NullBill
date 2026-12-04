@@ -52,6 +52,29 @@
   loop: [systemd-networkd.socket, systemd-networkd.service, systemd-networkd-wait-online.service]
   when: router_manage_services | bool
 
+# Each leg's .link file names a card by its MAC. Settings for a leg whose
+# card the VM lacks (a run of one stage after a zone was added, before
+# OpenTofu gave the router the card) stop here: a leg without its card
+# stays down, and its zone with it.
+- name: A network card for every leg
+  ansible.builtin.assert:
+    that: router_leg_mac in router_macs
+    fail_msg: >-
+      The router VM has no network card for {{ router_leg }} ({{ router_leg_mac }}).
+      Run setup in full: its OpenTofu stage gives the router a card for every zone
+      before this stage names it.
+    quiet: true
+  when: router_check_legs | bool
+  loop: "{{ router_files | dict2items | selectattr('key', 'match', '^/etc/systemd/network/.*[.]link$') | list }}"
+  loop_control:
+    label: "{{ router_leg }}"
+  vars:
+    router_leg: "{{ item.value | regex_search('(?m)^Name=(\\S+)', '\\1') | first }}"
+    router_leg_mac: "{{ item.value | regex_search('(?m)^MACAddress=(\\S+)', '\\1') | first | lower }}"
+    router_macs: >-
+      {{ ansible_facts.interfaces | map('regex_replace', '[-.:]', '_') | map('extract', ansible_facts)
+         | map(attribute='macaddress', default='') | map('lower') | list }}
+
 - name: Directories for the rendered files
   ansible.builtin.file:
     path: "{{ item }}"
