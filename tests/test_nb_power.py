@@ -32,11 +32,22 @@ if args[0] == "list":
             print(f"{vmid} {g['state']} {g['name']}")
         else:
             print(f"{vmid} {g['name']} {g['state']} {g.get('mem', 2048)} 32.00 {4000 if g['state'] == 'running' else 0}")
+elif args[0] == "guest":
+    g = world["guests"][args[2]]
+    if args[1] == "cmd":
+        g["pings"] = g.get("pings", 0) + 1
+        rc = 0 if g["state"] == "running" and g["pings"] > g.get("boot_pings", 0) else 255
+    elif args[1] == "exec":
+        rc = 0 if g.get("pings", 0) > g.get("boot_pings", 0) else 255
 else:
     g = world["guests"].get(args[1])
     if g is None or g["kind"] != kind:
         print(f"Configuration file 'nodes/pve/{args[1]}.conf' does not exist", file=sys.stderr)
         rc = 2
+    elif args[0] == "config":
+        print(f"name: {g['name']}")
+        if g.get("agent"):
+            print(f"agent: {g['agent']}")
     elif args[0] == "start":
         if g.get("start_fails"):
             print("start failed: out of memory", file=sys.stderr)
@@ -166,7 +177,7 @@ class Host:
     def running(self):
         return sorted(g["name"] for g in self.guests().values() if g["state"] == "running" and g["name"] != "step-ca")
 
-    def run(self, *args, check=True):
+    def run(self, *args, check=True, more=None):
         env = os.environ | {
             "PATH": f"{self.dir / 'bin'}:{os.environ['PATH']}",
             "PYTHONPATH": str(self.dir / "site"),
@@ -178,7 +189,7 @@ class Host:
             "NB_CGROUP_ROOT": str(self.dir / "cgroup"),
             "NB_MEMINFO": str(self.dir / "meminfo"),
         }
-        done = subprocess.run([sys.executable, str(SCRIPT), *args], env=env, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(SCRIPT), *args], env=env | (more or {}), capture_output=True, text=True)
         if check:
             assert done.returncode == 0, done.stdout + done.stderr
         return done
@@ -597,3 +608,33 @@ def test_a_started_guest_catches_up_on_updates_but_not_under_a_setup_run(host):
     # Setup's own apt tasks must not wait behind apt's timers.
     host.run("ensure", "inference")
     assert ["pct", "exec", "2020", "--", *kick] not in host.read()["calls"]
+
+
+def test_a_started_vm_is_waited_for_until_its_guest_agent_answers(tmp_path):
+    """apply's SSH to a VM 8 s after nb-power started it got exit 255: a VM
+    with the guest agent on is now up before start returns; one without it
+    (Windows) is not waited for."""
+    host = Host(tmp_path)
+    host.change(2022, agent="1,fstrim_cloned_disks=1", boot_pings=2)
+    host.run("start", "windows-dev")
+    calls = host.read()["calls"]
+    pings = [c for c in calls if c[:2] == ["qm", "guest"] and c[2] == "cmd"]
+    assert len(pings) == 3
+    waited = [c for c in calls if c[:3] == ["qm", "guest", "exec"]]
+    assert waited and waited[0][-3:] == ["systemctl", "is-system-running", "--wait"]
+    assert calls.index(pings[-1]) < calls.index(waited[0])
+
+    (tmp_path / "no-agent").mkdir()
+    host = Host(tmp_path / "no-agent")
+    host.run("start", "windows-dev")
+    assert not [c for c in host.read()["calls"] if c[:2] == ["qm", "guest"]]
+
+
+def test_a_vm_whose_agent_never_answers_is_left_to_the_caller(tmp_path):
+    host = Host(tmp_path)
+    host.change(2022, agent="1", boot_pings=10**6)
+    done = host.run("start", "windows-dev", check=False, more={"NB_VM_BOOT_S": "3"})
+    assert done.returncode == 0, done.stderr
+    calls = host.read()["calls"]
+    assert [c for c in calls if c[:3] == ["qm", "guest", "cmd"]]
+    assert not [c for c in calls if c[:3] == ["qm", "guest", "exec"]]

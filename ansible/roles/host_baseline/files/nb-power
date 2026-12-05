@@ -225,11 +225,38 @@ def event(state: dict, group: str, what: str, why: str = "") -> None:
     syslog.syslog(f"{group}: {what}{f' ({why})' if why else ''}")
 
 
+# A started VM's boot, as its guest agent answers: an SSH call 8 s after
+# qm start got exit 255. A VM without the agent on (Windows) is left to
+# boot by itself, and one whose agent never answers is left to the caller.
+VM_BOOT_S = int(os.environ.get("NB_VM_BOOT_S", "180"))
+AGENT_POLL_S = 2
+
+
+def agent_on(vmid: str) -> bool:
+    rc, out, _ = sh(["qm", "config", vmid])
+    return rc == 0 and any(
+        line.startswith("agent:") and line.split(":", 1)[1].strip().split(",")[0] in ("1", "enabled=1") for line in out.splitlines()
+    )
+
+
 def wait_ready(guest: dict) -> None:
-    """Until a started container has booted, so what comes next finds its
-    network and services up. A VM is left to boot by itself."""
+    """Until a started guest has booted, so what comes next finds its
+    network and services up: a container's systemd, a VM's guest agent and
+    then its systemd through the agent (SELinux may refuse that; the agent
+    answering is enough then)."""
+    vmid = str(guest["vmid"])
     if guest["kind"] == "lxc":
-        sh(["pct", "exec", str(guest["vmid"]), "--", "systemctl", "is-system-running", "--wait"], timeout=120)
+        sh(["pct", "exec", vmid, "--", "systemctl", "is-system-running", "--wait"], timeout=120)
+        return
+    if not agent_on(vmid):
+        return
+    end = time.monotonic() + VM_BOOT_S
+    while sh(["qm", "guest", "cmd", vmid, "ping"], timeout=15)[0] != 0:
+        if time.monotonic() >= end:
+            return
+        time.sleep(AGENT_POLL_S)
+    left = max(10, int(end - time.monotonic()))
+    sh(["qm", "guest", "exec", vmid, "--timeout", str(left), "--", "systemctl", "is-system-running", "--wait"], timeout=left + 15)
 
 
 def start_guest(guest: dict) -> None:
