@@ -80,7 +80,7 @@
       User={{ desktop_user }}
       Session=plasma.desktop
       Relogin=false
-  notify: Restart the login manager
+  register: desktop_autologin
 
 - name: Lock the screen when the session starts
   ansible.builtin.copy:
@@ -105,6 +105,7 @@
     dest: /etc/systemd/system/default.target
     state: link
     force: true
+  register: desktop_target
 
 - name: Plasma Login Manager is the display manager
   ansible.builtin.file:
@@ -112,7 +113,7 @@
     dest: /etc/systemd/system/display-manager.service
     state: link
     force: true
-  notify: Restart the login manager
+  register: desktop_display_manager
 
 - name: Directories for the Remote Desktop certificate and NullBill's settings
   ansible.builtin.file:
@@ -354,11 +355,18 @@
   register: desktop_newest
   changed_when: false
 
-- name: Restart into the newest kernel
+# Plasma Login Manager signs the user in once per boot, like SDDM it comes
+# from: after the first install, restarting it left the greeter waiting,
+# and only a restart of the VM signed the user in. So a new sign-in at
+# boot, boot target or display manager (the first install sets all three)
+# restarts the VM, as a newer kernel does.
+- name: Restart into the newest kernel and the sign-in at boot
   ansible.builtin.reboot:
     reboot_timeout: 900
-    msg: "NullBill: restarting into the newest kernel, which has the graphics modules"
-  when: desktop_manage_services | bool and desktop_kernel.stdout != desktop_newest.stdout
+    msg: "NullBill: restarting the desktop into {{ 'the newest kernel' if desktop_kernel.stdout != desktop_newest.stdout else 'its sign-in at boot' }}"
+  when: >-
+    desktop_manage_services | bool and (desktop_kernel.stdout != desktop_newest.stdout
+    or desktop_autologin is changed or desktop_target is changed or desktop_display_manager is changed)
 
 - name: Flush the handlers before the desktop starts
   ansible.builtin.meta: flush_handlers
@@ -367,4 +375,19 @@
   ansible.builtin.systemd_service:
     name: plasmalogin.service
     state: started
+  when: desktop_manage_services | bool
+
+# Before the run goes on (verify checks the session later): the sign-in at
+# boot takes a moment after the VM answers. A desktop that does not sign in
+# is verify's to report, so the run goes on.
+- name: The desktop user is signed in
+  ansible.builtin.command:
+    argv: [/usr/local/sbin/nb-desktop, report, "{{ desktop_user }}"]
+  register: desktop_signed_in
+  until: >-
+    desktop_signed_in.rc == 0 and '"session": true' in desktop_signed_in.stdout
+  retries: 24
+  delay: 5
+  changed_when: false
+  ignore_errors: true
   when: desktop_manage_services | bool

@@ -13,6 +13,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+import yaml
 from fixturedata import desktop_config, fixture_config, write_raw
 from test_apply import ctx  # noqa: F401 (a fixture)
 from test_nb_power import POLICY, Host, guest
@@ -455,3 +456,32 @@ def test_the_first_install_installs_what_the_role_does_and_says_how_far_it_is():
         "desktop: installing KDE Plasma, installing, 12 of 12 steps done",
         "desktop: installing KDE Plasma: Error: Transaction failed",
     ]
+
+
+def test_a_new_sign_in_at_boot_restarts_the_desktop_and_waits_for_the_session():
+    """After the first install, restarting Plasma Login Manager left its
+    greeter waiting; only a restart of the VM signed the user in (it signs
+    in once per boot). A changed sign-in, boot target or display manager
+    now restarts the VM, and the role waits for the session after."""
+    role = Path(__file__).parents[1] / "ansible" / "roles" / "desktop"
+    tasks = yaml.safe_load((role / "tasks" / "main.yml").read_text())
+    names = [t["name"] for t in tasks]
+    by_name = {t["name"]: t for t in tasks}
+    registered = {t.get("register"): t["name"] for t in tasks if t.get("register")}
+    reboot = next(t for t in tasks if "ansible.builtin.reboot" in t)
+    for var, task in (
+        ("desktop_autologin", "Sign the desktop user in at boot"),
+        ("desktop_target", "Boot to the desktop"),
+        ("desktop_display_manager", "Plasma Login Manager is the display manager"),
+    ):
+        assert registered[var] == task and f"{var} is changed" in reboot["when"]
+        assert names.index(task) < names.index(reboot["name"])
+    assert "desktop_kernel.stdout != desktop_newest.stdout" in reboot["when"]
+    assert names.index("KDE Plasma, graphics drivers and the desktop's services") < names.index(reboot["name"])
+    wait = by_name["The desktop user is signed in"]
+    assert names.index(reboot["name"]) < names.index("The login manager runs, which signs the user in") < names.index(wait["name"])
+    assert wait["ansible.builtin.command"]["argv"][:2] == ["/usr/local/sbin/nb-desktop", "report"]
+    assert '"session": true' in wait["until"] and json.dumps({"session": True}) == '{"session": true}'
+    handlers = yaml.safe_load((role / "handlers" / "main.yml").read_text())
+    assert not any("plasmalogin" in json.dumps(h) for h in handlers)
+    assert not any("Restart the login manager" in str(t.get("notify", "")) for t in tasks)
