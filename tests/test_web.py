@@ -20,7 +20,7 @@ from fixturedata import fixture_config, write_raw
 from gitrepos import commit, git, make
 from pinned import MINECRAFT
 
-from nullbill import applied, apply, browserca, direct, preview, release, sizes
+from nullbill import applied, apply, browserca, direct, localpins, preview, release, sizes
 from nullbill.errors import NullBillError, Refused
 from nullbill.model import build_model
 from nullbill.probe import parse
@@ -48,6 +48,17 @@ elif sys.argv[1] == "upgrade" and "NB_TEST_CHECKOUT" in os.environ:
     more = sys.argv[2:]
     to = more[more.index("--to") + 1] if "--to" in more else None
     upgrade.upgrade(pathlib.Path(os.environ["NB_TEST_CHECKOUT"]), home, finish=finish, only_pins="--only-pins" in more, to=to)
+elif sys.argv[1] == "nightly":
+    # What the test says tonight's part found (nullbill/nightly.py's report).
+    said = home / ("night-" + sys.argv[2] + ".json")
+    if said.exists():
+        report = json.loads(said.read_text())
+        (home / "nightly").mkdir(exist_ok=True)
+        report["at"] = __import__("time").time()
+        (home / "nightly" / (sys.argv[2] + ".json")).write_text(json.dumps(report))
+        if report.get("reboot"):
+            (home / "host-update.json").write_text(json.dumps(dict(reboot=report["reboot"])))
+    print("ran", " ".join(sys.argv[1:]))
 else:
     print("ran", " ".join(sys.argv[1:]))
     sys.exit(3 if "--stage" in sys.argv else 0)
@@ -2915,7 +2926,7 @@ def night(n):
 
 def a_night(app, client, when):
     """The page's every-minute look, until tonight's update has ended."""
-    for _ in range(8):
+    for _ in range(30):
         job = app.scheduled(when)
         if job is not None:
             assert wait(client, job.id)["state"] == "done"
@@ -2945,7 +2956,8 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     ended = a_night(app, client, night(2))
     assert ended["how"] == "waits" and "own code" in ended["text"] and code[:12] in ended["text"] and told == [ended["text"]]
     assert git(app.repo, "rev-parse", "HEAD") == first and app.version_view()["pins_only"] is False
-    assert a_night(app, client, night(3))["how"] == "waits" and len(told) == 1
+    # Each morning says what waits.
+    assert a_night(app, client, night(3))["how"] == "waits" and told == [ended["text"]] * 2
     owners_update(app, client)
     told.clear()
     # Then a small step of a pin: installed and set up by the night, to that commit and no further.
@@ -2964,12 +2976,15 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     ended = a_night(app, client, night(5))
     assert ended["how"] == "waits" and "Forgejo 15.0.12 to 17.0.1" in ended["text"] and told == [ended["text"]]
     assert git(app.repo, "rev-parse", "HEAD") == small
-    assert a_night(app, client, night(6))["how"] == "waits" and len(told) == 1
+    assert a_night(app, client, night(6))["how"] == "waits" and len(told) == 2
     about = client.call("/api/state")[1]["version"]
     assert about["steps"] == [{"name": "forgejo", "title": "Forgejo", "from": "15.0.12", "to": "17.0.1", "asks": True}]
     assert about["nightly"]["enabled"] is True and about["nightly"]["ended"]["how"] == "waits"
-    # Switched off, the night does nothing.
+    # Switched off, each part, the night does nothing.
     assert client.call("/api/updates/nightly", {"enabled": False})[1]["version"]["nightly"]["enabled"] is False
+    client.call("/api/updates/nightly", {"enabled": False, "part": "host"})
+    parts = client.call("/api/updates/nightly", {"enabled": False, "part": "reboot"})[1]["version"]["nightly"]["parts"]
+    assert parts == {"pins": False, "host": False, "reboot": False}
     assert app.scheduled(night(7)) is None and app.nightly()["day"] != time.strftime("%Y-%m-%d", time.localtime(night(7)))
     # The owner's own Update is the yes; choices they saved and did not review keep setup theirs.
     client.call("/api/updates/nightly", {"enabled": True})
@@ -3001,7 +3016,9 @@ def test_a_night_installs_nothing_but_pin_data_by_itself(installed, monkeypatch)
     code = commit(work, "- name: install\n", "Forgejo: a newer release", "ansible/roles/forgejo/tasks/main.yml")
     ended = a_night(app, client, night(1))
     assert ended["how"] == "waits" and code[:12] in ended["text"] and told == [ended["text"]]
-    assert git(app.repo, "rev-parse", "HEAD") == built and not [j for j in app.jobs.values() if j.by == "nightly"]
+    # Only the server's own parts ran: no update of NullBill, no setup run.
+    assert git(app.repo, "rev-parse", "HEAD") == built
+    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update"}
     assert client.call("/api/state")[1]["version"]["pins_only"] is False
     # So does a pin whose value is not one.
     owners_update(app, client)
@@ -3024,11 +3041,12 @@ def test_a_night_whose_setup_run_fails_tells_the_owner(installed, monkeypatch):
     assert job.action == "upgrade" and wait(client, job.id)["state"] == "done"
     restarted(app)
     app.scheduled(night(1))
+    command = app.command
     app.command = [sys.executable, "-c", "raise SystemExit(3)"]
     job = app.scheduled(night(1))
     assert job.action == "apply" and wait(client, job.id)["state"] == "failed"
-    app.scheduled(night(1))
-    ended = app.nightly()["ended"]
+    app.command = command
+    ended = a_night(app, client, night(1))
     assert ended["how"] == "failed" and told == [ended["text"]] and "setup run failed" in ended["text"]
     # The same night does not try again, and no later night by itself:
     # that setup run is the owner's to look at and start.
@@ -3078,8 +3096,7 @@ def test_an_update_that_did_not_finish_is_said_and_finished_by_the_next_try(inst
     job = app.scheduled(night(1))
     assert job.action == "upgrade" and wait(client, job.id)["state"] == "failed"
     assert git(app.repo, "rev-parse", "HEAD") == newest
-    app.scheduled(night(1))
-    assert app.nightly()["ended"]["how"] == "failed"
+    assert a_night(app, client, night(1))["how"] == "failed"
     about = client.call("/api/state")[1]["version"]
     assert about["available"] == [] and about["last"]["finished"] is False
     # Update NullBill again finds nothing newer and does that half; while it
@@ -3188,3 +3205,42 @@ def test_a_nullbill_that_is_not_a_checkout_has_no_version_and_cannot_look(tmp_pa
         assert status == 200 and client.call("/api/state")[1]["version"] is None
     finally:
         server.shutdown()
+
+
+def test_the_morning_says_what_the_servers_own_parts_did(installed, monkeypatch):
+    app, client, work = installed
+    sign_in(app, client)
+    told = []
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="": told.append((text, title)))
+    wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
+    client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
+    wait(client, setup(client)[1]["id"])
+    (app.home / "night-pins.json").write_text(json.dumps({"installed": ["Grafana 13.3.2", "Loki 3.7.11"], "waits": []}))
+    (app.home / "night-host.json").write_text(json.dumps({"waits": ["Proxmox updates wait: it would remove ifupdown2"]}))
+    ended = a_night(app, client, night(1))
+    # One message, each thing under what it is; waiting comes before done.
+    assert ended["how"] == "waits"
+    text = "Installed:\n- Grafana 13.3.2\n- Loki 3.7.11\nWaits for you:\n- Proxmox updates wait: it would remove ifupdown2"
+    assert ended["text"] == text and told == [(text, "NullBill updates")]
+    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update"}
+
+
+def test_the_owners_yes_installs_a_step_that_waits(installed, monkeypatch):
+    app, client, work = installed
+    sign_in(app, client)
+    wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
+    client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
+    wait(client, setup(client)[1]["id"])
+    status, answer = client.call("/api/updates/install", {"name": "grafana"})
+    assert status == 400 and "no longer waits" in answer["error"]
+    now = localpins.checkout()["grafana"]
+    major = f"{int(now.split('.')[0]) + 1}.0.0"
+    edits = [("ansible/roles/monitoring/defaults/main.yml", "monitoring_grafana_version", major)]
+    localpins.mark_waiting(app.home, "grafana", edits, major)
+    pending = client.call("/api/state")[1]["version"]["own"]["pending"]
+    assert pending == [{"name": "grafana", "title": "Grafana", "from": now, "to": major, "why": "yes"}]
+    status, answer = client.call("/api/updates/install", {"name": "grafana"})
+    assert status == 200
+    job = app.jobs[answer["job"]["id"]]
+    assert job.action == "pins" and job.args[-2:] == ["--yes", "grafana"]
+    assert wait(client, job.id)["state"] == "done"

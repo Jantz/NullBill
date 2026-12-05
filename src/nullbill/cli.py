@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import hashlib
 import json
+import os
 import signal
 import sys
 import threading
@@ -13,7 +14,7 @@ from nullbill.apply import STAGES, Context, SshReach, clear_work, confirm_lan, r
 from nullbill.artifacts import render_all, write_build
 from nullbill.errors import NullBillError
 from nullbill.home import REPO_ROOT, nullbill_home, refuse_on_pve_host
-from nullbill.model import build_model, load_config
+from nullbill.model import build_model, load_config, use_local_pins
 from nullbill.plan import build_plan, mgmt_host_ip
 from nullbill.probe import run_probe, ssh_run
 from nullbill.render import render, strip_notes
@@ -82,28 +83,16 @@ def cmd_apply(args: argparse.Namespace) -> int:
         for rel in files:
             print(f"  {rel}")
         return 0
-    configured = load_config(home / "config.yaml").get("target", {}).get("ssh")
-    if not configured:
-        raise NullBillError(f"{home / 'config.yaml'}: target.ssh is required for apply")
     if args.close_lan and args.open_lan:
         raise NullBillError("--close-lan and --open-lan contradict each other")
-    target = reach_target(home, configured, plan)
     for left in clear_work():
         print(f"removed {left}, which a stopped run left behind")
-    reach = SshReach(target, REPO_ROOT / ".ansible" / "collections")
-    ctx = Context(
-        plan,
-        model,
+    ctx = apply_context(
         home,
-        target,
-        reach,
-        Secrets(Sops(home)),
-        files,
+        (model, plan, files),
         close_lan=args.close_lan,
         open_lan=args.open_lan,
         full=args.full,
-        lan_host=split_target(configured)[1],
-        run=ssh_run,
         remove_guests=args.remove_guests,
     )
     if args.confirm_lan:
@@ -113,6 +102,52 @@ def cmd_apply(args: argparse.Namespace) -> int:
     # so nothing runs after it in the same apply.
     run_apply(ctx, only="host" if args.close_lan or args.open_lan else args.stage)
     return 0
+
+
+def apply_context(home, built: tuple | None = None, **kw) -> Context:
+    """An apply Context for this server: the plan from config.yaml and the
+    latest probe, unless built gives (model, plan, files)."""
+    if built is None:
+        model, facts_bytes = _load(home)
+        plan = build_plan(model, json.loads(facts_bytes))
+        built = (model, plan, render_all(plan, model))
+    model, plan, files = built
+    configured = load_config(home / "config.yaml").get("target", {}).get("ssh")
+    if not configured:
+        raise NullBillError(f"{home / 'config.yaml'}: target.ssh is required for apply")
+    target = reach_target(home, configured, plan)
+    reach = SshReach(target, REPO_ROOT / ".ansible" / "collections")
+    return Context(plan, model, home, target, reach, Secrets(Sops(home)), files, lan_host=split_target(configured)[1], run=ssh_run, **kw)
+
+
+def verify_in(ctx: Context) -> list:
+    """verify against the server a Context reaches, each result printed."""
+    lan_state = lan.settle(ctx.home, lambda command: ssh_run(ctx.target, command)[1])
+    return run_verify(
+        ctx.plan,
+        ctx.model,
+        ctx.target,
+        ssh_run,
+        lan_state=lan_state,
+        lan_host=ctx.lan_host,
+        say=lambda r: print(r.line(), flush=True),
+        browser_root=ctx.home / browserca.DIR / "ca.crt",
+        tailnet=lambda: tailscale.from_secrets(ctx.secrets.data),
+        home=ctx.home,
+    )
+
+
+def cmd_nightly(args: argparse.Namespace) -> int:
+    from nullbill import nightly
+
+    home = nullbill_home()
+    if args.yes and args.part != "pins":
+        raise NullBillError("--yes is for pins only")
+    for left in clear_work():
+        print(f"removed {left}, which a stopped run left behind")
+    night = nightly.Night(home, lambda: apply_context(home), verify_in, say=lambda line: print(line, flush=True))
+    report = nightly.run(night, args.part, args.yes or None)
+    return 1 if report.failed or report.rolled_back else 0
 
 
 def reach_target(home, configured: str, plan: dict) -> str:
@@ -215,6 +250,10 @@ def main(argv: list[str] | None = None) -> int:
     upgrade.add_argument("--only-pins", action="store_true", help="refuse an update that changes more than pinned versions (the nightly's)")
     upgrade.add_argument("--to", metavar="COMMIT", help="move to this commit of main's, not further")
     upgrade.set_defaults(func=cmd_upgrade)
+    night = sub.add_parser("nightly", help="one part of the server's own nightly updates (the page starts them)")
+    night.add_argument("part", choices=["pins", "host", "reboot", "after-reboot"])
+    night.add_argument("--yes", action="append", metavar="PIN", help="install this held or failed step (pins)")
+    night.set_defaults(func=cmd_nightly)
     web = sub.add_parser("web", help="serve the setup and status page over HTTPS")
     web.add_argument("--listen", default="0.0.0.0:8443", help="address:port (default 0.0.0.0:8443)")
     web.set_defaults(func=cmd_web)
@@ -226,6 +265,9 @@ def main(argv: list[str] | None = None) -> int:
     terminating = contextlib.nullcontext() if args.command in ("web", "agent-tools") else exit_on_sigterm()
     try:
         refuse_on_pve_host()
+        # This server's own pins (localpins.py), for every command that plans.
+        if os.environ.get("NULLBILL_HOME"):
+            use_local_pins(nullbill_home())
         with terminating:
             return args.func(args)
     except NullBillError as exc:

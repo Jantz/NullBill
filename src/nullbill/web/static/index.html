@@ -567,7 +567,7 @@
       <div class="settings" id="updates-body">
         <div class="setting">
           <div class="setting-text"><h2>NullBill</h2>
-            <p>NullBill follows each program's newest stable release. Every night it installs what is new and runs setup. A big version jump waits for your yes.</p></div>
+            <p>Every night the server asks each program's maker for its newest stable release and installs it, with a copy of each guest first and a way back if a check fails. A big version jump waits for your yes.</p></div>
           <div class="setting-control">
             <dl class="props compact"><div><dt>Version</dt><dd id="version-current"></dd></div><div><dt>Newest</dt><dd id="version-newest"></dd></div></dl>
             <div class="row">
@@ -575,9 +575,20 @@
               <button type="button" class="btn" id="update-check"><span>Check for updates</span></button>
               <p class="feedback" id="update-result" role="status"></p>
             </div>
-            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Install updates every night</span></label>
-            <p class="help" id="nightly-last" hidden></p>
+            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" data-part="pins" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>New program versions every night</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-host" role="switch" data-part="host" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Proxmox updates on the host every night</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-reboot" role="switch" data-part="reboot" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Restart the host when an update needs it</span></label>
+            <div class="help" id="nightly-last" hidden></div>
             <p class="feedback" id="nightly-result" role="status"></p>
+          </div>
+          <div class="setting-wide" id="own-pending" hidden>
+            <h3 class="mini-head" id="own-pending-title">Waits for your yes</h3>
+            <ul class="changes" id="own-pending-list" aria-labelledby="own-pending-title"></ul>
+            <p class="feedback" id="own-pending-result" role="status"></p>
+          </div>
+          <div class="setting-wide" id="own-installed" hidden>
+            <h3 class="mini-head" id="own-installed-title">Newer here than in this NullBill</h3>
+            <ul class="changes" id="own-installed-list" aria-labelledby="own-installed-title"></ul>
           </div>
           <div class="setting-wide" id="update-available" hidden>
             <p class="note" id="update-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>It changes NullBill's own code, so it waits for you to press Update NullBill. Only new versions install at night.</span></p>
@@ -614,7 +625,7 @@
         </div>
         <div class="setting">
           <div class="setting-text"><h2>Security updates</h2>
-            <p>Installed every night, on Proxmox and in every guest. Nothing restarts by itself; a restart an update needs is listed here.</p></div>
+            <p>Installed every night, on Proxmox and in every guest. The host restarts at night when an update needs it and nothing is in use; a guest's restart is listed here.</p></div>
           <div class="setting-control">
             <dl class="props compact"><div><dt>Status</dt><dd id="system-updates"></dd></div><div id="system-restart-row" hidden><dt>Restart</dt><dd id="system-restart"></dd></div></dl>
           </div>

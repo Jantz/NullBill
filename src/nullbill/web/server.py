@@ -55,8 +55,10 @@ from nullbill import (
     lan,
     legacy,
     llm,
+    localpins,
     mods,
     names,
+    nightly,
     owner,
     people,
     pins,
@@ -74,7 +76,7 @@ from nullbill.apply import DISKS_FILE, FULL_NEXT, GUESTS, NTFY, REMOVALS, SPKI, 
 from nullbill.artifacts import render_all
 from nullbill.cli import plan_text, reach_target
 from nullbill.errors import NullBillError, Refused
-from nullbill.model import POWER_DEFAULTS, build_model
+from nullbill.model import POWER_DEFAULTS, build_model, use_local_pins
 from nullbill.plan import build_plan, guest_storage, planned_services
 from nullbill.probe import ssh_run
 from nullbill.render import strip_notes
@@ -128,6 +130,22 @@ REBAKE_WEEKDAY, REBAKE_HOUR = 6, 3
 # the backups and whenever no other job runs; its state is in NIGHTLY.
 NIGHTLY = "web/nightly.json"
 NIGHTLY_HOURS = range(3, 6)
+# The server's own parts of the night (nullbill/nightly.py), after the
+# update from main: this server's own pins, the host's Proxmox and Debian
+# updates, its restart when one is wanted, and the look after the restart.
+# Each part has its switch on the Updates page (NIGHTLY_PARTS).
+NIGHTLY_ACTIONS = {
+    "pins": ["nightly", "pins"],
+    "host-update": ["nightly", "host"],
+    "host-reboot": ["nightly", "reboot"],
+    "host-check": ["nightly", "after-reboot"],
+}
+NIGHTLY_PARTS = ("pins", "host", "reboot")
+# How a night ended, by the first of these its report holds.
+NIGHT_HOW = (("failed", ("failed", "rolled_back")), ("waits", ("waits",)), ("done", ("installed",)))
+# How long the page waits for the host's restart to take it down too,
+# before it looks anyway.
+REBOOT_WAIT_S = 1800
 # Setup runs of everything, as the page starts them. The owner starts one
 # only with the id of the review the page showed them (App.review).
 SETUP_ACTIONS = {"apply", *REMOVE_ACTIONS}
@@ -495,6 +513,8 @@ class App:
     foreseen: tuple[tuple, dict | None] | None = None
     update_seen: tuple[tuple, dict | None] | None = None
     checking: bool = False
+    # When this page started: after the host's restart it is a new one.
+    began: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
         self.chat = chat.Chat(self)
@@ -2449,12 +2469,14 @@ class App:
         guests: list[str] | None = None,
         review: str | None = None,
         upgrade_to: str | None = None,
+        yes: list[str] | None = None,
     ) -> Job:
         """review: the id of the review the owner started a setup run from.
-        upgrade_to: the nightly's update, to that commit and pin data only."""
+        upgrade_to: the nightly's update, to that commit and pin data only.
+        yes: the held steps the owner said yes to (pins)."""
         if action == "keep-lan-closed" and not self.via_vpn(client):
             raise NullBillError("press Keep it closed on the page opened over Tailscale; that press is what shows Tailscale works")
-        fixed = LAN_ACTIONS | SCHEDULED | REMOVE_ACTIONS
+        fixed = LAN_ACTIONS | SCHEDULED | REMOVE_ACTIONS | NIGHTLY_ACTIONS
         if action not in ACTIONS and action not in fixed:
             raise NullBillError(f"unknown action {action!r}")
         # Only apply runs one stage. Anything else given one would be taken
@@ -2484,6 +2506,8 @@ class App:
             args = fixed[action] if action in fixed else [action] + (["--stage", stage] if stage else [])
             if action == "upgrade" and upgrade_to:
                 args = [*args, "--only-pins", "--to", upgrade_to]
+            if action == "pins" and yes:
+                args = [*args, *(a for name in yes for a in ("--yes", name))]
             job = Job(job_id, action, args, jobs / f"{job_id}.log", time.time(), by=by)
             # The page's own agent announces setup runs and updates; the
             # owner approved or allowed the rest on the page.
@@ -2597,10 +2621,45 @@ class App:
             found = {}
         return {"enabled": True} | (found if isinstance(found, dict) else {})
 
-    def set_nightly(self, enabled: bool) -> dict:
-        record = self.nightly() | {"enabled": bool(enabled)}
+    def nightly_parts(self) -> dict[str, bool]:
+        """Each part's switch: `pins` is the update from main and this
+        server's own pins (the record's `enabled`), `host` and `reboot` the
+        host's updates and its restart. All on until the owner says no."""
+        record = self.nightly()
+        return {"pins": bool(record["enabled"])} | {part: bool((record.get("parts") or {}).get(part, True)) for part in ("host", "reboot")}
+
+    def set_nightly(self, enabled: bool, part: str = "pins") -> dict:
+        if part not in NIGHTLY_PARTS:
+            raise NullBillError(f"no nightly part {part!r}")
+        record = self.nightly()
+        if part == "pins":
+            record["enabled"] = bool(enabled)
+        else:
+            record["parts"] = (record.get("parts") or {}) | {part: bool(enabled)}
         _write_private(self.home / NIGHTLY, json.dumps(record) + "\n")
         return record
+
+    def own_setup_waits(self) -> str | None:
+        """Why the server's own pins may not run a stage now: what a stage
+        alone would build from choices the owner has not reviewed, or guests
+        that wait for the Debian upgrade."""
+        if not self.built():
+            return "Nothing is built yet."
+        if self.config_changed() or self.removals() or self.planned_removals():
+            return "Your saved choices wait for you under Setup, Review and run; new versions install after that run."
+        if self.release_waiting():
+            return "Setup upgrades Debian in every guest first, which waits for you under Setup, Review."
+        return None
+
+    def install_pin(self, name: str, client: str = "") -> Job:
+        """The owner's yes to a held step, or to one that failed here: it
+        installs now, with the same copies, checks and way back."""
+        if name not in localpins.pending(self.home):
+            raise NullBillError("that update no longer waits; reload the page")
+        why = self.own_setup_waits()
+        if why:
+            raise NullBillError(why)
+        return self.start("pins", client=client, yes=[name])
 
     def update_steps(self, head: str, newest: str) -> list[dict]:
         """The pinned versions an update moves (nullbill/pins.py), each with
@@ -2611,35 +2670,44 @@ class App:
         return [{k: s[k] for k in ("name", "title", "from", "to")} | {"asks": s["name"] in asked} for s in found]
 
     def nightly_step(self, now: float) -> Job | None:
-        """One step of tonight's update, at most one job at a time: look
-        for an update; install it unless it asks the owner something; run
-        setup when the server no longer follows the version. Each minute
-        takes the next step, also after the page restarted with the update."""
+        """One step of tonight's work, at most one job at a time: the update
+        from main (look for it; install it unless it asks the owner
+        something; run setup when the server no longer follows the version),
+        then this server's own parts (nullbill/nightly.py): new versions as
+        its own pins, the host's updates, its restart when one is wanted and
+        the look after it. In the morning one ntfy message says what was
+        installed, rolled back and what waits. Each minute takes the next
+        step, also after the page restarted (with an update, or with the
+        host)."""
         record = self.nightly()
+        parts = self.nightly_parts()
         today = time.strftime("%Y-%m-%d", time.localtime(now))
-        if not record["enabled"] or not self.built() or version.head(self.repo) is None:
+        if not any(parts.values()) or not self.built() or version.head(self.repo) is None:
             return None
         if any(j.state() == "running" for j in self.jobs.values()):
             return None
         if record.get("day") != today:
             if time.localtime(now).tm_hour not in NIGHTLY_HOURS:
                 return None
-            record |= {"day": today, "step": "look", "job": None, "ended": None}
+            first = "look" if parts["pins"] else "host"
+            record |= {"day": today, "step": first, "job": None, "ended": None, "report": {}, "rebooted": None}
+        in_window = time.localtime(now).tm_hour in NIGHTLY_HOURS
 
         def keep(**fields: object) -> None:
             record.update(fields)
             _write_private(self.home / NIGHTLY, json.dumps(record) + "\n")
 
+        def note(kind: str, text: str) -> None:
+            report = record.get("report") or {}
+            report[kind] = [*(report.get(kind) or []), text]
+            keep(report=report)
+
         def end(how: str, text: str, tell: bool = False) -> None:
-            said = record.get("said")
-            keep(step="done", ended={"how": how, "text": text, "at": now})
-            # Once per thing that stays true night after night; a night's work each time.
-            if tell and (said != text or how == "done"):
-                try:
-                    self.tell(text, "arrows_counterclockwise" if how == "waits" else "warning", "NullBill updates")
-                    keep(said=text)
-                except NullBillError as exc:
-                    print(f"nullbill-web: {exc}", file=sys.stderr, flush=True)
+            # The update from main is done for tonight; the server's own parts follow.
+            kind = {"done": "installed", "waits": "waits", "failed": "failed"}.get(how)
+            if kind:
+                note(kind, text)
+            keep(step="pins")
 
         def failed(what: str) -> bool:
             job = self.jobs.get(record.get("job") or "")
@@ -2648,11 +2716,34 @@ class App:
             end("failed", f"Tonight's {what} failed. Open Activity on the page to see why.", tell=True)
             return True
 
+        def part(action: str, next_step: str) -> Job | None:
+            try:
+                job = self.start(action, by=NIGHTLY_BY)
+            except NullBillError as exc:
+                note("failed", f"{progress.JOB_TEXT.get(action, action)} could not start: {exc.messages[0]}")
+                keep(step=next_step)
+                return None
+            keep(step=f"{action}-run", job=job.id, next=next_step)
+            return job
+
+        def merged(name: str) -> None:
+            """A part's own report, or why it has none."""
+            job = self.jobs.get(record.get("job") or "")
+            found = nightly.load(self.home, name)
+            if job is not None and found is not None and float(found.get("at") or 0) >= job.started:
+                for kind in ("installed", "rolled_back", "waits", "failed"):
+                    for line in found.get(kind) or []:
+                        note(kind, line)
+            elif job is not None and job.state() != "done":
+                what = progress.JOB_TEXT.get(job.action, job.action)
+                note("failed", f"{what} failed tonight. Open Activity on the page to see why.")
+
         step = record.get("step")
         if step == "look":
             try:
                 newest = self.check_updates().get("commit")
             except NullBillError:
+                keep(step="pins")
                 return None
             head = version.head(self.repo)
             if upgrade.unfinished(self.home, head):
@@ -2673,7 +2764,7 @@ class App:
             asks = [s for s in steps if s["asks"]]
             if asks:
                 names = ", ".join(f"{s['title']} {s['from']} to {s['to']}" for s in asks)
-                end("waits", f"An update waits for your yes: {names}. Open Updates on the page.", tell=True)
+                end("waits", f"An update of NullBill waits for your yes: {names}. Open Updates on the page.", tell=True)
                 return None
             if version.not_pins(self.repo, head, newest):
                 # Anyone who can push to main could otherwise run code as
@@ -2720,9 +2811,62 @@ class App:
                 keep(step="setup", job=job.id, tried=head)
                 return job
             return None
-        if step == "setup" and not failed("setup run"):
-            moved = ", ".join(record.get("moves") or [])
-            end("done", f"NullBill installed an update tonight and ran setup with it{': ' + moved if moved else ''}.", tell=True)
+        if step == "setup":
+            if not failed("setup run"):
+                moved = ", ".join(record.get("moves") or [])
+                end("done", f"NullBill installed an update tonight and ran setup with it{': ' + moved if moved else ''}.")
+            return None
+        if step == "pins":
+            why = self.own_setup_waits()
+            if not parts["pins"] or not in_window:
+                keep(step="host")
+            elif why:
+                note("waits", f"New versions wait: {why}")
+                keep(step="host")
+            else:
+                return part("pins", "host")
+            return None
+        if step == "host":
+            if parts["host"] and in_window:
+                return part("host-update", "reboot")
+            keep(step="reboot")
+            return None
+        if step == "reboot":
+            wanted = (nightly.host_record(self.home).get("reboot") or []) if parts["reboot"] else []
+            if wanted and in_window:
+                return part("host-reboot", "morning")
+            keep(step="morning")
+            return None
+        if step in ("pins-run", "host-update-run", "host-reboot-run"):
+            name = {"pins-run": "pins", "host-update-run": "host", "host-reboot-run": "reboot"}[step]
+            merged(name)
+            restarting = nightly.reboot_record(self.home)
+            if step == "host-reboot-run" and float(restarting.get("at") or 0) >= self.jobs[record["job"]].started:
+                keep(step="rebooting", rebooted=restarting["at"])
+                return None
+            keep(step=record.get("next") or "morning")
+            return None
+        if step == "rebooting":
+            # The host's restart takes this container down too; the page
+            # that starts after it looks. One that is still up looks later.
+            since = float(record.get("rebooted") or 0)
+            if self.began <= since and now - since < REBOOT_WAIT_S:
+                return None
+            return part("host-check", "morning")
+        if step == "host-check-run":
+            merged("after-reboot")
+            keep(step="morning")
+            return None
+        if step == "morning":
+            report = record.get("report") or {}
+            text = nightly.summary(report)
+            how = next((h for h, kinds in NIGHT_HOW if any(report.get(k) for k in kinds)), "same")
+            keep(step="done", ended={"how": how, "text": text or "Nothing new tonight.", "at": now})
+            if text:
+                try:
+                    self.tell(text, "warning" if how == "failed" else "arrows_counterclockwise", "NullBill updates")
+                except NullBillError as exc:
+                    print(f"nullbill-web: {exc}", file=sys.stderr, flush=True)
         return None
 
     def job_view(self, job: Job, offset: int = 0) -> dict:
@@ -2957,7 +3101,27 @@ class App:
             self.version_seen = (key, view)
         view = self.version_seen[1] | {"checked": check.get("checked"), "check_error": check.get("error")}
         night = self.nightly()
-        view["nightly"] = {"enabled": night["enabled"], "hour": NIGHTLY_HOURS[0], "day": night.get("day"), "ended": night.get("ended")}
+        view["nightly"] = {
+            "enabled": night["enabled"],
+            "parts": self.nightly_parts(),
+            "hour": NIGHTLY_HOURS[0],
+            "day": night.get("day"),
+            "ended": night.get("ended"),
+            "report": night.get("report") if night.get("step") == "done" else None,
+        }
+        # This server's own pins (localpins.py): what it moved itself, and
+        # what waits for the owner's yes or failed here.
+        repo = localpins.checkout()
+        moved = localpins.current(self.home, repo)
+        table = pins.table()
+        view["own"] = {
+            "installed": [
+                {"name": n, "title": table[n]["title"], "version": moved[n], "checkout": repo.get(n)}
+                for n in table
+                if n in moved and moved[n] != repo.get(n)
+            ],
+            "pending": [{"name": n} | step for n, step in localpins.pending(self.home, repo).items()],
+        }
         # What installing the waiting update, and the setup run after it, does to each machine.
         view["effect"] = self.update_effect(head, check["commit"]) if view["available"] and self.built() else None
         return view
@@ -3656,8 +3820,11 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 if match := re.fullmatch(r"/api/jobs/([0-9T]+-[a-z-]+)/stop", self.path):
                     return self.json(200, app.job_view(app.stop(match[1])))
                 if self.path == "/api/updates/nightly":
-                    app.set_nightly(body.get("enabled") is True)
+                    app.set_nightly(body.get("enabled") is True, str(body.get("part") or "pins"))
                     return self.json(200, {"ok": True, "version": app.version_view()})
+                if self.path == "/api/updates/install":
+                    job = app.install_pin(str(body.get("name", "")), self.client())
+                    return self.json(200, {"ok": True, "job": app.job_view(job), "version": app.version_view()})
                 if self.path == "/api/updates/check":
                     app.check_updates()
                     return self.json(200, {"ok": True, "version": app.version_view()})
@@ -3798,6 +3965,8 @@ def schedule(app: App, tls: ssl.SSLContext, cert: Path, key: Path) -> None:
 
 def serve(home: Path, listen: str) -> None:
     host, _, port = listen.rpartition(":")
+    # This server's own pins (localpins.py) in every model the page builds.
+    use_local_pins(home)
     app = App(home)
     app.load_jobs()
     app.load_sessions()

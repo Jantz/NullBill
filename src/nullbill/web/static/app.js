@@ -2916,10 +2916,12 @@ function renderUpdates() {
   $("update-steps-list").replaceChildren(...steps.map((s) => make("li", {}, make("span", {className: "change-subject", textContent: s.title}),
     make("span", {className: "meta", textContent: `${shortVersion(s.from)} to ${shortVersion(s.to)}`}),
     s.asks ? make("span", {className: "tag", textContent: "Waits for your yes"}) : null)));
-  $("nightly").checked = v.nightly.enabled;
-  const ended = v.nightly.ended;
-  show("nightly-last", Boolean(ended));
-  if (ended) $("nightly-last").textContent = `Last night's run, ${ago(ended.at)}: ${ended.text}`;
+  const parts = v.nightly.parts || {pins: v.nightly.enabled};
+  $("nightly").checked = parts.pins;
+  $("nightly-host").checked = parts.host !== false;
+  $("nightly-reboot").checked = parts.reboot !== false;
+  renderNightlyLast(v.nightly);
+  renderOwnPins(v.own || {installed: [], pending: []});
   renderUpdateEffect(n > 0 ? v.effect : null);
   // The server.
   const b = v.server.built;
@@ -2942,6 +2944,41 @@ function renderUpdates() {
     $("update-last-list").replaceChildren(...all.map((c) => changeItem(c, built(), pending)));
   }
   renderSystemUpdates();
+}
+// Last night, as the morning's message said it: what installed, what was
+// rolled back, what waits, each a line of its own (nullbill/nightly.py).
+const NIGHT_HEADS = [["installed", "Installed"], ["rolled_back", "Rolled back"], ["waits", "Waits for you"], ["failed", "Failed"]];
+function renderNightlyLast(n) {
+  const ended = n.ended;
+  show("nightly-last", Boolean(ended));
+  if (!ended) return;
+  const report = n.report || {};
+  const groups = NIGHT_HEADS.filter(([k]) => (report[k] || []).length);
+  $("nightly-last").replaceChildren(make("p", {textContent: `Last night, ${ago(ended.at)}${groups.length ? ":" : `: ${ended.text}`}`}),
+    ...groups.map(([k, head]) => make("div", {}, make("span", {className: "meta", textContent: head}), make("ul", {className: "say-list"}, ...report[k].map((line) => li(line))))));
+}
+// This server's own versions: newer than the checkout's, and those that
+// wait for a yes or failed here, each with its button.
+function renderOwnPins(own) {
+  show("own-pending", own.pending.length > 0);
+  $("own-pending-list").replaceChildren(...own.pending.map((s) => {
+    const failed = s.why === "failed";
+    const button = make("button", {type: "button", className: "btn small", textContent: failed ? "Try again" : "Install"});
+    button.addEventListener("click", () => press(button, "own-pending-result", "Starting…", async () => {
+      const answer = await api("/api/updates/install", {name: s.name});
+      state.version = answer.version;
+      follow(answer.job, true, $("own-pending-result"));
+      refresh().catch(() => {});
+      return `${s.title} ${shortVersion(s.to)} is installing. Each guest it changes is copied first.`;
+    }));
+    return make("li", {}, make("span", {className: "change-subject", textContent: s.title}),
+      make("span", {className: "meta", textContent: `${shortVersion(s.from || "")} to ${shortVersion(s.to)}`}),
+      make("span", {className: `tag${failed ? " bad" : ""}`, textContent: failed ? "Failed here, put back" : "Waits for your yes"}), button);
+  }));
+  show("own-installed", own.installed.length > 0);
+  $("own-installed-list").replaceChildren(...own.installed.map((s) => make("li", {},
+    make("span", {className: "change-subject", textContent: s.title}),
+    make("span", {className: "meta", textContent: `${shortVersion(s.version)}, installed here; NullBill pins ${shortVersion(s.checkout || "")}`}))));
 }
 // What the waiting update does to each machine: read from the files it
 // changes (nullbill/preview.py), before anything of it is installed.
@@ -6442,17 +6479,24 @@ document.addEventListener("DOMContentLoaded", () => {
       form.querySelector("input").focus();
     });
   }
-  $("nightly").addEventListener("change", async () => {
-    const on = $("nightly").checked;
-    say("nightly-result", "busy", "Saving…");
-    try {
-      state.version = (await api("/api/updates/nightly", {enabled: on})).version;
-      say("nightly-result", "ok", on ? "On. It runs after 03:00." : "Off. Updates wait for you here.");
-    } catch (error) {
-      say("nightly-result", "error", error.message);
-    }
-    renderUpdates();
-  });
+  const NIGHT_SAID = {
+    pins: ["On. New versions install after 03:00.", "Off. New versions wait for you here."],
+    host: ["On. Proxmox updates install after 03:00.", "Off. Proxmox updates wait on the host."],
+    reboot: ["On. The host restarts at night when an update needs it and nothing is in use.", "Off. The host restarts only when you restart it."],
+  };
+  for (const id of ["nightly", "nightly-host", "nightly-reboot"]) {
+    $(id).addEventListener("change", async () => {
+      const on = $(id).checked, part = $(id).dataset.part;
+      say("nightly-result", "busy", "Saving…");
+      try {
+        state.version = (await api("/api/updates/nightly", {enabled: on, part})).version;
+        say("nightly-result", "ok", NIGHT_SAID[part][on ? 0 : 1]);
+      } catch (error) {
+        say("nightly-result", "error", error.message);
+      }
+      renderUpdates();
+    });
+  }
   $("update-check").addEventListener("click", () => press($("update-check"), "update-result", "Asking the repository…", async () => {
     state.version = (await api("/api/updates/check", {})).version;
     paintStates();

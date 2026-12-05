@@ -10,6 +10,8 @@
 # services: only a server that runs one of these is asked. None: every one.
 # weekly: moved on Mondays only.
 # by_hand: tools/pins leaves it; a person moves it with the work it needs.
+# stages: setup stages that take the pin beyond those whose playbooks hold it
+#   (nullbill/nightly.py works those out): a CI pool's image keeps no mark.
 # was: what a commit from before the key existed is taken to have pinned.
 debian:
   title: Debian in every guest
@@ -32,6 +34,7 @@ forgejo-runner:
   key: ci_runner_version
   hold: 1
   services: [runner-dispatcher]
+  stages: [ci]
 grafana:
   title: Grafana
   file: ansible/roles/monitoring/defaults/main.yml

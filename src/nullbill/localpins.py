@@ -1,0 +1,238 @@
+"""This server's own pins: versions the server moved itself, newer than the
+checkout's (docs/adr/0022-latest-stable.md, amended 2026-12-05).
+
+The nightly asks each vendor for its newest stable release with the same
+readers as tools/pins (nullbill/vendors.py) and keeps what it installed in
+$NULLBILL_HOME/pins.local.yaml, outside the git checkout: setup and the plan
+take a value there over the checkout's (`variables` for a role's defaults,
+`catalog` for catalog.yaml's). An entry counts only while it is newer than
+the checkout's pin, so a newer pin from Update NullBill replaces it, and
+nothing goes back.
+
+The file also holds the steps that wait for the owner's yes (`waiting`: a
+held step, as pins.held says) and the versions that failed here and were
+rolled back (`failed`), which are not tried again by themselves. Every value
+in it is checked against pins.WRITES when it is read, as when it was
+written: Ansible templates them.
+"""
+
+import os
+import re
+import time
+from pathlib import Path
+
+import yaml
+
+from nullbill import applied, pins
+from nullbill.errors import NullBillError
+from nullbill.home import REPO_ROOT
+
+FILE = "pins.local.yaml"
+HEADER = (
+    "# This server's own pins, newer than its NullBill checkout's: what the\n"
+    "# nightly installed, what waits for your yes on the Updates page, and what\n"
+    "# failed here and was rolled back (docs/adr/0022-latest-stable.md).\n"
+    "# Written by NullBill; an entry counts only while it is newer than the\n"
+    "# checkout's pin.\n"
+)
+# Not followed on the server: Debian moves with the release stage, LiteLLM's
+# lock is compiled with uv from PyPI's resolution, which the controller does
+# not carry. Both come with Update NullBill.
+NOT_HERE = ("litellm",)
+DEFAULTS = re.compile(r"ansible/roles/[a-z_]+/defaults/main\.yml")
+
+Edit = tuple[str, str, object]
+
+
+def path(home: Path) -> Path:
+    return home / FILE
+
+
+def read(home: Path) -> dict:
+    """The file as it is, each section a mapping by pin name."""
+    try:
+        found = yaml.safe_load(path(home).read_text()) or {}
+    except (OSError, yaml.YAMLError):
+        found = {}
+    if not isinstance(found, dict):
+        found = {}
+    return {section: dict(found.get(section) or {}) for section in ("installed", "waiting", "failed")}
+
+
+def write(home: Path, data: dict) -> None:
+    target = path(home)
+    tmp = target.with_name(target.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(HEADER + yaml.safe_dump({k: data.get(k) or {} for k in ("installed", "waiting", "failed")}, sort_keys=True))
+    tmp.replace(target)
+
+
+def as_edits(entry: dict) -> list[Edit]:
+    """An entry's edits, each checked as tools/pins checks it before
+    writing; NullBillError for any that a pin may not hold."""
+    edits = []
+    for edit in entry.get("edits") or []:
+        if not isinstance(edit, dict) or set(edit) != {"file", "key", "value"}:
+            raise NullBillError("pins.local.yaml: an edit is not file, key and value")
+        pins.check(edit["file"], edit["key"], edit["value"])
+        edits.append((edit["file"], edit["key"], edit["value"]))
+    return edits
+
+
+def entry(edits: list[Edit], version: str, **more: object) -> dict:
+    return {"version": version, "edits": [{"file": f, "key": k, "value": v} for f, k, v in edits], **more}
+
+
+def newer(version: str, than: str | None) -> bool:
+    return than is None or pins.numbers(str(version)) > pins.numbers(str(than))
+
+
+def checkout() -> dict[str, str]:
+    return pins.current(pins.checkout(REPO_ROOT))
+
+
+def effective(home: Path, repo: dict[str, str] | None = None) -> dict[str, list[Edit]]:
+    """Per installed pin that is still newer than the checkout's, its edits.
+    An entry that no longer checks is left out (and said on stderr): the
+    checkout's pin stands."""
+    repo = checkout() if repo is None else repo
+    out = {}
+    for name, found in read(home)["installed"].items():
+        if not isinstance(found, dict) or not newer(found.get("version", ""), repo.get(name)):
+            continue
+        try:
+            out[name] = as_edits(found)
+        except NullBillError as exc:
+            print(f"nullbill: {exc}; {name} stays at the checkout's {repo.get(name)}", flush=True)
+    return out
+
+
+def values(home: Path | None) -> dict[str, dict[str, object]]:
+    """Every local value, by file and key."""
+    if home is None:
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for edits in effective(home).values():
+        for file, key, value in edits:
+            out.setdefault(file, {})[key] = value
+    return out
+
+
+def variables(home: Path | None, playbook: str) -> dict[str, object]:
+    """The local values of every role's defaults this playbook reaches, as
+    Ansible variables: extra vars, so they stand over the defaults."""
+    if home is None or not path(home).exists():
+        return {}
+    reached = {str(p.relative_to(REPO_ROOT)) for p in applied.sources(playbook) if p.is_relative_to(REPO_ROOT)}
+    out: dict[str, object] = {}
+    for file, keys in values(home).items():
+        if DEFAULTS.fullmatch(file) and file in reached:
+            out |= keys
+    return out
+
+
+_catalog_seen: tuple[tuple[str, float], dict] | None = None
+
+
+def catalog(home: Path | None) -> dict[str, object]:
+    """The local values for catalog.yaml, by dotted key. Read again only
+    when the file changed: the page builds the model many times a request."""
+    global _catalog_seen
+    if home is None or not path(home).exists():
+        return {}
+    stamp = (str(path(home)), path(home).stat().st_mtime)
+    if _catalog_seen is None or _catalog_seen[0] != stamp:
+        _catalog_seen = (stamp, values(home).get(pins.CATALOG, {}))
+    return dict(_catalog_seen[1])
+
+
+def put_catalog(doc: dict, found: dict[str, object]) -> None:
+    for key, value in found.items():
+        parts = key.split(".")
+        at = doc
+        for part in parts[:-1]:
+            at = at.setdefault(part, {})
+        at[parts[-1]] = value
+
+
+def current(home: Path, repo: dict[str, str] | None = None) -> dict[str, str]:
+    """Each pin's version as this server runs it: the checkout's, or the
+    local one where that is newer."""
+    repo = checkout() if repo is None else repo
+    now = dict(repo)
+    table = pins.table()
+    for name, edits in effective(home, repo).items():
+        pin = table.get(name)
+        if pin is None:
+            continue
+        found = next((v for f, k, v in edits if (f, k) == (pin["file"], pin["key"])), None)
+        if found is not None:
+            now[name] = str(found)
+    return now
+
+
+def pending(home: Path, repo: dict[str, str] | None = None) -> dict[str, dict]:
+    """What waits for the owner and is still ahead of what runs: held steps
+    (`why: yes`) and versions that failed here (`why: failed`), each with
+    title, from and to."""
+    repo = checkout() if repo is None else repo
+    now, table, data = current(home, repo), pins.table(), read(home)
+    out = {}
+    for name, step in data["waiting"].items():
+        if name in table and isinstance(step, dict) and newer(step.get("version", ""), now.get(name)):
+            out[name] = {"title": table[name]["title"], "from": now.get(name), "to": str(step["version"]), "why": "yes"}
+    for name, failed in data["failed"].items():
+        if name in table and isinstance(failed, dict) and newer(failed.get("version", ""), now.get(name)) and name not in out:
+            out[name] = {
+                "title": table[name]["title"],
+                "from": now.get(name),
+                "to": str(failed["version"]),
+                "why": "failed",
+                "at": failed.get("at"),
+                "said": failed.get("why", ""),
+            }
+    return out
+
+
+def mark_installed(home: Path, name: str, edits: list[Edit], version: str) -> None:
+    data = read(home)
+    data["installed"][name] = entry(edits, version, at=time.time())
+    data["waiting"].pop(name, None)
+    data["failed"].pop(name, None)
+    write(home, data)
+
+
+def mark_failed(home: Path, name: str, version: str, why: str, was: dict | None, edits: list[Edit]) -> None:
+    """Roll the pin back to what it was (was: its earlier entry, or None for
+    the checkout's) and keep the version that failed, which is not tried
+    again by itself; its edits stay for the owner's yes."""
+    data = read(home)
+    if was is None:
+        data["installed"].pop(name, None)
+    else:
+        data["installed"][name] = was
+    data["failed"][name] = entry(edits, version, at=time.time(), why=why[:300])
+    data["waiting"].pop(name, None)
+    write(home, data)
+
+
+def mark_waiting(home: Path, name: str, edits: list[Edit], version: str) -> None:
+    data = read(home)
+    known = data["waiting"].get(name) or {}
+    data["waiting"][name] = entry(edits, version, since=known.get("since") or time.time())
+    write(home, data)
+
+
+def prune(home: Path, repo: dict[str, str] | None = None) -> list[str]:
+    """Drop what the checkout caught up with; the names dropped."""
+    repo = checkout() if repo is None else repo
+    data, gone = read(home), []
+    for section in ("installed", "waiting", "failed"):
+        for name, found in list(data[section].items()):
+            if not isinstance(found, dict) or not newer(found.get("version", ""), repo.get(name)):
+                data[section].pop(name)
+                gone.append(f"{section}/{name}")
+    if gone:
+        write(home, data)
+    return gone

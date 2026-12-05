@@ -62,6 +62,10 @@ JOB_TEXT = {
     "open-lan": "Open the home network again",
     "rebake-ci": "Rebuild the CI runner images",
     "remove-guests": "Delete what you confirmed and set up the server",
+    "pins": "Install new versions",
+    "host-update": "Update Proxmox on the host",
+    "host-reboot": "Restart the host",
+    "host-check": "Check the server after the host's restart",
 }
 STAGE_LINE = re.compile(re.escape(STAGE_MARK) + r"([a-z-]+), (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)$")
 TASK = re.compile(r"^TASK \[(?:([^:\]]+) : )?(.+?)\] \**$")

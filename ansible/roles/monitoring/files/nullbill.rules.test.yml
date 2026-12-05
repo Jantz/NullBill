@@ -145,6 +145,14 @@ tests:
         values: "1x4500"
       - series: 'node_reboot_required{instance="pbs:9100"}'
         values: "0x4500"
+      # What the controller's nightly wrote on the host: one step waits for
+      # the owner's yes, one failed here. A guest's own file says nothing.
+      - series: 'nb_updates_waiting{job="host",instance="pve:9100",name="minecraft",title="Minecraft",step="26.3 to 26.4",why="yes"}'
+        values: "1x200"
+      - series: 'nb_updates_waiting{job="host",instance="pve:9100",name="loki",title="Loki",step="3.7.9 to 3.7.11",why="failed"}'
+        values: "1x200"
+      - series: 'nb_updates_waiting{job="node",instance="forgejo:9100",name="forgejo",title="Forgejo",step="1 to 2",why="yes"}'
+        values: "1x200"
     alert_rule_test:
       - eval_time: 47h
         alertname: SecurityUpdatesPending
@@ -174,14 +182,17 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warn, instance: "pve:9100"}
             exp_annotations: {summary: "pve:9100 needs a reboot to finish installing updates; restart it when nothing is using it"}
-      - eval_time: 300h
+      # Proxmox's own packages waiting on the host are no alert of their own.
+      - eval_time: 30m
         alertname: UpdatesWaiting
         exp_alerts: []
-      - eval_time: 337h
+      - eval_time: 61m
         alertname: UpdatesWaiting
         exp_alerts:
-          - exp_labels: {severity: warn, instance: "pve:9100"}
-            exp_annotations: {summary: "pve:9100 has had updates waiting for two weeks that NullBill does not install by itself; ask the agent which they are"}
+          - exp_labels: {severity: warn, job: host, instance: "pve:9100", name: minecraft, title: Minecraft, step: "26.3 to 26.4", why: "yes"}
+            exp_annotations: {summary: "Minecraft 26.3 to 26.4 waits for your yes; open Updates on the page and press Install"}
+          - exp_labels: {severity: warn, job: host, instance: "pve:9100", name: loki, title: Loki, step: "3.7.9 to 3.7.11", why: failed}
+            exp_annotations: {summary: "Loki 3.7.9 to 3.7.11 failed here and was rolled back; open Updates on the page and press Try again, or wait for a newer version"}
   - interval: 1m
     input_series:
       # forgejo's newest backup stays at the start; git's renews every hour.

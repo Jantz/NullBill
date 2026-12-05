@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from nullbill import pins
+from nullbill import pins, vendors
 from nullbill.errors import NullBillError
 from nullbill.model import build_model
 
@@ -38,6 +38,7 @@ games:
 
 
 def tool():
+    """tools/pins itself: what it writes into the repository."""
     loader = importlib.machinery.SourceFileLoader("nb_pins_tool", str(ROOT / "tools" / "pins"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
@@ -49,7 +50,7 @@ def test_every_pin_is_read_from_the_file_that_holds_it_and_has_a_source():
     now = pins.current(pins.checkout(ROOT))
     assert set(now) == set(table)
     assert all(now.values())
-    sources = tool()
+    sources = vendors
     # A pin a person moves has no source: tools/pins leaves it.
     by_hand = {name for name, pin in table.items() if pin.get("by_hand")}
     assert by_hand == {"debian"}
@@ -137,7 +138,7 @@ def test_an_update_asks_only_about_big_steps_of_what_the_server_runs():
 
 
 def test_a_new_minecraft_waits_for_its_paper_and_fabric_and_then_for_the_owner(monkeypatch):
-    sources, now = tool(), pins.current(pins.checkout(ROOT))
+    sources, now = vendors, pins.current(pins.checkout(ROOT))
     table = pins.table()
     assert table["minecraft"]["hold"] == pins.ALL  # every plugin and mod names one Minecraft
     newer = "99.1"
@@ -158,11 +159,11 @@ def test_a_new_minecraft_waits_for_its_paper_and_fabric_and_then_for_the_owner(m
     monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "paper", follows("paper", False))
     monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "fabric", follows("fabric", True))
     unread = {}
-    assert sources.offered(["minecraft", "paper", "fabric"], False, unread) == {}
+    assert sources.offered(["minecraft", "paper", "fabric"], False, unread, now) == {}
     assert asked == [("paper", newer), ("fabric", newer)] and unread["minecraft"] == "waits for paper"
     monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "paper", follows("paper", True))
     unread = {}
-    assert set(sources.offered(["minecraft", "paper", "fabric"], False, unread)) == {"minecraft", "paper", "fabric"} and unread == {}
+    assert set(sources.offered(["minecraft", "paper", "fabric"], False, unread, now)) == {"minecraft", "paper", "fabric"} and unread == {}
     assert pins.held(table["minecraft"], now["minecraft"], newer)
 
 
@@ -266,19 +267,19 @@ def test_every_pin_tools_pins_moves_is_pin_data_and_holds_a_value_it_may():
         doc = yaml.safe_load((ROOT / path).read_text())
         for key in keys:
             pins.check(path, key, pins._at(doc, key))
-    assert tool().CATALOG == pins.CATALOG
+    assert vendors.CATALOG == pins.CATALOG
 
 
 def test_a_source_that_answers_what_no_pin_may_hold_moves_nothing(monkeypatch):
-    sources, table = tool(), pins.table()
+    sources, table, now = vendors, pins.table(), pins.current(pins.checkout(ROOT))
     pin = table["step-ca"]
     monkeypatch.setitem(sources.SOURCES, "step-ca", lambda: [(pin["file"], pin["key"], INJECTED)])
     monkeypatch.setitem(sources.SOURCES, "tailscale", lambda: [(pins.CATALOG, "images.release.version", "14")])
     unread = {}
-    assert sources.offered(["step-ca", "tailscale"], False, unread) == {}
+    assert sources.offered(["step-ca", "tailscale"], False, unread, now) == {}
     assert set(unread) == {"step-ca", "tailscale"}
     with pytest.raises(NullBillError):
-        sources.write([(pin["file"], pin["key"], INJECTED)])
+        tool().write([(pin["file"], pin["key"], INJECTED)])
 
 
 @pytest.fixture(scope="module")
@@ -326,7 +327,7 @@ def apt_repository(sources, signer, tmp_path, monkeypatch, versions, tamper=Fals
 
 
 def test_apt_versions_come_only_from_an_index_the_pinned_key_signs(signer, tmp_path, monkeypatch):
-    sources = tool()
+    sources = vendors
     good = [("step-ca", "0.30.2-1"), ("step-ca", "0.30.3-1"), ("step-cli", "0.31.0-1")]
     apt_repository(sources, signer, tmp_path, monkeypatch, good)
     assert {key: value for _, key, value in sources.step_ca()}["step_ca_version"] == "0.30.3-1"
@@ -353,7 +354,7 @@ def test_apt_versions_come_only_from_an_index_the_pinned_key_signs(signer, tmp_p
 
 
 def test_the_container_template_comes_only_from_the_index_proxmox_signs(signer, tmp_path, monkeypatch):
-    sources = tool()
+    sources = vendors
     sign, public = signer
     url, role, sha_key = sources.PROXMOX_KEYRING
     defaults = tmp_path / "ansible" / "roles" / role / "defaults" / "main.yml"
@@ -380,7 +381,7 @@ def test_the_container_template_comes_only_from_the_index_proxmox_signs(signer, 
 
 
 def test_fabric_libraries_come_only_from_fabrics_maven_or_maven_central(monkeypatch):
-    sources = tool()
+    sources = vendors
     jar = b"jar"
     loaders = json.dumps([{"loader": {"version": "0.20.1", "stable": True}}]).encode()
 

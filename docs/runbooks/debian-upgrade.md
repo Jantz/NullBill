@@ -6,13 +6,16 @@ installs what is new each night. Why it is built this way:
 
 | What | Where |
 |---|---|
-| What waits, what the last night did, the switch for nightly updates | the page's **Updates** |
+| What waits, what the last night did, the switches for each night's parts | the page's **Updates** |
 | What the next setup run upgrades | the page's **Setup**, **Review and run** |
 | What is pinned now | `tools/pins list` in `/opt/nullbill` |
 
 ## 1. What happens each night
 
-You need: nothing. It is on unless you turn it off on **Updates**.
+You need: nothing. It is on unless you turn it off on **Updates**, where
+each part has its own switch: **New program versions every night**,
+**Proxmox updates on the host every night** and **Restart the host when
+an update needs it**.
 
 1. Once a day the repository moves every version to the vendor's newest
    stable one, runs every check with them, and only then publishes it.
@@ -21,8 +24,12 @@ You need: nothing. It is on unless you turn it off on **Updates**.
    security updates install every night as before. The hours are by the
    clock of the NullBill container, which may be UTC and not your time;
    `date` in the container says.
-3. You get one message on your alert topic when something was installed
-   and set up, and one when something waits for you.
+3. Then the server asks each vendor itself for its newest stable version,
+   so it stays current when GitHub's job did not run (section 5).
+4. Then the host gets Proxmox's and Debian's point updates, and restarts
+   when a new kernel waits and nothing is in use (section 6).
+5. In the morning you get one message, "NullBill updates", with what was
+   installed, what was put back and what waits for you.
 
 The night installs only new versions of programs. An update that changes
 NullBill itself waits for you: **Updates** says so, you get one message,
@@ -146,3 +153,66 @@ your kept disks, which the upgrade does not touch.
 After putting a guest back, delete its line from
 `/var/lib/nullbill/releases.json` in the NullBill container if it has one,
 so the next setup run looks at the guest again.
+
+## 5. New versions the server finds itself
+
+You need: nothing.
+
+Each night the NullBill container asks every vendor for its newest stable
+version, with the same checksums and signatures as the repository's job.
+What it installs is written in `/var/lib/nullbill/pins.local.yaml` in the
+NullBill container, not in NullBill's own files, and **Updates** lists it
+under "Newer here than in this NullBill". When **Update NullBill** brings the same or
+a newer version, the server's own line is dropped.
+
+For each new version the server:
+
+1. runs the checks,
+2. takes a Proxmox snapshot `nb-before-pins` of each guest it changes (a
+   backup where Proxmox cannot snapshot),
+3. sets up only what uses that program, and
+4. runs the checks again.
+
+When setup fails or a check that passed before fails now, the guest goes
+back to its snapshot, the version before is set up again, and the new
+version is marked as failed. It is not tried again by itself: **Updates**
+lists it under "Waits for your yes" as "Failed here, put back", and the
+button there tries it once more. A big step (a new major version, a new Minecraft or
+Terraria) waits there the same way and installs only when you press it.
+The alert `UpdatesWaiting` names what waits for you after an hour.
+
+To go back from a version that was installed and passed its checks, put
+the guest back from `nb-before-pins` as section 4 says (it stays until
+the next new version for that guest), then in the NullBill container
+move the program's entry in `pins.local.yaml` from `installed:` to
+`failed:` so the night does not install it again, and run setup.
+
+Not followed this way: LiteLLM, and Debian itself (section 2). Both come
+with **Update NullBill**.
+
+## 6. Proxmox updates and the host's restart
+
+You need: nothing. The host uses Proxmox's no-subscription repository.
+
+Each night the host installs Proxmox VE's and Debian's point updates
+(Proxmox 9.1 to 9.2, say), never a new major version. It first works out
+what the upgrade would do and stops before installing anything when it
+would remove a package or move Proxmox or Debian to a new major; then
+**Updates** and the morning message say why, and the alert names it.
+While Proxmox restarts its services the host refuses SSH for some
+minutes; NullBill waits for it. Afterwards it starts any Proxmox service
+the upgrade left stopped and builds the NVIDIA driver's module for the
+new kernel.
+
+The host restarts at night only when a new kernel or microcode waits and
+all of this holds: nobody is playing on a game server, no backup runs,
+the driver's module is built for the new kernel, and with backups on,
+each guest's last backup is less than 26 hours old. Otherwise the next
+night tries again, and the morning message says why. After the restart
+NullBill checks that every guest that starts at boot runs, runs every
+check, and says in the morning what failed. Turn **Restart the host when
+an update needs it** off on **Updates** to restart the host yourself,
+from Proxmox's **Reboot**.
+
+The host's log of the night is in `journalctl -u nb-host-update` on the
+host, and its last result in `/var/lib/nullbill/host-update.json` there.

@@ -1779,6 +1779,21 @@ class Tools:
             ]
         nightly = version.get("nightly") or {}
         out["updates_install_by_themselves_each_night"] = bool(nightly.get("enabled"))
+        # The night's own parts (nullbill/nightly.py), each with the owner's switch.
+        if nightly.get("parts"):
+            out["each_night"] = {
+                "new_program_versions": nightly["parts"].get("pins"),
+                "proxmox_updates_on_the_host": nightly["parts"].get("host"),
+                "host_restart_when_needed": nightly["parts"].get("reboot"),
+            }
+        own = version.get("own") or {}
+        if own.get("pending"):
+            out["waits_for_the_owner_on_updates"] = [
+                f"{s['title']} {s['from']} to {s['to']}" + (" (failed here, put back)" if s.get("why") == "failed" else " (a big step)")
+                for s in own["pending"]
+            ]
+        if own.get("installed"):
+            out["newer_here_than_this_nullbill"] = [f"{s['title']} {s['version']}" for s in own["installed"]]
         if (nightly.get("ended") or {}).get("text"):
             out["last_night"] = nightly["ended"]["text"]
         return yaml.safe_dump(out, sort_keys=False, width=200)

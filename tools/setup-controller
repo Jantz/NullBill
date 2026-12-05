@@ -35,7 +35,7 @@ fetch() { # url sha256 dest [sha512sum]
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq --no-install-recommends python3-venv git openssh-client age curl ca-certificates >/dev/null
+apt-get install -y -qq --no-install-recommends python3-venv git openssh-client age curl ca-certificates gpg gpgv >/dev/null
 
 # Made again when its Python is gone, as after a Debian upgrade.
 if ! "$root/venv/bin/python3" -c 'import pip' 2>/dev/null; then

@@ -9,7 +9,18 @@ from typing import Any
 import yaml
 from jsonschema import Draft202012Validator
 
+from nullbill import localpins
 from nullbill.errors import NullBillError
+
+# The NULLBILL_HOME whose local pins (localpins.py) the catalog takes: set by
+# the command line and the page for the server's own home, never by tests
+# that do not ask for it, so the goldens read the checkout alone.
+LOCAL_HOME: Path | None = None
+
+
+def use_local_pins(home: Path | None) -> None:
+    global LOCAL_HOME
+    LOCAL_HOME = home
 
 
 @functools.cache
@@ -167,6 +178,7 @@ def _power_defaults(model: dict) -> None:
 def build_model(config: dict) -> dict:
     _check("config", config, "config.yaml")
     catalog = _data("catalog.yaml")
+    localpins.put_catalog(catalog, localpins.catalog(LOCAL_HOME))
     _check("model", catalog, "catalog.yaml")
     model = merge(catalog, config)
     _more_games(model, catalog, config)

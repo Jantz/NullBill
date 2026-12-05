@@ -897,6 +897,9 @@ select:disabled { color: var(--text-3); background: var(--bg-sub); cursor: not-a
 .changes code { background: none; padding: 0; }
 .tag { padding: 0 7px; border: 1px solid var(--warn-line); border-radius: 9px; background: var(--warn-bg); color: var(--warn); font-size: 11px; font-weight: 500; line-height: 18px; white-space: nowrap; }
 .tag.done { border-color: var(--line); background: none; color: var(--text-3); }
+.tag.bad { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
+.changes .btn { order: 3; }
+#nightly-last .say-list { margin: 2px 0 6px; }
 .setting-wide { grid-column: 1 / -1; min-width: 0; }
 .setting dd > .status { flex-wrap: wrap; white-space: normal; row-gap: 0; }
 .review-part { margin-top: 24px; max-width: 920px; }

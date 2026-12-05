@@ -169,10 +169,10 @@ installed. UPnP stays with Debian's `upnpc`.
 ## Not followed
 
 OpenTofu and its Proxmox provider, sops, Ansible and its collections,
-gitleaks, the models' files, the NVIDIA driver, and Proxmox VE itself
-(the host installs Debian's security updates only; a PVE major release is
-the owner's step). They move by hand, as before. A model is a choice, not
-a version.
+gitleaks, the models' files and the NVIDIA driver. They move by hand, as
+before. A model is a choice, not a version. Proxmox VE's point releases
+are followed on the host since the amendment below; a major release of
+Proxmox VE or Debian stays the owner's step.
 
 ## Consequences
 
@@ -225,6 +225,104 @@ Found by a review of the first version (2026-11-13) and left as they are:
   database from 15 was not moved in a check. The postgres guest's
   snapshot from the same run is the way back.
 
+## Amendment, 2026-12-05: the server follows its vendors itself
+
+Status: accepted (the owner asked for it, 2026-12-05: keep the server up
+to date without GitHub; Grafana 13.3.1 to 13.3.2 and Loki 3.7.9 to 3.7.11
+should install overnight by themselves, and so should a Proxmox 9.x point
+release).
+
+### Context
+
+The daily job above moves pins on GitHub, and a server takes them only
+through the night's update from main. When GitHub's job fails, waits on a
+check or is off, nothing moves, and the owner decided on 2026-11-18 that
+the night installs only pin data unattended: any change to NullBill's own
+code waits for **Update NullBill**. That stays. Proxmox VE itself got
+Debian's security updates only, and a PVE point release waited for the
+owner by hand.
+
+### Decision
+
+The NullBill container asks the vendors itself, in the same window
+(03:00 to 05:59, `nullbill nightly <part>`, one job per part started by
+the page, each part with its own switch on **Updates**):
+
+- **pins**: `nullbill/vendors.py` holds the readers `tools/pins` used
+  (moved there, one copy): the same checksums, signatures and signed
+  InRelease indexes, every value checked against `pins.WRITES` before it
+  is kept, and a vendor that offers less than what runs is ignored.
+  What moves is kept in `$NULLBILL_HOME/pins.local.yaml`, outside the git
+  checkout (`nullbill/localpins.py`). Setup takes those values over the
+  checkout's: a role's defaults as extra vars for each playbook whose
+  inputs include that defaults file (also in the preview and the skip
+  digest, so a moved pin runs its playbook again), catalog values in
+  `model.build_model`. An entry counts only while it is newer than the
+  checkout's pin, so a newer pin from **Update NullBill** replaces it and
+  nothing goes back by itself. The file is read through the same checks
+  when it is used; an entry that fails them is ignored.
+- A step `pins.held` calls big (a new major, any Minecraft or Terraria
+  version) is written as `waiting` and shown on **Updates** under
+  "Waits for your yes". It installs only after the owner presses its
+  button there (`/api/updates/install`, `nightly pins --yes NAME`), with
+  the same guard. Pins that move together (Minecraft, Paper and Fabric;
+  Jellyfin and its ffmpeg) are one step: one held member holds the rest.
+- The guard per step: verify once before; a PVE snapshot `nb-before-pins`
+  of every built guest the step's playbooks reach (the night before's is
+  replaced), else a vzdump to PBS or `local`; then only the stages those
+  playbooks belong to (`run_apply(only=...)`, plus the table's `stages`
+  for pins no playbook names, such as the CI runner); then verify. Any
+  failure of a stage, its role checks included, or a check that passed
+  before and fails now, rolls the guests back from their snapshots
+  (started again only if they ran), puts the earlier local pin back,
+  runs the same stages again with it (for what has no snapshot: the host,
+  a guest copied as a backup, a CI image), and marks the version `failed`.
+  A failed version is not tried again by itself; **Updates** lists it
+  with the same button.
+- Not followed here: LiteLLM (its lock is compiled by uv from PyPI's
+  resolution, which the controller does not carry) and anything marked
+  `by_hand` (Debian, which moves with the release stage). Images are kept
+  for what setup makes next; no stage runs for them. Nothing runs while
+  saved choices wait for review, a removal waits, or guests wait for the
+  Debian upgrade.
+- **host**: `data/nb-host-update`, copied to the host each night and run
+  there as a transient unit: `apt-get update`, then a simulated
+  `dist-upgrade` from the repositories the host has (pve-no-subscription
+  and Debian's). It stops before installing when the simulation would
+  remove any package or move `proxmox-ve`, `pve-manager` or `base-files`
+  to another first number. pve-cluster restarts during the upgrade and
+  root's SSH keys live in `/etc/pve/priv`, so the controller polls the
+  unit's result file and keeps asking while SSH is refused (an hour at
+  most). After it, every enabled PVE daemon that is not running is
+  restarted (pvestatd stopped on a 9.2 to 9.3 upgrade), and DKMS modules
+  are built for the kernel that boots next.
+- **reboot**: when a new kernel, microcode or `/run/reboot-required`
+  waits, the host restarts only if no game server has players (`nb-game
+  players`; a server that does not answer counts as used), no vzdump
+  task runs, every DKMS module is built for the next kernel, and, with
+  backups on, every guest's newest backup is younger than 26 hours.
+  Otherwise the next night asks again. After the restart the page checks
+  that every `onboot: 1` guest runs and runs verify.
+- Each morning one ntfy message ("NullBill updates") says what was
+  installed, rolled back, failed and waits. `nb_updates_waiting` (one
+  series per update that waits for the owner's yes or keeps failing,
+  written by the controller to the host's textfile collector and read
+  from `job="host"` only) drives `UpdatesWaiting`, which names them.
+
+### Consequences
+
+- A server is current without GitHub: a vendor's release reaches it the
+  night after the vendor publishes it, guarded by the server's own checks
+  instead of CI's. A break neither the role checks nor verify see does
+  reach it; the snapshot `nb-before-pins` stays until the next new
+  version, and docs/runbooks/debian-upgrade.md says how to go back.
+- What runs can differ from the checkout: **Updates** lists each local
+  pin beside the checkout's, and the page agent's status says so.
+- The controller needs network to the vendors, and gpg and gpgv
+  (setup-controller installs them).
+- Services restart at night for a new version, as before, and the host
+  restarts at night when its kernel moved and nothing is in use.
+
 ## Not tested on Proxmox VE
 
 The upgrade script is tested in a Debian 12 container, the stage against
@@ -241,3 +339,9 @@ Jellyfin's and Tailscale's real packages; the check uses a stand-in
 repository. The first real
 run is the owner's, and docs/runbooks/debian-upgrade.md says how to go
 back.
+
+The amendment's parts were tested with stand-ins (`tests/test_nightly.py`,
+the page's own tests): not run on a real host are the snapshot and
+rollback around a pin, `nb-host-update` against real repositories, SSH
+coming back after pve-cluster's restart, DKMS for a new kernel, and the
+host's restart and the look after it.

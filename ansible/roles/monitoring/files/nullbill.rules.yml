@@ -144,14 +144,18 @@ groups:
         labels: {severity: warn}
         annotations:
           summary: "{{ $labels.instance }} needs a reboot to finish installing updates; restart it when nothing is using it"
-      # Updates that do not install by themselves: Proxmox packages and
-      # point releases on the host, pinned Grafana or smallstep versions.
+      # Updates that wait for the owner's yes or keep failing, one alert
+      # each: the controller's nightly writes them on the host
+      # (nullbill/nightly.py), so only the host's are read.
       - alert: UpdatesWaiting
-        expr: sum by (instance) (apt_upgrades_pending{origin!~".*-security.*"}) > 0
-        for: 14d
+        expr: nb_updates_waiting{job="host"} == 1
+        for: 1h
         labels: {severity: warn}
         annotations:
-          summary: "{{ $labels.instance }} has had updates waiting for two weeks that NullBill does not install by itself; ask the agent which they are"
+          summary: >-
+            {{ $labels.title }} {{ $labels.step }} {{ if eq $labels.why "failed" }}failed here and was rolled back; open
+            Updates on the page and press Try again, or wait for a newer version{{ else }}waits for your yes; open Updates
+            on the page and press Install{{ end }}
   # Backups: nb-backup-metrics on the host, hourly (ansible/roles/host_baseline).
   # A failed nightly job shows as the guest's newest backup growing old.
   - name: nullbill-backups

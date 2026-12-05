@@ -28,7 +28,7 @@ scrape_configs:
     # fresh. The rules and the page read them from job="host" alone too.
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: "nb_(power|backup|legacy|ci|pve)_.*"
+        regex: "nb_(power|backup|legacy|ci|pve|updates)_.*"
         action: drop
 {% if monitoring_host_target %}
   - job_name: host

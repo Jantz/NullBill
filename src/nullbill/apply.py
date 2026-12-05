@@ -43,6 +43,7 @@ from nullbill import (
     lan,
     legacy,
     llm,
+    localpins,
     media,
     names,
     owner,
@@ -369,6 +370,8 @@ def run_playbooks(
     good run had the same inputs is left out, unless it is in force.
     fresh: host vars made anew for each run (a one-time token), passed on
     but not part of the inputs."""
+    # This server's own pins stand over the checkout's (localpins.py).
+    variables = variables | localpins.variables(ctx.home, playbook)
     away = card_away(ctx) if any(name in desktop.takes_from(ctx.bare) for name in targets) else {}
     for name in [n for n in targets if n in away]:
         away_note(ctx, stage, name)
@@ -2782,7 +2785,9 @@ def bake(ctx: Context, name: str, guest: dict) -> bool:
     # And the Debian it was made from: OpenTofu keeps a VM's image, so an
     # image from the release before is made again here, not upgraded.
     made_from = {"release": ctx.model["images"]["release"]["codename"]}
-    inputs = hashlib.sha256(json.dumps(runner | made_from, sort_keys=True).encode()).hexdigest()
+    # A runner this server moved itself (localpins.py) is baked in too.
+    own = localpins.variables(ctx.home, "ci-runner.yml")
+    inputs = hashlib.sha256(json.dumps(runner | made_from | ({"pins": own} if own else {}), sort_keys=True).encode()).hexdigest()
     inputs_file = f"{BAKING_DIR}/{name}.inputs"
     config = host_out(ctx, "ci", f"qm config {vmid}")
     if "template: 1" in config:
@@ -3510,7 +3515,8 @@ class Step:
 
 def step(ctx: Context, stage: str, playbook: str, machine: str | None, inputs: dict, read: tuple[str, ...] = ()) -> Step:
     reached = {k: v for k, v in connection(ctx, machine).items() if not k.startswith("ansible_")}
-    return Step(stage, playbook, machine, reached | inputs, read)
+    # As run_playbooks passes them: this server's own pins over the checkout's.
+    return Step(stage, playbook, machine, reached | inputs | localpins.variables(ctx.home, playbook), read)
 
 
 def foresee_host(ctx: Context) -> list[Step]:
@@ -3818,22 +3824,26 @@ def controller_release(ctx: Context) -> None:
 BEFORE_RELEASE = ("render", "tailnet", "host", "tofu", "release", "verify")
 
 
-def run_apply(ctx: Context, stages: list[Stage] = STAGES, only: str | None = None) -> None:
+def run_apply(ctx: Context, stages: list[Stage] = STAGES, only: str | set[str] | None = None) -> None:
+    """only: one stage, or several (the nightly's own pins run the stages
+    whose pins moved), each in apply's order."""
     names = [n for n, _ in stages]
-    if only is not None and only not in names:
-        raise NullBillError(f"unknown stage {only!r}; stages are {', '.join(names)}")
-    if only not in (None, *BEFORE_RELEASE):
+    chosen = None if only is None else {only} if isinstance(only, str) else set(only)
+    unknown = sorted((chosen or set()) - set(names))
+    if unknown:
+        raise NullBillError(f"unknown stage {unknown[0]!r}; stages are {', '.join(names)}")
+    if chosen is not None and chosen - set(BEFORE_RELEASE):
         waiting = release.unknown(ctx.home, ctx.bare, ctx.model, built_guests(ctx.home, ctx.bare))
         if waiting:
             rel = ctx.model["images"]["release"]
             raise ApplyError(
-                only,
+                ", ".join(n for n in names if n in chosen),
                 f"{_and(waiting)} {'was' if len(waiting) == 1 else 'were'} built before guests ran Debian {rel['version']}, "
                 "which this stage's setup is written for. Run setup in full once, from Setup, Review and run: it upgrades them first",
             )
     try:
         for name, stage in stages:
-            if only in (None, name):
+            if chosen is None or name in chosen:
                 # The page follows apply by these lines (nullbill/web/progress.py).
                 print(f"{STAGE_MARK}{name}, {time.strftime(STAGE_TIME)}", flush=True)
                 stage(ctx)
