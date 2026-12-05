@@ -16,8 +16,8 @@ Desktop alone.
 In the guest, Fedora's own drivers (Mesa: NVK on NVIDIA, radeonsi on AMD,
 iris on Intel), so a daily update never leaves the screen without a
 driver; KDE's own RDP server, KRDP, which signs in with the desktop
-user's password and gives a remote client a screen of its own size while
-the server's monitor goes dark; Plasma Login Manager signs that user in at
+user's password and shows a remote client the session on the server's
+screen; Plasma Login Manager signs that user in at
 boot and Plasma locks at once, so a session is there to connect to and
 the monitor shows a lock screen.
 """

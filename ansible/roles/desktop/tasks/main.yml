@@ -142,8 +142,10 @@
 
 # The defaults every user reads, made immutable ($i): the port is the one
 # the firewall opens, sign-in is the desktop user's own password (PAM), and
-# a remote client gets a screen of its own size while the monitor at the
-# server goes dark (ExclusiveMode).
+# a remote client sees the session on the server's screen. Not
+# ExclusiveMode: KRDP then hands the seat to the greeter at each
+# connection, the user's session goes inactive and the client gets black
+# (KDE bugs 527191, 527499, 528634; the first real desktop did that).
 - name: KDE's Remote Desktop server settings
   ansible.builtin.copy:
     dest: /etc/xdg/krdpserverrc
@@ -154,7 +156,7 @@
       ListenPort={{ desktop_port }}
       SystemUserEnabled=true
       Autostart=true
-      ExclusiveMode=true
+      ExclusiveMode=false
       {% if desktop_cert | length > 0 %}
       AutogenerateCertificates=false
       Certificate=/etc/nullbill/desktop/krdp.crt

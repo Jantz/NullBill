@@ -57,7 +57,7 @@ pass "daily updates install by themselves, node_exporter reads the update metric
 [ "$(stat -c '%U:%G %a' /etc/nullbill/desktop/krdp.key)" = "root:owner 640" ] || fail "the key is the desktop user's to read only"
 grep -qx "ListenPort=3389" /etc/xdg/krdpserverrc || fail "port"
 grep -qx "SystemUserEnabled=true" /etc/xdg/krdpserverrc || fail "sign in with the system password"
-grep -qx "ExclusiveMode=true" /etc/xdg/krdpserverrc || fail "a screen of the client's own"
+grep -qx "ExclusiveMode=false" /etc/xdg/krdpserverrc || fail "the session on the server's screen, not the greeter's seat"
 grep -qx "AutogenerateCertificates=false" /etc/xdg/krdpserverrc || fail "no certificate of KRDP's own"
 
 # KRDP as the session would start it, without a compositor to stream.

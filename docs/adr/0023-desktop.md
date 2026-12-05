@@ -84,8 +84,11 @@ picture is checked only on the QEMU VM's virtual screen.
   skips its checks saying why.
 - **KRDP for remote use.** KDE's own server, in the user's own session,
   signing in with the desktop user's system password through PAM; port 3389
-  from the owner's devices only (`role:owner`). `ExclusiveMode`: a client
-  gets a screen of its own size while the monitor at the server goes dark.
+  from the owner's devices only (`role:owner`). Not `ExclusiveMode`
+  (2026-12-05): a client sees the session on the server's screen. With
+  it, KRDP hands the seat to the greeter at every connection, the user's
+  session goes inactive and the client gets black (KDE bugs 527191,
+  527499, 528634), which the first real desktop did.
   Its certificate is the browser CA's for the desktop's name and address
   (docs/runbooks/trust-this-server.md), so a device that trusts the server
   trusts the desktop.

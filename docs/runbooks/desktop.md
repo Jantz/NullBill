@@ -47,8 +47,8 @@ page, **KDE desktop**, the eye beside the password).
    - Windows: **Remote Desktop Connection**.
    - Mac, iPhone, iPad, Android: Microsoft's **Windows App**, **Add PC**.
    - Linux: KRDC or Remmina.
-4. The desktop opens at your window's size. The monitor at the server goes
-   dark while you are connected and shows the lock screen again after.
+4. You see the desktop as the monitor at the server shows it, at its size:
+   the lock screen first, where the same password opens it.
 
 ## 3. Use it at the server
 
