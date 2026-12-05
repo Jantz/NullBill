@@ -1200,6 +1200,32 @@ def test_a_pbs_vm_made_again_by_an_earlier_run_waits_too(ctx):
     assert "TF_VAR_pbs_fingerprint" not in first_plan
 
 
+def test_a_container_is_shut_down_before_opentofu_deletes_it(ctx):
+    """Deleting the Terraria container timed out in the provider's 60 s
+    shutdown, though it stopped cleanly after 57 s."""
+    c = ctx("small")
+    c.remove_guests = True
+    (c.home / "removals.json").write_text('{"guests": ["terraria"]}\n')
+    gone = removal("terraria", kind="container")
+    gone["change"]["before"] = {"vm_id": 2026}
+    c.reach.tofu_changes = [gone]
+    real = c.reach.host
+
+    def host(command, stdin=None, timeout=900):
+        if command.startswith("pct status 2026 "):
+            c.reach.calls.append(("host", command))
+            return 0, "", ""
+        return real(command, stdin, timeout)
+
+    c.reach.host = host
+    apply.stage_tofu(c)
+    shutdown = [call for call in c.reach.calls if call[0] == "host" and "pct shutdown 2026" in call[1]]
+    assert shutdown and "--timeout 120 --forceStop 1" in shutdown[0][1]
+    deletes = ["local", ["tofu", "apply", "-input=false", "-no-color", "nullbill.tfplan"]]
+    order = [call for call in c.reach.calls if call in shutdown or list(call[:2]) == deletes]
+    assert order[0] in shutdown and len(order) == 2, "shut down before the apply that deletes it"
+
+
 PLAN = ["tofu", "plan", "-input=false", "-no-color", "-out=nullbill.tfplan"]
 ROUTER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouterNewKeyFromInsideTheVMxxxxxxxxxxxx"
 

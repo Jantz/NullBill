@@ -1501,6 +1501,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr102"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1568,6 +1569,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr106"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1635,6 +1637,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr101"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1702,6 +1705,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr102"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1769,6 +1773,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr101"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1836,6 +1841,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr101"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1903,6 +1909,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr102"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -1970,6 +1977,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr102"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -2038,6 +2046,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
           "proxmox_network_linux_bridge.vmbr103",
           "proxmox_virtual_environment_pool.agent_managed"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -2107,6 +2116,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
           "proxmox_network_linux_bridge.vmbr104",
           "proxmox_virtual_environment_pool.agent_managed"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",
@@ -2176,6 +2186,7 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "depends_on": [
           "proxmox_network_linux_bridge.vmbr104"
         ],
+        "timeout_delete": 180,
         "lifecycle": {
           "ignore_changes": [
             "operating_system",

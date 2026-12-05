@@ -162,3 +162,10 @@ def test_the_provider_lock_holds_the_pinned_provider_with_its_hashes(facts):
     found = re.search(r'provider "registry\.opentofu\.org/(\S+)" \{\s+version\s+= "([^"]+)"\s+constraints = "([^"]+)"', lock)
     assert found and found.groups() == (PROVIDER["source"], PROVIDER["version"], PROVIDER["version"])
     assert re.search(r'"h1:[A-Za-z0-9+/]{43}="', lock) and re.search(r'"zh:[0-9a-f]{64}"', lock)
+
+
+def test_containers_get_time_to_shut_down_before_they_are_deleted(facts):
+    """The provider's own 60 s ran out on a game server saving its world."""
+    config, _, _ = rendered(facts, "large")
+    containers = config["resource"]["proxmox_virtual_environment_container"].values()
+    assert {ct["timeout_delete"] for ct in containers} == {180}

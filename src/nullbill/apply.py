@@ -784,7 +784,9 @@ def run_tofu(ctx: Context, stage: str, init: bool, replace: tuple[str, ...] = ()
             forget_pbs(ctx, stage, "is made anew in this run")
             env = {k: v for k, v in env.items() if k.removeprefix("TF_VAR_") not in PBS_FORGET}
             changes = tofu_plan(ctx, stage, work, env, replace)
-        check_removals(ctx, stage, guest_removals(changes, replace))
+        removing = guest_removals(changes, replace)
+        check_removals(ctx, stage, removing)
+        shut_down_removed(ctx, stage, changes, removing)
         ctx.say(f"{stage}: tofu apply")
         rc, _ = ctx.reach.local(["tofu", "apply", "-input=false", "-no-color", PLAN_FILE], work, env)
         if rc != 0:
@@ -810,6 +812,28 @@ def tofu_plan(ctx: Context, stage: str, work: Path, env: dict, replace: tuple[st
     if rc != 0:
         raise ApplyError(stage, f"tofu show failed (exit {rc})")
     return json.loads(shown or "{}")
+
+
+# A container's clean shutdown before OpenTofu deletes it: a game server
+# saves its world on the way down (Terraria took 57 s), past the provider's
+# own wait (tofu.CONTAINER_DELETE_S less 5 s, from the state of the run that
+# made the container). Then stopped, as nb-power does.
+SHUTDOWN_S = 120
+
+
+def shut_down_removed(ctx: Context, stage: str, shown: dict, removing: list[str]) -> None:
+    """Shut down each container the confirmed plan deletes, so OpenTofu
+    finds it stopped and deletes it at once."""
+    for change in shown.get("resource_changes") or []:
+        if change.get("type") != "proxmox_virtual_environment_container" or change.get("name") not in removing:
+            continue
+        vmid = int((change.get("change", {}).get("before") or {}).get("vm_id") or 0)
+        if not vmid:
+            continue
+        shutdown = f"pct shutdown {vmid} --timeout {SHUTDOWN_S} --forceStop 1"
+        command = f"pct status {vmid} | grep -q 'status: running' || exit 0; {shutdown}"
+        ctx.say(f"{stage}: shutting {change['name']} down before it is deleted")
+        host_out(ctx, stage, command, timeout=SHUTDOWN_S + 90)
 
 
 def guests_made(shown: dict) -> list[str]:

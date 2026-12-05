@@ -126,6 +126,13 @@ def _on_demand(resource: dict, guest: dict, on_boot: str) -> dict:
     return _ignore(resource, "started")
 
 
+# How long the provider waits to delete a container, which it shuts down
+# first for this less 5 s, then stops. Its own 60 s timed out on a game
+# server that saved its world for 57 s; apply shuts a container down itself
+# first as well (apply.shut_down_removed).
+CONTAINER_DELETE_S = 180
+
+
 def _container(name: str, guest: dict, plan: dict, model: dict, storage: str) -> dict:
     zone = guest["zone"]
     index, host = model["zones"][zone]["index"], model["services"][name]["id"]
@@ -155,6 +162,7 @@ def _container(name: str, guest: dict, plan: dict, model: dict, storage: str) ->
             "user_account": {"keys": KEYS},
         },
         "depends_on": [_bridge_ref(plan["zones"][zone]["bridge"])],
+        "timeout_delete": CONTAINER_DELETE_S,
     }
     # The template is what a container is made from. A newer pin must not
     # make OpenTofu replace a container that exists, with all it holds; the
