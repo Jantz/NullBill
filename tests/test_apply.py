@@ -1084,6 +1084,73 @@ def test_a_vm_opentofu_made_again_has_its_old_host_key_forgotten(ctx):
     assert known.read_text() == "10.42.2.10 ssh-ed25519 AAAAother\n"
 
 
+def with_ctimes(c, ctimes):
+    """qm config shows each VM's creation time as PVE's meta line does."""
+    real = c.reach.host
+
+    def host(command, stdin=None, timeout=900):
+        rc, out, err = real(command, stdin, timeout)
+        vmid = command.split()[2] if command.startswith("qm config ") else None
+        if vmid in ctimes:
+            return 0, out + f"meta: creation-qemu=10.0.2,ctime={ctimes[vmid]}\n", err
+        return rc, out, err
+
+    c.reach.host = host
+
+
+def full_apply_fails(c):
+    real = c.reach.local
+
+    def local(argv, cwd, env, capture=False):
+        if argv == ["tofu", "apply", "-input=false", "-no-color", "nullbill.tfplan"]:
+            real(argv, cwd, env, capture)
+            return 1, ""
+        return real(argv, cwd, env, capture)
+
+    c.reach.local = local
+
+
+def test_a_vm_made_again_by_a_failed_tofu_run_has_its_old_key_forgotten(ctx):
+    """OpenTofu made the router again and then failed: the old key was still
+    pinned, a fresh image has no guest agent to read the new one from, and
+    every later stage failed with REMOTE HOST IDENTIFICATION HAS CHANGED."""
+    c = ctx("small")
+    ctimes = {"2001": "1700000000", "2015": "1700000000"}
+    with_ctimes(c, ctimes)
+    apply.stage_tofu(c)
+    known = c.home / "known_hosts"
+    known.write_text(hashed("10.42.1.1", "AAAArouter") + "10.42.2.10 ssh-ed25519 AAAAother\n")
+    full_apply_fails(c)
+    real = c.reach.local
+
+    def remake(argv, cwd, env, capture=False):
+        if argv[:2] == ["tofu", "apply"] and "nullbill.tfplan" in argv:
+            ctimes["2001"] = "1700000999"
+        return real(argv, cwd, env, capture)
+
+    c.reach.local = remake
+    with pytest.raises(ApplyError, match="tofu apply failed"):
+        apply.stage_tofu(c)
+    assert known.read_text() == "10.42.2.10 ssh-ed25519 AAAAother\n"
+    assert json.loads((c.home / "vm-ctimes.json").read_text())["router"] == "1700000999"
+
+
+def test_a_vm_the_host_does_not_show_keeps_its_record(ctx):
+    c = ctx("small")
+    (c.home / "vm-ctimes.json").write_text('{"router": "1700000000"}\n')
+    real = c.reach.host
+    c.reach.host = lambda command, stdin=None, timeout=900: (
+        (2, "", "Configuration file 'nodes/pve/qemu-server/2001.conf' does not exist\n")
+        if command.startswith("qm config 2001")
+        else real(command, stdin, timeout)
+    )
+    known = c.home / "known_hosts"
+    known.write_text("10.42.1.1 ssh-ed25519 AAAArouter\n")
+    apply.forget_remade_vms(c)
+    assert known.read_text() == "10.42.1.1 ssh-ed25519 AAAArouter\n"
+    assert json.loads((c.home / "vm-ctimes.json").read_text())["router"] == "1700000000"
+
+
 PLAN = ["tofu", "plan", "-input=false", "-no-color", "-out=nullbill.tfplan"]
 ROUTER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouterNewKeyFromInsideTheVMxxxxxxxxxxxx"
 

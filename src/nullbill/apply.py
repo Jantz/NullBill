@@ -1624,9 +1624,12 @@ def stage_tofu(ctx: Context) -> None:
     backup_disk(ctx)
     place_datastore(ctx)
     storage_disks(ctx)
-    run_tofu(ctx, "tofu", init=True, downloads=True)
-    grow_disks(ctx)
     forget_remade_vms(ctx)
+    try:
+        run_tofu(ctx, "tofu", init=True, downloads=True)
+    finally:
+        forget_remade_vms(ctx)
+    grow_disks(ctx)
     move_copies(ctx)
     attach_shares(ctx)
     attach_media(ctx)
@@ -2627,14 +2630,20 @@ def forget_host_key(ctx: Context, address: str) -> None:
 
 def forget_remade_vms(ctx: Context) -> None:
     """Forget the pinned host key of each VM OpenTofu made, or made again,
-    since the last apply: its creation time (PVE's meta ctime) changed."""
+    since this was last looked at: its creation time (PVE's meta ctime)
+    changed. Run before OpenTofu and after it, also when it failed: a VM it
+    made again before failing boots with new keys, and a fresh cloud image
+    has no guest agent for pin_host_key to ask. A VM the host does not show
+    (not made yet, or no answer) keeps what was recorded for it."""
     path = ctx.home / "vm-ctimes.json"
     known = json.loads(path.read_text()) if path.exists() else {}
-    now = {}
+    now = dict(known)
     for name, guest in ctx.bare["guests"].items():
         if guest["kind"] != "vm":
             continue
-        config = host_out(ctx, "tofu", f"qm config {guest['vmid']}")
+        rc, config, _ = ctx.reach.host(f"qm config {guest['vmid']}")
+        if rc != 0:
+            continue
         now[name] = next((m.split("=", 1)[1] for m in re.findall(r"ctime=\d+", config)), "")
         if now[name] != known.get(name):
             for address in guest.get("ips", {}).values() if "ips" in guest else [guest.get("ip")]:
