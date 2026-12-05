@@ -1151,6 +1151,55 @@ def test_a_vm_the_host_does_not_show_keeps_its_record(ctx):
     assert json.loads((c.home / "vm-ctimes.json").read_text())["router"] == "1700000000"
 
 
+def local_runs(c):
+    """Each local command with the environment it ran with."""
+    return list(zip((call[1] for call in c.reach.calls if call[0] == "local"), c.reach.envs, strict=True))
+
+
+PBS_SECRETS = {"pbs_fingerprint": "aa:bb:cc", "pbs_token_secret": "old-token", "pbs_encryption_key": "{}"}
+
+
+def test_a_pbs_vm_made_again_waits_for_the_backups_stage(ctx):
+    """OpenTofu made the pbs VM again while the secrets held the old VM's
+    fingerprint and token, so the same run added the host's PBS storage
+    and failed: Can't connect to 10.42.1.15:8007. The two are forgotten and
+    the plan made again without them; the encryption key stays."""
+    c = ctx("small")
+    for name, value in PBS_SECRETS.items():
+        c.secrets.set(name, value)
+    c.reach.tofu_changes = [removal("pbs", actions=("create",))]
+    apply.stage_tofu(c)
+    assert c.secrets.data.get("pbs_encryption_key") == "{}"
+    assert "pbs_fingerprint" not in c.secrets.data and "pbs_token_secret" not in c.secrets.data
+    ran = local_runs(c)
+    plans = [env for argv, env in ran if argv[:2] == ["tofu", "plan"]]
+    assert len(plans) == 2 and plans[0]["TF_VAR_pbs_fingerprint"] == "aa:bb:cc"
+    applied_env = next(env for argv, env in ran if argv[1:2] == ["apply"] and argv[-1] == "nullbill.tfplan")
+    assert "TF_VAR_pbs_fingerprint" not in applied_env and "TF_VAR_pbs_token_secret" not in applied_env
+    assert applied_env["TF_VAR_pbs_encryption_key"] == "{}"
+    assert "tofu: the pbs VM is made anew in this run; its storage and nightly job wait until the backups stage set PBS up on it" in c.log
+
+
+def test_a_pbs_vm_made_again_by_an_earlier_run_waits_too(ctx):
+    """The run that made it again failed before anything was written down:
+    its new creation time says so before OpenTofu plans."""
+    c = ctx("small")
+    ctimes = {"2001": "1700000000", "2015": "1700000000"}
+    with_ctimes(c, ctimes)
+    apply.stage_tofu(c)
+    for name, value in PBS_SECRETS.items():
+        c.secrets.set(name, value)
+    apply.stage_tofu(c)  # the same VM: kept
+    assert c.secrets.data["pbs_fingerprint"] == "aa:bb:cc"
+    ctimes["2015"] = "1700000999"
+    c.reach.calls.clear()
+    c.reach.envs.clear()
+    apply.stage_tofu(c)
+    assert set(c.secrets.data) >= {"pbs_encryption_key"} and "pbs_fingerprint" not in c.secrets.data
+    first_plan = next(env for argv, env in local_runs(c) if argv[:2] == ["tofu", "plan"])
+    assert "TF_VAR_pbs_fingerprint" not in first_plan
+
+
 PLAN = ["tofu", "plan", "-input=false", "-no-color", "-out=nullbill.tfplan"]
 ROUTER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIRouterNewKeyFromInsideTheVMxxxxxxxxxxxx"
 

@@ -738,6 +738,9 @@ FIRST_BACKUP_S = 3 * 3600
 # PVE copying the backups' volume to another storage, as long.
 MOVE_BACKUPS_S = 3 * 3600
 PBS_VARS = ("pbs_fingerprint", "pbs_token_secret", "pbs_encryption_key")
+# What the backups stage reads from a pbs VM; a new VM has others.
+PBS_FORGET = ("pbs_fingerprint", "pbs_token_secret")
+PBS = "pbs"
 
 
 # Pauses between tries of a download: tofu init's provider and the images
@@ -775,15 +778,12 @@ def run_tofu(ctx: Context, stage: str, init: bool, replace: tuple[str, ...] = ()
     # confirm: an unticked box under What to run must not take a VM's disk with it.
     planned = work / PLAN_FILE
     try:
-        ctx.say(f"{stage}: tofu plan")
-        argv = ["tofu", "plan", "-input=false", "-no-color", f"-out={PLAN_FILE}", *(f"-replace={a}" for a in replace)]
-        rc, _ = ctx.reach.local(argv, work, env)
-        if rc != 0:
-            raise ApplyError(stage, f"tofu plan failed (exit {rc})")
-        rc, shown = ctx.reach.local(["tofu", "show", "-json", PLAN_FILE], work, env, capture=True)
-        if rc != 0:
-            raise ApplyError(stage, f"tofu show failed (exit {rc})")
-        changes = json.loads(shown or "{}")
+        changes = tofu_plan(ctx, stage, work, env, replace)
+        if PBS in guests_made(changes) and env.get("TF_VAR_pbs_fingerprint"):
+            # The storage would be added beside a VM with no PBS on it yet.
+            forget_pbs(ctx, stage, "is made anew in this run")
+            env = {k: v for k, v in env.items() if k.removeprefix("TF_VAR_") not in PBS_FORGET}
+            changes = tofu_plan(ctx, stage, work, env, replace)
         check_removals(ctx, stage, guest_removals(changes, replace))
         ctx.say(f"{stage}: tofu apply")
         rc, _ = ctx.reach.local(["tofu", "apply", "-input=false", "-no-color", PLAN_FILE], work, env)
@@ -797,6 +797,19 @@ def run_tofu(ctx: Context, stage: str, init: bool, replace: tuple[str, ...] = ()
         (ctx.home / GUESTS).write_text(json.dumps({"guests": sorted(ctx.bare["guests"])}, indent=2) + "\n")
     finally:
         planned.unlink(missing_ok=True)
+
+
+def tofu_plan(ctx: Context, stage: str, work: Path, env: dict, replace: tuple[str, ...]) -> dict:
+    """Save OpenTofu's plan and return it as tofu show -json gives it."""
+    ctx.say(f"{stage}: tofu plan")
+    argv = ["tofu", "plan", "-input=false", "-no-color", f"-out={PLAN_FILE}", *(f"-replace={a}" for a in replace)]
+    rc, _ = ctx.reach.local(argv, work, env)
+    if rc != 0:
+        raise ApplyError(stage, f"tofu plan failed (exit {rc})")
+    rc, shown = ctx.reach.local(["tofu", "show", "-json", PLAN_FILE], work, env, capture=True)
+    if rc != 0:
+        raise ApplyError(stage, f"tofu show failed (exit {rc})")
+    return json.loads(shown or "{}")
 
 
 def guests_made(shown: dict) -> list[str]:
@@ -2649,7 +2662,22 @@ def forget_remade_vms(ctx: Context) -> None:
             for address in guest.get("ips", {}).values() if "ips" in guest else [guest.get("ip")]:
                 if address:
                     forget_host_key(ctx, address)
+            if name == PBS and name in known:
+                forget_pbs(ctx, "tofu", "was made again")
     path.write_text(json.dumps(now, indent=2) + "\n")
+
+
+def forget_pbs(ctx: Context, stage: str, why: str) -> None:
+    """A new pbs VM has no PBS on it until the backups stage installs it,
+    and another certificate and token after. While the secrets hold the old
+    VM's, OpenTofu adds the host's PBS storage at once and fails ("Can't
+    connect to ...:8007"); without them the storage and the nightly job wait
+    (tofu.WHEN_PBS_READY). The encryption key stays: older backups need it."""
+    if not any(ctx.secrets.data.get(name) for name in PBS_FORGET):
+        return
+    for name in PBS_FORGET:
+        ctx.secrets.drop(name)
+    ctx.say(f"{stage}: the pbs VM {why}; its storage and nightly job wait until the backups stage set PBS up on it")
 
 
 CLUSTER_VMS = "pvesh get /cluster/resources --type vm --output-format json"
