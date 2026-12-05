@@ -208,6 +208,12 @@ class FakeReach:
             return 0, "", ""
         if command.startswith((apply.COPY, "systemd-run ", "systemctl is-active nb-legacy-copy-", "journalctl -q -u nb-legacy-copy-")):
             return self.copy(command)
+        if command == f"ls -1 {ci.TEXTFILE_DIR} 2>/dev/null || true":
+            return 0, "".join(f"{path.rsplit('/', 1)[1]}\n" for path in sorted(self.files) if path.startswith(ci.TEXTFILE_DIR + "/")), ""
+        if command.startswith(f"rm -f -- {ci.TEXTFILE_DIR}/"):
+            for path in shlex.split(command)[3:]:
+                self.files.pop(path, None)
+            return 0, "", ""
         if "if cmp -s" in command:
             path = command.split('if cmp -s "$t" ')[1].split(";")[0]
             if self.files.get(path) == stdin:
@@ -3208,3 +3214,22 @@ def test_ansible_gives_up_on_a_vm_that_no_longer_answers(tmp_path, monkeypatch):
     # Ansible's own defaults stay, keepalives join them.
     assert args[:5] == ["-C", "-o", "ControlMaster=auto", "-o", "ControlPersist=60s"]
     assert "ServerAliveInterval=30" in args and "ServerAliveCountMax=10" in args
+
+
+def test_a_ci_pool_no_longer_planned_leaves_no_bake_time_behind(ctx):
+    """The host kept nullbill-ci-<pool>.prom after the pool was unticked,
+    and CiImageOld paged for an image that was gone."""
+    c = ctx("small")
+    kept = f"{ci.TEXTFILE_DIR}/{ci.baked_file('linux-runner')}"
+    gone = f"{ci.TEXTFILE_DIR}/{ci.baked_file('old-runner')}"
+    other = f"{ci.TEXTFILE_DIR}/nullbill-updates.prom"
+    for path in (kept, gone, other):
+        c.reach.files[path] = ci.baked_metric("x", time.time())
+    apply.forget_bakes(c)
+    assert sorted(c.reach.files) == sorted([kept, other])
+    assert "ci: forgot when old-runner was baked; it is no longer planned, so no alert asks for its image" in c.log
+    # Without the dispatcher no pool is served, so none keeps its bake time.
+    c = ctx("small", config=fixture_config("small") | {"services": {"runner-dispatcher": {"enabled": False}}})
+    c.reach.files[kept] = "x"
+    apply.stage_ci(c)
+    assert kept not in c.reach.files

@@ -3004,6 +3004,7 @@ def stage_custom(ctx: Context) -> None:
 
 def stage_ci(ctx: Context) -> None:
     """Each Linux pool's golden image, then the dispatcher that clones it per job."""
+    forget_bakes(ctx)
     if not planned(ctx, "runner-dispatcher") or not linux_pools(ctx):
         return
     # On demand, the workload is on while an image bakes: a bake takes the
@@ -3012,6 +3013,19 @@ def stage_ci(ctx: Context) -> None:
     baked = [bake(ctx, name, guest) for name, guest in linux_pools(ctx).items()]
     # Making way for a new image stopped the dispatcher; its run starts it again.
     run_playbook(ctx, "ci", "runner-dispatcher.yml", "runner-dispatcher", dispatcher_vars(ctx), always=any(baked))
+
+
+def forget_bakes(ctx: Context) -> None:
+    """Remove the bake time of each pool the plan no longer has (bake
+    writes one per pool for monitoring): left behind, CiImageOld kept
+    paging for an image that was gone."""
+    keep = {ci.baked_file(name) for name in linux_pools(ctx)} if planned(ctx, "runner-dispatcher") else set()
+    listed = host_out(ctx, "ci", f"ls -1 {ci.TEXTFILE_DIR} 2>/dev/null || true").split()
+    stale = sorted(f for f in listed if re.fullmatch(ci.BAKED_FILE, f) and f not in keep)
+    if stale:
+        host_out(ctx, "ci", shlex.join(["rm", "-f", "--", *(f"{ci.TEXTFILE_DIR}/{f}" for f in stale)]))
+        pools = _and([f.removeprefix("nullbill-ci-").removesuffix(".prom") for f in stale])
+        ctx.say(f"ci: forgot when {pools} was baked; it is no longer planned, so no alert asks for its image")
 
 
 def proxy_url(ctx: Context, name: str) -> str:

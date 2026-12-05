@@ -45,6 +45,10 @@ def baked_file(name: str) -> str:
     return f"nullbill-ci-{name}.prom"
 
 
+# Any pool's baked_file.
+BAKED_FILE = r"nullbill-ci-[a-z0-9-]+\.prom"
+
+
 def baked_metric(name: str, when: float) -> str:
     return (
         f"# HELP {BAKED_METRIC} When apply last baked the pool's golden image.\n"
