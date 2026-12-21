@@ -70,9 +70,8 @@ regenerates what the tests keep equal to the pins, commits to the branch
 `pins`, starts the whole of `check.yml` there as a run of that branch
 (every role's container check installs and runs the new versions for
 real; a run of the branch shares no cache or token with main's runs),
-waits for it and only then fast-forwards main. If a check fails, main keeps yesterday's pins and an
-issue says so. A vendor that cannot be read keeps its pin; the others
-move. Nothing ever moves back.
+waits for it and only then fast-forwards main. A vendor that cannot be
+read keeps its pin; the others move. Nothing ever moves back.
 
 Amended 2026-11-18, after a review: vendors' answers, PyPI's packages and
 the tests run in a job whose token can write nothing, and what they leave
@@ -84,6 +83,18 @@ checks the same again. A vendor's answer is never written as it came:
 its length, an address on the vendor's own host), since Ansible templates
 these files, and apt versions are read only from an index the
 repository's signed InRelease names.
+
+Amended 2026-12-21, after the job had failed every day since it was made
+(a test compared the moved pins with the commit; one pin's failure held
+all of them): one version that fails no longer holds the rest.
+`tools/pins bump --tested` runs the tests with everything moved and, when
+they fail, runs the failed ones again for each step alone, and leaves out
+the steps that fail. When a job of `check.yml` fails on the branch, the
+workflow starts itself once more without the versions that job is about
+(`tools/pins suspects`: the pins whose files belong to the role the job
+checks). What was left out is tried again the next day. The issue holds
+what stayed and why, in one comment that is kept up to date, and is
+closed when everything moved.
 
 **2. On the server: main's pins are followed nightly.** Between 03:00 and
 06:00 the page looks for an update, installs it (`nullbill upgrade`) and,
@@ -184,8 +195,9 @@ Proxmox VE or Debian stays the owner's step.
   by itself. Going back is a commit that moves the pin back and marks it
   `by_hand` in the table, so the daily job leaves it until somebody
   removes the mark.
-- One failing bump holds all of that day's bumps, since they are one
-  commit. The issue names the run. Splitting them is future work.
+- One failing bump holds back itself (and what moves with it, such as
+  Paper with Minecraft), not the day's others. A failure that no single
+  version causes still holds all of them.
 - The daily job pushes to main with the repository's own token. It
   changes pins, the files tests regenerate, and LiteLLM's lock; nothing
   else, and both its git job and the server refuse anything else.

@@ -1,13 +1,19 @@
 name: pins
 # Latest stable, daily (docs/adr/0022-latest-stable.md): move every pin in
 # src/nullbill/data/pins.yaml to its vendor's newest stable release, run
-# every check on the result, and only then give it to main. Servers install
-# such a commit by themselves at night only when it changes nothing but pin
-# data (nullbill/version.py's not_pins).
+# every check on the result, and only then give it to main. A pin the tests
+# or a role's check fail with stays where it is, and the others move without
+# it. Servers install such a commit by themselves at night only when it
+# changes nothing but pin data (nullbill/version.py's not_pins).
 on:
   schedule:
     - cron: "17 1 * * *"
   workflow_dispatch:
+    inputs:
+      leave:
+        description: Pins that stay where they are, by name, with spaces between
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -49,7 +55,7 @@ jobs:
       contents: read
     outputs:
       moved: ${{ steps.patch.outputs.moved }}
-      unread: ${{ steps.bump.outputs.unread }}
+      stayed: ${{ steps.bump.outputs.stayed }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -59,29 +65,32 @@ jobs:
           python3 -m venv /tmp/venv
           /tmp/venv/bin/pip install -r requirements-dev.txt -e . uv==0.11.32
           echo /tmp/venv/bin >> "$GITHUB_PATH"
-      - name: Ask the vendors
+      # The tests run with the new pins, and write again what they keep equal
+      # to them: rendered files and each role check's variables.
+      - name: Ask the vendors, and keep what the tests pass with
         id: bump
+        env:
+          LEAVE: ${{ inputs.leave }}
         run: |
+          mkdir "$RUNNER_TEMP/pins"
+          leave=()
+          for name in $LEAVE; do leave+=(--leave "$name"); done
           rc=0
-          tools/pins bump > "$RUNNER_TEMP/moved.txt" 2> "$RUNNER_TEMP/unread.txt" || rc=$?
-          cat "$RUNNER_TEMP/moved.txt" "$RUNNER_TEMP/unread.txt"
-          # 3: some vendor could not be read; the other pins moved.
+          tools/pins bump --tested --out "$RUNNER_TEMP/pins" "${leave[@]}" || rc=$?
+          # 3: some pin stayed where it was; the others moved.
           [ "$rc" = 0 ] || [ "$rc" = 3 ] || exit "$rc"
+          stayed=""
+          [ "$rc" = 0 ] || stayed=$(cat "$RUNNER_TEMP/pins/stayed.txt")
           # A delimiter no vendor's answer can hold.
           end="END-$(openssl rand -hex 16)"
           {
-            echo "unread<<$end"
-            cat "$RUNNER_TEMP/unread.txt"
+            echo "stayed<<$end"
+            echo "$stayed"
             echo "$end"
           } >> "$GITHUB_OUTPUT"
-      # Rendered files and each role check's variables carry the versions.
-      - name: Regenerate what the tests keep equal to the pins
-        run: UPDATE_GOLDEN=1 python3 -m pytest -q
       - name: Make the patch
         id: patch
         run: |
-          mkdir "$RUNNER_TEMP/pins"
-          cp "$RUNNER_TEMP/moved.txt" "$RUNNER_TEMP/pins/moved.txt"
           git add -A
           git diff --cached --binary > "$RUNNER_TEMP/pins/pins.patch"
           if [ -s "$RUNNER_TEMP/pins/pins.patch" ]; then
@@ -156,6 +165,9 @@ jobs:
     timeout-minutes: 120
     permissions:
       actions: write
+    outputs:
+      failed: ${{ steps.wait.outputs.failed }}
+      url: ${{ steps.wait.outputs.url }}
     env:
       GH_TOKEN: ${{ github.token }}
       SHA: ${{ needs.commit.outputs.sha }}
@@ -163,18 +175,66 @@ jobs:
       - name: Start check.yml on the pins branch
         run: gh workflow run check.yml -R "$GITHUB_REPOSITORY" --ref pins
       - name: Wait for it
+        id: wait
         run: |
+          runs="repos/$GITHUB_REPOSITORY/actions"
           run=""
           for _ in $(seq 30); do
-            run=$(gh run list -R "$GITHUB_REPOSITORY" --workflow check.yml --branch pins --event workflow_dispatch \
-              --commit "$SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+            run=$(gh api "$runs/workflows/check.yml/runs?head_sha=$SHA&event=workflow_dispatch&per_page=1" --jq '.workflow_runs[0].id // empty') || run=""
             [ -n "$run" ] && break
             sleep 10
           done
           [ -n "$run" ] || { echo "check.yml did not start on $SHA"; exit 1; }
-          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-          # Exits non-zero when the run failed.
-          gh run watch "$run" -R "$GITHUB_REPOSITORY" --exit-status --interval 60 > /dev/null
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
+          echo "$url" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          state=""
+          until [ "$state" = completed ]; do
+            sleep 60
+            state=$(gh api "$runs/runs/$run" --jq .status) || state=""
+          done
+          # The names are check.yml's own.
+          failed=$(gh api "$runs/runs/$run/jobs?per_page=100" --jq '[.jobs[] | select(.conclusion != "success") | .name]')
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+          [ "$(gh api "$runs/runs/$run" --jq .conclusion)" = success ]
+
+  # A role's check failed with the new versions: once more without the pins
+  # that job is about, so the others still move today. Each round leaves
+  # out more, so this ends; a failure that is no pin's ends it at once.
+  again:
+    name: again without what failed
+    needs: [bump, commit, check]
+    if: failure() && needs.check.outputs.failed != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      leave: ${{ steps.again.outputs.leave }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install PyYAML and jsonschema
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install -r requirements-dev.txt
+      - name: Start it without them
+        id: again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED: ${{ needs.check.outputs.failed }}
+          LEAVE: ${{ inputs.leave }}
+        run: |
+          mapfile -t jobs < <(jq -r '.[]' <<<"$FAILED")
+          about=$(/tmp/venv/bin/python3 tools/pins suspects "${jobs[@]}")
+          leave=$(printf '%s\n' $LEAVE $about | sort -u | xargs)
+          if [ "$leave" = "$(printf '%s\n' $LEAVE | sort -u | xargs)" ]; then
+            echo "No pin to leave out for: ${jobs[*]}"
+            exit 0
+          fi
+          gh workflow run pins.yml -R "$GITHUB_REPOSITORY" --ref main -f leave="$leave"
+          echo "leave=$leave" >> "$GITHUB_OUTPUT"
 
   land:
     name: give it to main
@@ -208,36 +268,63 @@ jobs:
           echo "::add-mask::$auth"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push -q origin "$SHA:refs/heads/main"
 
+  # One issue holds what did not move. The same news as the day before
+  # takes the last comment's place, so the owner hears of a thing once.
   tell:
     name: say what did not move
-    needs: [bump, commit, check, land]
-    if: always() && (failure() || needs.bump.outputs.unread != '')
+    needs: [bump, commit, check, again, land]
+    if: always() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
-      UNREAD: ${{ needs.bump.outputs.unread }}
+      STAYED: ${{ needs.bump.outputs.stayed }}
+      LEFT: ${{ inputs.leave }}
+      LEAVE: ${{ needs.again.outputs.leave }}
+      CHECKS: ${{ needs.check.outputs.url }}
       RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       FAILED: ${{ contains(needs.*.result, 'failure') }}
     steps:
-      - name: Open or add to the issue
+      - name: Open, add to or close the issue
         run: |
+          if [ -n "$LEAVE" ]; then
+            echo "A run without $LEAVE has started; it says what stays."
+            exit 0
+          fi
           title="The daily pins did not all move"
+          news="$RUNNER_TEMP/news.md"
           {
             if [ "$FAILED" = true ]; then
-              echo "A step or a check failed with the new versions, so main keeps the old pins: $RUN"
-            fi
-            if [ -n "$UNREAD" ]; then
+              echo "A step or a check failed with the new versions, so main keeps the old pins."
               echo
-              echo "Not read from their vendors:"
-              echo
-              printf '%s\n' "$UNREAD" | sed 's/^/    /'
             fi
-          } > "$RUNNER_TEMP/body.md"
-          number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
-          if [ -n "$number" ]; then
-            gh issue comment "$number" -R "$GITHUB_REPOSITORY" -F "$RUNNER_TEMP/body.md"
+            if [ -n "$LEFT" ]; then
+              echo "Left where they are, since a role's check failed with their new versions: $LEFT"
+              echo
+            fi
+            if [ -n "$STAYED" ]; then
+              printf '%s\n' "$STAYED" | sed 's/^/    /'
+            fi
+          } > "$news"
+          issues="repos/$GITHUB_REPOSITORY/issues"
+          number=$(gh api "$issues?state=open&per_page=100" --jq "[.[] | select(.title == \"$title\" and .pull_request == null) | .number][0] // empty")
+          if [ ! -s "$news" ]; then
+            [ -z "$number" ] || gh api -X PATCH "$issues/$number" -f state=closed > /dev/null
+            exit 0
+          fi
+          { cat "$news"; echo; echo "Run: $RUN"; [ -z "$CHECKS" ] || echo "Checks: $CHECKS"; } > "$RUNNER_TEMP/body.md"
+          if [ -z "$number" ]; then
+            gh api "$issues" -f title="$title" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
+            exit 0
+          fi
+          count=$(gh api "$issues/$number" --jq .comments)
+          last=""
+          if [ "$count" -gt 0 ]; then
+            last=$(gh api "$issues/$number/comments?per_page=1&page=$count" --jq '.[0] | select(.user.login == "github-actions[bot]") | .id')
+          fi
+          if [ -n "$last" ] && gh api "$issues/comments/$last" --jq .body | sed '/^Run: /,$d' | diff -qB - "$news" > /dev/null; then
+            gh api -X PATCH "$issues/comments/$last" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
           else
-            gh issue create -R "$GITHUB_REPOSITORY" -t "$title" -F "$RUNNER_TEMP/body.md"
+            gh api "$issues/$number/comments" -F body=@"$RUNNER_TEMP/body.md" > /dev/null
           fi

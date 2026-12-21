@@ -39,9 +39,6 @@ from nullbill.results import Result
 
 DIR = "nightly"
 PARTS = ("pins", "host", "reboot", "after-reboot")
-# Pins that move together: one server's pins (a test holds Paper and Fabric
-# to one Minecraft), and Jellyfin with the ffmpeg its package names.
-TOGETHER = ({"minecraft", "paper", "fabric"}, {"jellyfin", "jellyfin-ffmpeg"})
 SNAPSHOT = "nb-before-pins"
 # The host's own record of tonight's update, and the script that makes it.
 HOST_SCRIPT = "/usr/local/lib/nullbill/nb-host-update"
@@ -118,18 +115,6 @@ def _keep(home: Path, name: str, data: dict) -> None:
 
 
 # --- Pins --------------------------------------------------------------------
-
-
-def groups(names: list[str]) -> list[list[str]]:
-    """The pins to install, those that move together as one."""
-    out: list[list[str]] = []
-    left = list(names)
-    for together in TOGETHER:
-        found = [n for n in left if n in together]
-        if found:
-            out.append(found)
-            left = [n for n in left if n not in together]
-    return out + [[n] for n in left]
 
 
 def touched(edits: list[localpins.Edit], steps: list[apply.Step], model: dict) -> list[apply.Step]:
@@ -216,7 +201,7 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
     offered: dict[str, list[localpins.Edit]] = {}
     if yes is not None:
         # A yes to one pin of a group is a yes to those of it that wait too.
-        yes = [*yes, *(n for g in TOGETHER if g & set(yes) for n in sorted(g) if n not in yes and n in data["waiting"])]
+        yes = [*yes, *(n for g in pins.TOGETHER if g & set(yes) for n in sorted(g) if n not in yes and n in data["waiting"])]
         for name in yes:
             found = data["waiting"].get(name) or data["failed"].get(name)
             if not found or not found.get("edits"):
@@ -245,7 +230,7 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
     held = {s["name"] for s in pins.asks(asked, ctx.bare)}
     # One held pin of a group holds the rest of it: a Paper for a Minecraft
     # that waits would run on the Minecraft before.
-    held |= {s["name"] for s in plan_steps for g in TOGETHER if s["name"] in g and g & held}
+    held |= {s["name"] for s in plan_steps for g in pins.TOGETHER if s["name"] in g and g & held}
     go = []
     for s in plan_steps:
         if s["name"] in held and yes is None:
@@ -264,7 +249,7 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
     built = set(apply.built_guests(home, ctx.bare) or [])
     night.say("pins: running the checks before anything changes")
     before = failing(night.verify(ctx))
-    for group in groups(list(by_name)):
+    for group in pins.groups(list(by_name)):
         install_group(night, [by_name[n] for n in group], steps, built, before, table, report)
     return report
 

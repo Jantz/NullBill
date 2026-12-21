@@ -2718,8 +2718,11 @@ def written_down(app):
         applied.note(app.home, pool, applied.IMAGE, stage="ci", baked=time.time(), settings=apply.image_print(ctx, pool), took_s=300.0)
 
 
-def test_the_review_says_for_each_machine_what_the_run_does_to_it(site):
+def test_the_review_says_for_each_machine_what_the_run_does_to_it(site, monkeypatch):
     app, client = site
+    # The page runs from this very checkout, whatever is changed in it: the
+    # daily job runs the tests with the new pins not committed yet.
+    monkeypatch.setattr(preview, "changed_files", lambda root, old, new=None: set())
     sign_in(app, client)
     assert client.call("/api/state")[1]["review"]["machines"] is None  # no plan yet
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])

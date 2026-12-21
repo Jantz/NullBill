@@ -3,9 +3,11 @@
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import re
 import subprocess
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -138,33 +140,120 @@ def test_an_update_asks_only_about_big_steps_of_what_the_server_runs():
 
 
 def test_a_new_minecraft_waits_for_its_paper_and_fabric_and_then_for_the_owner(monkeypatch):
-    sources, now = vendors, pins.current(pins.checkout(ROOT))
-    table = pins.table()
+    now, table = pins.current(pins.checkout(ROOT)), pins.table()
     assert table["minecraft"]["hold"] == pins.ALL  # every plugin and mod names one Minecraft
-    newer = "99.1"
-    moved = [(table["minecraft"]["file"], table["minecraft"]["key"], newer)]
-    monkeypatch.setitem(sources.SOURCES, "minecraft", lambda: moved)
+    stays, newer = now["minecraft"], "99.1"
+    three = ["minecraft", "paper", "fabric"]
+    monkeypatch.setitem(vendors.SOURCES, "minecraft", lambda: [(table["minecraft"]["file"], table["minecraft"]["key"], newer)])
     asked = []
 
-    def follows(name, ready):
+    def follows(name, builds):
         def source(version):
             asked.append((name, version))
-            if not ready:
+            if version not in builds:
                 raise SystemExit(f"{name}: nothing for Minecraft {version} yet")
-            # Paper pins a build number, Fabric a loader version.
-            return [(table[name]["file"], table[name]["key"], 9999 if name == "paper" else "9999")]
+            return [(table[name]["file"], table[name]["key"], builds[version])]
 
         return source
 
-    monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "paper", follows("paper", False))
-    monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "fabric", follows("fabric", True))
+    # Paper has nothing for the new Minecraft: it stays, and Paper and
+    # Fabric still move for the one that is pinned.
+    monkeypatch.setitem(vendors.FOLLOW_MINECRAFT, "paper", follows("paper", {stays: 9999}))
+    monkeypatch.setitem(vendors.FOLLOW_MINECRAFT, "fabric", follows("fabric", {stays: now["fabric"], newer: now["fabric"]}))
+    unread, waits = {}, {}
+    assert set(vendors.offered(three, False, unread, now, waits)) == {"paper"} and unread == {}
+    assert asked == [("paper", newer), ("fabric", newer), ("paper", stays), ("fabric", stays)]
+    assert waits == {"minecraft": f"{newer} waits for paper (SystemExit: paper: nothing for Minecraft {newer} yet)"}
+    # With both there all three move: Paper numbers its builds anew for each
+    # Minecraft, and Fabric's loader may be the same one.
+    monkeypatch.setitem(vendors.FOLLOW_MINECRAFT, "paper", follows("paper", {newer: 7}))
+    unread, waits = {}, {}
+    assert set(vendors.offered(three, False, unread, now, waits)) == set(three) and unread == waits == {}
+    assert pins.held(table["minecraft"], stays, newer)
+
+
+def test_a_vendor_whose_newest_is_pinned_is_not_asked_for_the_file(monkeypatch):
+    now = pins.current(pins.checkout(ROOT))
+    fetched = []
+
+    def get(url):
+        fetched.append(url)
+        return json.dumps([f"terraria-server-{now['terraria'].replace('.', '')}.zip"]).encode()
+
+    monkeypatch.setattr(vendors, "get", get)
     unread = {}
-    assert sources.offered(["minecraft", "paper", "fabric"], False, unread, now) == {}
-    assert asked == [("paper", newer), ("fabric", newer)] and unread["minecraft"] == "waits for paper"
-    monkeypatch.setitem(sources.FOLLOW_MINECRAFT, "paper", follows("paper", True))
-    unread = {}
-    assert set(sources.offered(["minecraft", "paper", "fabric"], False, unread, now)) == {"minecraft", "paper", "fabric"} and unread == {}
-    assert pins.held(table["minecraft"], now["minecraft"], newer)
+    assert vendors.offered(["terraria"], False, unread, now) == {} and unread == {}
+    assert fetched == [vendors.TERRARIA]
+
+
+def test_a_busy_vendor_is_asked_again_and_a_missing_file_is_not(monkeypatch):
+    answers, waited = [], []
+
+    class Response(io.BytesIO):
+        pass
+
+    def urlopen(request, timeout):
+        answer = answers.pop(0)
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(request.full_url, answer, "no", {}, None)
+        return Response(answer)
+
+    monkeypatch.setattr(vendors.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(vendors.time, "sleep", waited.append)
+    answers[:] = [429, 503, b"found"]
+    assert vendors.get("https://vendor.example.internal/") == b"found" and waited == [5, 20]
+    answers[:] = [404, b"never asked"]
+    with pytest.raises(urllib.error.HTTPError):
+        vendors.get("https://vendor.example.internal/")
+    answers[:] = [429] * 4
+    with pytest.raises(urllib.error.HTTPError):
+        vendors.get("https://vendor.example.internal/")
+    assert answers == []
+
+
+def test_a_pin_the_tests_fail_with_stays_and_the_others_move(monkeypatch):
+    nb = tool()
+    tree, bad = set(), {"grafana"}
+    ran = []
+
+    def git(*args):
+        if args[0] == "checkout":
+            tree.clear()
+        return ""
+
+    def failed_tests(only):
+        ran.append((sorted(tree), list(only)))
+        return ["tests/test_a.py::test_it"] if tree & bad else []
+
+    monkeypatch.setattr(nb, "git", git)
+    monkeypatch.setattr(nb, "move", lambda found: tree.update(found))
+    monkeypatch.setattr(nb, "failed_tests", failed_tests)
+    found = {name: [] for name in ("grafana", "loki", "jellyfin", "jellyfin-ffmpeg")}
+    assert nb.bump_tested(found) == {"grafana": "tests/test_a.py::test_it"}
+    assert tree == {"loki", "jellyfin", "jellyfin-ffmpeg"}
+    # Every test once with everything and once with what is left, and in
+    # between only the tests that failed, a pin at a time.
+    assert [only for _, only in ran] == [[], *[["tests/test_a.py::test_it"]] * 3, []]
+    assert ["jellyfin", "jellyfin-ffmpeg"] in [names for names, _ in ran]
+    # Nothing to blame one pin for: nothing moves, and it is said.
+    ran.clear(), tree.clear()
+    monkeypatch.setattr(nb, "failed_tests", lambda only: ["tests/test_a.py::test_it"] if len(tree) > 2 else [])
+    assert set(nb.bump_tested(found)) == set(found) and tree == set()
+    # Changes in the checkout would be lost or taken for pins.
+    monkeypatch.setattr(nb, "git", lambda *args: " M README.md\n")
+    with pytest.raises(SystemExit):
+        nb.bump_tested(found)
+
+
+def test_a_failed_job_of_the_checks_names_the_pins_it_may_be_about():
+    nb = tool()
+    shards = yaml.safe_load((ROOT / ".github/workflows/check.yml").read_text())["jobs"]["check"]["strategy"]["matrix"]["include"]
+    games = next(s["name"] for s in shards if "game_minecraft" in s.get("roles", ""))
+    assert {"minecraft", "paper", "fabric"} <= set(nb.suspects([games])) and "forgejo" not in nb.suspects([games])
+    assert nb.suspects(["lint, tests, gitleaks"]) == []
+    # Every program's pin is some job's business: a role's own check runs it.
+    images = {name for name, pin in pins.table().items() if pin["key"].startswith("images.")}
+    assert set(nb.suspects([s["name"] for s in shards])) == set(pins.table()) - images
 
 
 def test_every_job_of_a_workflow_has_steps_or_calls_one():

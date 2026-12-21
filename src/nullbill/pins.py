@@ -19,6 +19,9 @@ from nullbill.errors import NullBillError
 
 TABLE = "src/nullbill/data/pins.yaml"
 ALL = "all"
+# Pins that move together: one server's pins (a test holds Paper and Fabric
+# to one Minecraft), and Jellyfin with the ffmpeg its package names.
+TOGETHER = ({"minecraft", "paper", "fabric"}, {"jellyfin", "jellyfin-ffmpeg"})
 
 Read = Callable[[str], str | None]
 
@@ -320,6 +323,18 @@ def current(read: Read, pins: dict[str, dict] | None = None) -> dict[str, str]:
     texts = {file: read(file) for file in keys}
     found = {file: _values(text, file, keys[file]) for file, text in texts.items() if text is not None}
     return {name: found[pin["file"]][pin["key"]] for name, pin in pins.items() if pin["key"] in found.get(pin["file"], {})}
+
+
+def groups(names: list[str]) -> list[list[str]]:
+    """The names, those that move together as one."""
+    out: list[list[str]] = []
+    left = list(names)
+    for together in TOGETHER:
+        found = [n for n in left if n in together]
+        if found:
+            out.append(found)
+            left = [n for n in left if n not in together]
+    return out + [[n] for n in left]
 
 
 def numbers(version: str) -> list[int]:

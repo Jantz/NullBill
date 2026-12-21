@@ -10,6 +10,7 @@ Needs network access, git, gpg and gpgv.
 """
 
 import base64
+import contextvars
 import datetime
 import gzip
 import hashlib
@@ -17,6 +18,7 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -85,10 +87,39 @@ CATALOG = "src/nullbill/data/catalog.yaml"
 Edit = tuple[str, str, object]
 
 
+# A vendor that is busy (429, 5xx) or does not answer is asked again after
+# these pauses: one refused request once kept a pin where it was for a day.
+RETRY_S = (5, 20, 60)
+BUSY = (429, 500, 502, 503, 504)
+
+# What is pinned now, while `offered` asks: a reader stops as soon as the
+# vendor names the same version (`moved`), before it downloads the file.
+PINNED: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar("PINNED", default=None)
+
+
+class Same(Exception):
+    """The vendor's newest version is the pinned one."""
+
+
+def moved(name: str, version: object) -> None:
+    if (PINNED.get() or {}).get(name) == str(version):
+        raise Same(name)
+
+
 def get(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "nullbill-pins"})
-    with urllib.request.urlopen(request, timeout=300) as response:
-        return response.read()
+    for pause in (*RETRY_S, None):
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return response.read()
+        except urllib.error.HTTPError as error:
+            if error.code not in BUSY or pause is None:
+                raise
+        except OSError:
+            if pause is None:
+                raise
+        time.sleep(pause)
+    raise AssertionError("unreachable")
 
 
 def sha256(url: str) -> str:
@@ -165,6 +196,7 @@ def signed(url: str, fingerprint: str) -> str:
 def forgejo_release(listing: str, key: str, name: str, role: str, file: str) -> list[Edit]:
     tags = [r["tag_name"] for r in json.loads(get(listing)) if re.fullmatch(r"v\d+\.\d+\.\d+", r["tag_name"]) and not r["prerelease"]]
     version = newest(tags).removeprefix("v")
+    moved({"ci_runner": "forgejo-runner"}.get(key, key), version)
     url = f"{listing.split('/api/v1/repos/')[0]}/{name}/releases/download/v{version}/{file}-{version}-linux-amd64"
     return [(defaults(role), f"{key}_version", version), (defaults(role), f"{key}_sha256", signed(url, FORGEJO_SIGNED_BY))]
 
@@ -291,6 +323,7 @@ def litellm() -> list[Edit]:
 def agent_cli() -> list[Edit]:
     package = json.loads(get(NPM))
     version = plain("agent-cli", package["dist-tags"]["stable"])
+    moved("agent-cli", version)
     algorithm, digest = package["versions"][version]["dist"]["integrity"].split("-", 1)
     if algorithm != "sha512":
         raise SystemExit(f"agent-cli: npm gives {algorithm}, not sha512")
@@ -304,6 +337,7 @@ def agent_cli() -> list[Edit]:
 def minecraft() -> list[Edit]:
     listing = json.loads(get(MOJANG))
     release = plain("minecraft", listing["latest"]["release"])
+    moved("minecraft", release)
     version = json.loads(get(next(v["url"] for v in listing["versions"] if v["id"] == release)))
     server = version["downloads"]["server"]
     data = get(plain("minecraft", server["url"], pins.WRITES[CATALOG]["games.minecraft.url"]))
@@ -320,8 +354,8 @@ def minecraft() -> list[Edit]:
 def minecraft_version(edits: list[Edit], now: dict[str, str]) -> str:
     """The Minecraft version Paper and Fabric must be for: the one this run
     moves to, else the pinned one."""
-    moved = next((value for _, key, value in edits if key == "games.minecraft.version"), None)
-    return str(moved or now["minecraft"])
+    new = next((value for _, key, value in edits if key == "games.minecraft.version"), None)
+    return str(new or now["minecraft"])
 
 
 def paper(version: str) -> list[Edit]:
@@ -330,6 +364,7 @@ def paper(version: str) -> list[Edit]:
     if not stable:
         raise SystemExit(f"paper: no stable build for Minecraft {version} yet")
     build = max(stable, key=lambda b: b["id"])
+    moved("paper", build["id"])
     file = build["downloads"]["server:default"]
     plain("paper", file["url"], pins.WRITES[CATALOG]["games.minecraft.servers.paper.url"])
     if sha256(file["url"]) != file["checksums"]["sha256"]:
@@ -349,6 +384,7 @@ def fabric(version: str) -> list[Edit]:
     ]
     if not stable:
         raise SystemExit(f"fabric: no stable loader for Minecraft {version} yet")
+    moved("fabric", stable[0])
     libraries = []
     for library in json.loads(get(FABRIC_SERVER.format(version, stable[0])))["libraries"]:
         group, name, release = (plain("fabric", part, r"[A-Za-z0-9._+-]+") for part in library["name"].split(":"))
@@ -371,6 +407,7 @@ def terraria() -> list[Edit]:
     digits = re.fullmatch(r"terraria-server-(\d+)\.zip", name)
     if not digits:
         raise SystemExit(f"terraria: unexpected file name {name}")
+    moved("terraria", ".".join(digits[1]))
     url = TERRARIA_FILE.format(name)
     # Re-Logic publishes no checksum: the pin is the download's own.
     return [
@@ -382,6 +419,7 @@ def terraria() -> list[Edit]:
 
 def factorio() -> list[Edit]:
     version = plain("factorio", json.loads(get(FACTORIO))["stable"]["headless"])
+    moved("factorio", version)
     url = FACTORIO_FILE.format(version)
     listed = re.search(rf"^([0-9a-f]{{64}})\s+factorio-headless_linux_{re.escape(version)}\.tar\.xz$", get(FACTORIO_SUMS).decode(), re.M)
     if not listed or listed[1] != sha256(url):
@@ -473,40 +511,61 @@ def monday() -> bool:
     return datetime.date.today().weekday() == 0
 
 
-def offered(names: list[str], weekly: bool, unread: dict[str, str], now: dict[str, str]) -> dict[str, list[Edit]]:
+def offered(
+    names: list[str], weekly: bool, unread: dict[str, str], now: dict[str, str], waits: dict[str, str] | None = None
+) -> dict[str, list[Edit]]:
     """Per pin whose vendor offers another version than `now` holds, the
-    edits that move it there. A weekly pin is looked at only when asked;
-    a pin that could not be read goes into `unread` with why."""
+    edits that move it there. A weekly pin is looked at only when asked; a
+    pin that could not be read goes into `unread` with why, one that waits
+    for another vendor into `waits`."""
     table = pins.table()
     out: dict[str, list[Edit]] = {}
-    for name in names:
+    waits = {} if waits is None else waits
+
+    def ask(name: str, version: str | None = None) -> None:
+        """One vendor's answer into out or unread. version: the Minecraft
+        that Paper or Fabric must be for."""
         pin = table[name]
-        if pin.get("by_hand") or (pin.get("weekly") and not weekly):
-            continue
+        # Paper and Fabric for another Minecraft move whatever they number.
+        pinned = PINNED.set(now if version in (None, now.get("minecraft")) else {})
         try:
-            if name in FOLLOW_MINECRAFT:
-                edits = FOLLOW_MINECRAFT[name](minecraft_version(out.get("minecraft", []), now))
-            else:
-                edits = SOURCES[name]()
+            edits = SOURCES[name]() if version is None else FOLLOW_MINECRAFT[name](version)
             # Every value as tools/pins may write it there (pins.WRITES), or none of the pin's.
             for file, key, value in edits:
                 pins.check(file, key, value)
+        except Same:
+            return
         except (Exception, SystemExit) as error:  # one vendor's bad day leaves the other pins moving
             unread[name] = f"{type(error).__name__}: {error}"
-            continue
+            return
+        finally:
+            PINNED.reset(pinned)
         new = next(str(value) for file, key, value in edits if (file, key) == (pin["file"], pin["key"]))
-        if new == now[name]:
-            continue
+        if new == now[name] and version in (None, now.get("minecraft")):
+            return
         # A vendor that withdrew a release offers an older one: nothing goes back.
-        if name not in FOLLOW_MINECRAFT and pins.numbers(new) < pins.numbers(now[name]):
+        if version is None and pins.numbers(new) < pins.numbers(now[name]):
             unread[name] = f"offers {new}, older than the pinned {now[name]}"
-            continue
+            return
         out[name] = edits
+
+    follow = [n for n in FOLLOW_MINECRAFT if n in names]
+    for name in names:
+        if name not in follow and not table[name].get("by_hand") and (weekly or not table[name].get("weekly")):
+            ask(name)
+    stays = str(now.get("minecraft"))
+    version = minecraft_version(out.get("minecraft", []), now) if follow else stays
+    for name in follow:
+        ask(name, version)
     # A new Minecraft moves only with a Paper and a Fabric for it: the three
-    # are one server's pins, and a test holds them to one Minecraft.
-    late = [n for n in FOLLOW_MINECRAFT if n in unread and n in names]
+    # are one server's pins, and a test holds them to one Minecraft. Until
+    # then Paper and Fabric move for the Minecraft that stays.
+    late = [n for n in follow if n in unread]
     if "minecraft" in out and late:
-        unread["minecraft"] = f"waits for {' and '.join(late)}"
-        for name in ("minecraft", *FOLLOW_MINECRAFT):
+        waits["minecraft"] = f"{version} waits for {' and '.join(late)} ({'; '.join(unread[n] for n in late)})"
+        for name in ("minecraft", *follow):
             out.pop(name, None)
+            unread.pop(name, None)
+        for name in follow:
+            ask(name, stays)
     return out
