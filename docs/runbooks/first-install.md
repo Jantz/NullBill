@@ -281,7 +281,7 @@ made one.
    It has four parts under one **Save and plan**: **Services**, **When
    they run**, **Disks** and **Your login**.
    - Each row is something the server can run, with the memory and disk
-     it takes; **Details** under a row says what
+     it takes; opening a row shows its settings, what
      you supply and what turning it off would delete. The meter above the
      rows follows every tick and says whether your choices fit, before
      you save. Any of **Workspace**, **Linux CI runners**, **Local AI
