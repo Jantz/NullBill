@@ -760,32 +760,60 @@ function option(input, title, desc, why, cls) {
 // and deletes (web/workloads.py), for the saved choices in /api/state and
 // for the form as it stands through /api/choices/preview, so the meter and
 // each row follow every tick before anything is saved.
+// A row is one line: the tick, the name with what it is set to, what it
+// takes and its state. Only what waits for the owner shows under it; its
+// settings, size and the rest open with the row.
 function optionRow(item) {
   const id = `opt-${item.name}`;
   const input = make("input", {type: "checkbox", id, value: item.name});
-  input.setAttribute("aria-describedby", `${id}-desc ${id}-state ${id}-note`);
+  input.setAttribute("aria-labelledby", `${id}-title`);
+  input.setAttribute("aria-describedby", `${id}-line ${id}-state ${id}-why`);
   const memory = make("span", {className: "opt-num opt-memory"});
   const disk = make("span", {className: "opt-num opt-disk"});
   memory.dataset.label = "Memory";
   disk.dataset.label = "Disk";
-  const row = make("div", {className: "opt"},
-    make("label", {className: "opt-main"}, input, make("span", {className: "opt-text"},
-      make("span", {className: "opt-title", textContent: item.title}),
-      make("span", {className: "opt-desc", id: `${id}-desc`, textContent: item.what}))),
+  const toggle = make("button", {type: "button", className: "icon-btn expand opt-open", title: "Settings and details"}, icon("chevron-right"),
+    make("span", {className: "sr-only", textContent: `${item.title}: settings and details`}));
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-controls", `${id}-panel`);
+  const sizes = item.guests.filter((g) => g.sizable);
+  const line = make("div", {className: "opt-line"},
+    make("label", {className: "opt-tick"}, input),
+    make("div", {className: "opt-main"},
+      make("span", {className: "opt-title", id: `${id}-title`, textContent: item.title}),
+      make("span", {className: "opt-desc", id: `${id}-line`, textContent: item.what})),
     memory,
     disk,
     make("span", {className: "opt-state", id: `${id}-state`}),
-    make("p", {className: "opt-note", id: `${id}-note`, hidden: true}),
-    item.game ? gameAsks(item) : item.torrents ? torrentAsks(item) : null,
+    toggle);
+  const row = make("div", {className: "opt"}, line,
+    make("p", {className: "opt-why", id: `${id}-why`, hidden: true}),
     make("p", {className: "opt-change", role: "status", hidden: true}),
-    make("div", {className: "opt-foot"},
-      item.guests.some((g) => g.sizable) ? sizeBlock("Size", item.guests.filter((g) => g.sizable)) : null,
-      make("details", {className: "opt-details"}, make("summary", {textContent: "Details"}), make("dl", {className: "opt-facts"}),
+    make("div", {className: "opt-panel", id: `${id}-panel`, hidden: true},
+      make("p", {className: "opt-about", textContent: item.what}),
+      make("p", {className: "opt-note", hidden: true}),
+      item.game ? gameAsks(item) : item.torrents ? torrentAsks(item) : null,
+      sizes.length ? sizeBlock("Size", sizes) : null,
+      make("details", {className: "opt-details"}, make("summary", {textContent: "What it makes and needs"}), make("dl", {className: "opt-facts"}),
         item.own ? ownTools(item) : null,
         item.game && item.game.more ? gameTools(item) : null)));
   row.dataset.name = item.name;
   row.dataset.find = `${item.title} ${item.name} ${item.what}`.toLowerCase();
+  toggle.addEventListener("click", () => openOption(row, toggle.getAttribute("aria-expanded") !== "true"));
+  line.addEventListener("click", (event) => { if (!event.target.closest("label, button")) toggle.click(); });
   return row;
+}
+// Opened, a row shows its settings at once, not one more click away; one
+// that is off has only what it would make to say.
+function openOption(row, on = true) {
+  const toggle = row.querySelector(".opt-open");
+  if ((toggle.getAttribute("aria-expanded") === "true") === on) return;
+  toggle.setAttribute("aria-expanded", on ? "true" : "false");
+  row.querySelector(".opt-panel").hidden = !on;
+  if (!on) return;
+  const ticked = row.querySelector(".opt-tick input").checked;
+  for (const box of row.querySelectorAll(".opt-panel > .opt-size, .opt-asks > details")) box.open = true;
+  row.querySelector(".opt-panel > .opt-details").open = !ticked;
 }
 
 // A service of the owner's own (web/workloads.py's `own`): its setup
@@ -971,7 +999,7 @@ function paintTorrentsView(item, row) {
   const now = row.querySelector(".set-now");
   now.textContent = missing || `${chosen.value === "vpn" ? "Through your VPN" : "From your home connection"}, into ${picked}/${row.querySelector("[data-role=folder]").value}`;
   now.classList.toggle("why", Boolean(missing));
-  if (missing && box.dataset.asked !== missing) { box.open = true; box.dataset.asked = missing; }
+  if (missing && box.dataset.asked !== missing) { openOption(row); box.open = true; box.dataset.asked = missing; }
   row.querySelector(".torrents-vpn").hidden = !chosen || chosen.value !== "vpn";
   row.querySelector(".torrents-port").hidden = !chosen || chosen.value !== "home";
   const pasted = row.querySelector("[data-role=conf]").value.trim() !== "";
@@ -1122,7 +1150,8 @@ function sizeBlock(title, guests) {
     const least = `${kind}, at least ${count(g.least.cores, "core")}, ${gib(g.least.memory_mib)} and ${g.least.disk_gib} GiB of disk${has}`;
     const row = make("div", {className: "size-row"},
       make("div", {className: "size-name"}, make("span", {className: "name", textContent: g.name}),
-        make("span", {className: "hint", id: `${id}-least`, textContent: least})),
+        make("span", {className: "hint", id: `${id}-least`, textContent: least}),
+        make("span", {className: "size-use", hidden: true})),
       make("label", {className: "size-field"}, make("span", {className: "label"}, "Cores", of), cores),
       make("label", {className: "size-field"}, make("span", {className: "label"}, "Memory, GiB", of.cloneNode(true)), memory),
       make("label", {className: "size-field"}, make("span", {className: "label"}, "Disk, GiB", of.cloneNode(true)), disk));
@@ -1186,12 +1215,30 @@ function paintSizeNow(box) {
     row.querySelector("[data-role=size-memory]").max = limits.memory_mib ? String(limits.memory_mib / 1024) : "";
     row.querySelector("[data-role=size-disk]").max = limits.disk_gib ? String(Math.max(limits.disk_gib, Number(row.dataset.hasDisk))) : "";
   }
-  const room = diskRoom ? ` Disks take ${diskRoom.needed_gib} of the ${diskRoom.free_gib} GiB free on ${diskRoom.storage}.` : "";
+  const room = diskRoom ? ` All disks take ${diskRoom.needed_gib} of the ${diskRoom.free_gib} GiB free on ${diskRoom.storage}.` : "";
   const hint = limits.probed
-    ? `Auto, or empty, is the least, which NullBill gives it. At most ${count(limits.cores, "core")} and ${+(limits.memory_mib / 1024).toFixed(2)} GiB, what the server has; the meter above shows what fits.${room} A disk only grows, never shrinks.`
-    : "Auto, or empty, is the least, which NullBill gives it. Read the hardware to see what fits. A disk only grows, never shrinks.";
+    ? `Empty is automatic, the least it needs. The server has ${count(limits.cores, "core")} and ${+(limits.memory_mib / 1024).toFixed(1)} GiB.${room} A disk only grows.`
+    : "Empty is automatic, the least it needs. Read the hardware to see what fits. A disk only grows.";
   const node = box.querySelector(".size-hint");
   if (node.textContent !== hint) node.textContent = hint;
+}
+
+// What each guest holds of its size now, beside the size, as last measured.
+function paintSizeUse() {
+  const guests = ((lastStatus || {}).usage || {}).guests || {};
+  for (const row of $("pick").querySelectorAll(".size-row")) {
+    const use = guestUse(guests[row.dataset.guest]);
+    const node = row.querySelector(".size-use");
+    node.hidden = !use;
+    if (use && node.textContent !== `Now: ${use.text}`) node.textContent = `Now: ${use.text}`;
+    node.classList.toggle("warn", Boolean(use && use.full));
+  }
+}
+function guestUse(g) {
+  if (!g) return null;
+  const parts = [g.memory ? `${ofSize(g.memory_used, g.memory)} memory` : "", g.disk ? `${ofSize(g.disk_used, g.disk)} disk` : ""].filter(Boolean);
+  const full = (g.memory && pct(g.memory_used, g.memory) >= NEARLY_FULL) || (g.disk && pct(g.disk_used, g.disk) >= NEARLY_FULL);
+  return {text: `${parts.join(", ")}${full ? ", nearly full" : ""}`, full: Boolean(full)};
 }
 
 // The sizes form: every guest's, empty for automatic. What is no number
@@ -1263,7 +1310,7 @@ function openRefused(messages) {
     }
     if (!named) continue;
     const row = box.closest(".opt");
-    if (row) row.hidden = false;
+    if (row) { row.hidden = false; openOption(row); }
     box.hidden = false;
     box.open = true;
     first = first || row || box;
@@ -1275,6 +1322,7 @@ function openRefused(messages) {
     const title = settings && row.querySelector(".opt-title").textContent.toLowerCase();
     if (!title || !messages.some((m) => m.toLowerCase().startsWith(`${title}:`) || m.toLowerCase().startsWith(`${title},`))) continue;
     row.hidden = false;
+    openOption(row);
     settings.open = true;
     first = first || row;
   }
@@ -1293,8 +1341,8 @@ function addGameServer() {
     const row = $("pick").querySelector(`.opt[data-name="${added.name}"]`);
     if (row) {
       row.hidden = false;
-      row.querySelector(".game-settings").open = true;
-      row.querySelector(".opt-main input").focus();
+      openOption(row);
+      row.querySelector(".opt-tick input").focus();
       row.scrollIntoView({block: "nearest"});
     }
     announce(`Added ${added.title}`, true);
@@ -1326,7 +1374,7 @@ function foldOptions() {
     const rows = [...set.querySelectorAll(".opt")];
     const more = set.querySelector(".opts-more");
     const count = set.querySelector(".count");
-    const on = rows.filter((r) => r.querySelector(".opt-main input").checked).length;
+    const on = rows.filter((r) => r.querySelector(".opt-tick input").checked).length;
     if (count) count.textContent = rows.length > 1 ? `${on} of ${rows.length} on` : "";
     const long = rows.length > FOLD_OVER;
     const fold = long && !q && set.dataset.open !== "true";
@@ -1335,7 +1383,7 @@ function foldOptions() {
     for (const row of rows) {
       const item = saved.get(row.dataset.name) || {};
       const match = !q || row.dataset.find.includes(q);
-      const quiet = !item.chosen && !(item.on_server || []).length && !row.querySelector(".opt-main input").checked;
+      const quiet = !item.chosen && !(item.on_server || []).length && !row.querySelector(".opt-tick input").checked;
       const away = fold && quiet && !row.contains(document.activeElement);
       row.hidden = !match || away;
       if (match) found += 1;
@@ -1514,11 +1562,22 @@ function paintOptions() {
     const size = row.querySelector(".opt-size");
     if (size) size.hidden = !checked;
     if (item.torrents) paintTorrentsView(item, row);
-    const note = row.querySelector(".opt-note");
-    const noteText = item.blocked || (checked ? item.note : "");
-    note.hidden = !noteText;
-    note.textContent = noteText || "";
-    note.classList.toggle("why", Boolean(item.blocked));
+    // Chosen, the line says what it is set to; else what it is.
+    const set = item.torrents && checked ? row.querySelector(".opt-asks .set-now") : null;
+    const what = (set && set.textContent) || (checked && !item.blocked && item.note) || item.what;
+    const said = row.querySelector(".opt-desc");
+    if (said.textContent !== what) { said.textContent = what; said.title = what; }
+    said.classList.toggle("why", Boolean(set && set.classList.contains("why")));
+    const why = row.querySelector(".opt-why");
+    why.hidden = !item.blocked;
+    why.textContent = item.blocked || "";
+    const note = row.querySelector(".opt-panel > .opt-note");
+    note.hidden = !(checked && item.note && !item.blocked) || what === item.note;
+    note.textContent = item.note || "";
+    row.querySelector(".opt-about").hidden = what === item.what;
+    // A server that waits for the owner's agreement asks for it at once.
+    const agree = checked && row.querySelector("[data-role=eula]");
+    if (agree && !agree.checked && !row.dataset.asked) { row.dataset.asked = "eula"; openOption(row); }
     const change = row.querySelector(".opt-change");
     const text = {
       add: item.on,
@@ -1546,6 +1605,7 @@ function paintOptions() {
       ...fact("Turning it off", make("p", {textContent: item.off})));
   }
   for (const box of $("pick").querySelectorAll(".opt-size")) paintSizeNow(box);
+  paintSizeUse();
   foldOptions();
   paintBudget(view);
 }
@@ -1802,7 +1862,7 @@ function choicesBody() {
     };
   }
   return {
-    workloads: [...$("pick").querySelectorAll(".opt-main input:checked")].filter((i) => !i.closest("#extra-rows")).map((i) => i.value),
+    workloads: [...$("pick").querySelectorAll(".opt-tick input:checked")].filter((i) => !i.closest("#extra-rows")).map((i) => i.value),
     games,
     sizes: sizesBody(),
     ...(torrents ? {torrents} : {}),
@@ -2836,10 +2896,10 @@ function renderReview() {
   $("review-new-names").replaceChildren(...created.map((m) => make("li", {textContent: m.name})));
   for (const d of r.disks || []) {
     rows.push(make("tr", {className: d.erases ? "review-delete" : ""},
-      make("td", {}, make("div", {className: "review-name"}, make("span", {className: "name", textContent: `Disk ${d.id}`})), make("span", {className: "sub effect-narrow", textContent: d.text})),
+      make("td", {}, make("div", {className: "review-name"}, make("span", {className: "name", textContent: `Disk ${d.id}`}), d.size_gib ? make("span", {className: "meta", textContent: `${d.size_gib} GiB`}) : null), make("span", {className: "sub effect-narrow", textContent: d.text})),
       make("td", {}, d.erases ? status("bad", "Erase") : status("", "Disk")),
       make("td", {className: "hide-phone review-effect", textContent: d.text}),
-      make("td", {className: "num muted hide-narrow", textContent: d.size_gib ? `${d.size_gib} GiB` : ""})));
+      make("td", {className: "hide-narrow"})));
   }
   show("review-table", rows.length > 0);
   $("review-rows").replaceChildren(...rows);
@@ -3231,6 +3291,7 @@ function renderOverview() {
     cell("Checks", checking === "verify" ? "Running" : !c ? "Not run" : n.FAIL ? "Failed" : n.DEGRADED ? "Warnings" : "Passed",
       checking === "verify" ? "run" : !c ? "" : n.FAIL ? "bad" : n.DEGRADED ? "warn" : "good",
       c ? [found || `${n.PASS} passed`, ago(c.at)].join(" · ") : "", c ? `#activity/${c.id}` : null);
+    paintUsage((s && s.usage) || {});
     $("stats").replaceChildren(...stats);
     $("health-meta").textContent = s && s.at ? `${s.monitoring === "ok" ? "From Prometheus, read" : "Asked"} ${readAt(s.at)}` : "";
   }
@@ -3250,6 +3311,34 @@ function renderOverview() {
   const runs = st.runs || [];
   show("ov-runs", runs.length > 0);
   $("ov-runs-rows").replaceChildren(...runs.slice(0, 5).map(runRow));
+}
+
+// How busy the server is, from the host's own numbers; nothing where
+// Prometheus has none. Full is said in words where it is coloured.
+const NEARLY_FULL = 90;
+function paintUsage({host}) {
+  const cells = !host ? [] : [
+    host.cpu_pct === null ? null : usageCell("Processor", host.cpu_pct, `${host.cpu_pct}%`, peak(host.cpu_peak_pct), false),
+    usageCell("Memory", pct(host.memory_used, host.memory), ofSize(host.memory_used, host.memory), peak(host.memory_peak_pct)),
+    ...host.storage.map((s) => usageCell(host.storage.length > 1 ? `Storage, ${s.name}` : "Storage", pct(s.used, s.size), ofSize(s.used, s.size),
+      host.storage.length > 1 ? "" : s.name)),
+  ].filter(Boolean);
+  show("usage", cells.length > 0);
+  $("usage").replaceChildren(...cells);
+}
+function peak(share) { return share === null ? "" : `Highest in 24 h: ${share}%`; }
+function pct(used, size) { return Math.min(100, Math.round((used / size) * 100)); }
+function ofSize(used, size) {
+  const unit = size >= 2 ** 40 ? [2 ** 40, "TiB"] : [2 ** 30, "GiB"];
+  const amount = (n) => (n / unit[0]).toFixed(size / unit[0] < 100 ? 1 : 0);
+  return `${amount(used)} of ${amount(size)} ${unit[1]}`;
+}
+function usageCell(label, share, value, sub, fills = true) {
+  const full = fills && share >= NEARLY_FULL;
+  const bar = make("span", {className: `usage-bar${full ? " warn" : ""}`, ariaHidden: "true"}, make("span"));
+  bar.firstChild.style.width = `${share}%`;
+  return make("div", {}, make("dt", {textContent: label}), make("dd", {textContent: value}), make("dd", {className: "usage-meter"}, bar),
+    make("dd", {className: "sub", textContent: [full ? "Nearly full" : "", sub].filter(Boolean).join(" · ")}));
 }
 
 // One line across the top for what cannot wait.
@@ -3395,11 +3484,11 @@ function serviceState(watch, guest = watch) {
   // Just started, or a guest monitoring cannot ask: the host says it runs.
   const heard = Boolean(watch) && ok && (lastStatus.answering.includes(watch) || lastStatus.down.includes(watch));
   if (d && d.live && !heard) return ["good", "On"];
-  if (!watch) return ["", "No status"];
-  if (!ok) return ["", lastStatus ? "No status" : "Asking…"];
+  if (!watch) return ["", "Not monitored"];
+  if (!ok) return ["", lastStatus ? "Not known" : "Asking…"];
   if (lastStatus.answering.includes(watch)) return ["good", "Running"];
   if (lastStatus.down.includes(watch)) return ["bad", "Not answering"];
-  return ["", "No status"];
+  return ["", "Not monitored"];
 }
 
 function openLink(s) {
@@ -3440,6 +3529,7 @@ function serviceDetail(s, feedback) {
   return [
     s.what ? make("p", {className: "svc-note", textContent: s.what, style: "margin-top:0;margin-bottom:10px"}) : null,
     rows.length ? make("dl", {className: "kv"}, ...rows) : null,
+    make("p", {className: "svc-note svc-use", hidden: true}),
     s.password_note ? make("p", {className: "svc-note", textContent: s.password_note}) : null,
     s.game ? gameRoom(s) : null,
     s.mods ? modsRoom(s) : null,
@@ -4041,6 +4131,11 @@ function paintServices() {
       if (group) paintDemandButtons(box, group, true);
     }
     if (open) open.hidden = off;
+    const use = off ? null : guestUse((((lastStatus || {}).usage || {}).guests || {})[row.dataset.guest]);
+    const holds = row.nextElementSibling.querySelector(".svc-use");
+    holds.hidden = !use;
+    if (use) holds.textContent = `In use now: ${use.text}`;
+    holds.classList.toggle("warn", Boolean(use && use.full));
   }
 }
 
@@ -4050,7 +4145,7 @@ function demandState(g) {
   const sub = (...parts) => parts.filter(Boolean).join(" ");
   if (g.acting) return ["run", g.acting === "starting" ? "Starting" : "Stopping", "This can take a minute or two."];
   if (g.state === "pending") return ["", "Not yet", "Runs on demand after the next setup run."];
-  if (g.state === "unknown") return ["", "No status", ""];
+  if (g.state === "unknown") return ["", "Not known", ""];
   if (g.state === "missing") return ["", "Not made yet", "Run setup to make it."];
   if (g.state === "off") return ["", "Off, on demand", changes];
   if (g.setup) return ["run", "On for setup", "A setup run started it and stops it again when it is done."];
@@ -4432,6 +4527,7 @@ async function demandAct(button, feedback, body) {
 async function refreshStatus() {
   lastStatus = await api("/api/status");
   paintServices();
+  paintSizeUse();
   paintStates();
   if (currentView === "services" && !$("confirm").open) loadDemand().catch(() => {});
   if (pathShown()) loadPath().catch(() => {});

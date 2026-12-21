@@ -85,7 +85,7 @@ from nullbill.render import strip_notes
 from nullbill.secretfile import Codec, Secrets
 from nullbill.tailnet import TAG, render_tailnet
 from nullbill.tailscale import MissingScope, Tailnet, TailscaleError
-from nullbill.web import backupview, chat, demand, gameroom, progress, workloads
+from nullbill.web import backupview, chat, demand, gameroom, progress, usage, workloads
 from nullbill.web import review as reviewing
 from nullbill.web.kept import KeptSops, Memo, parse
 from nullbill.web.services import PASSWORDS, services, shares
@@ -741,6 +741,7 @@ class App:
                 ),
                 "security_waiting": instances('sum by (instance) (apt_upgrades_pending{origin=~".*-security.*"}) > 0'),
                 "reboot_waiting": instances("node_reboot_required == 1"),
+                "usage": usage.read(query),
             }
         except (OSError, ValueError, KeyError) as exc:
             return {"monitoring": "unreachable", "at": time.time(), "error": str(exc)[:200]}

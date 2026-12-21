@@ -1396,6 +1396,7 @@ def test_status_reads_prometheus_on_the_monitoring_guest(site):
         "asks": [],
         "security_waiting": [],
         "reboot_waiting": ["pve:9100"],
+        "usage": {"host": None, "guests": {}},
     }
     assert all(url.startswith("http://10.42.1.14:9090/api/v1/") for url in asked)
 

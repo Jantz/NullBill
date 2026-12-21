@@ -116,5 +116,6 @@ def answer(out: str, err: str, rc: int) -> dict:
         found = None
     if not isinstance(found, dict) or "ok" not in found:
         said = (err.strip() or out.strip()).removeprefix("nb-game: ")
-        raise NullBillError(said[:300] or f"the game server's guest did not answer (exit {rc})")
+        silent = f"the game server's guest did not answer (exit {rc})" if rc else "the game server's guest answered without its worlds"
+        raise NullBillError(said[:300] or silent)
     return found
