@@ -258,6 +258,9 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8443)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nb-page-demo-") as folder:
+        # The page's files as they are now, so an edit shows with a reload.
+        web.static_file = web.static_file.__wrapped__
+        web.shell = web.shell.__wrapped__
         app = build(Path(folder), args.state)
         tools = web.serve_tools(app)
         site, _ = web.make_server(app, ("127.0.0.1", args.port), *web.ensure_certificate(app.home))

@@ -1,5 +1,6 @@
 """The setup page's server, over real HTTPS on localhost."""
 
+import gzip
 import http.client
 import http.server
 import json
@@ -198,6 +199,46 @@ def test_page_and_headers(site):
     assert client.headers["Content-Security-Policy"] == "default-src 'self'; frame-ancestors 'none'"
     assert client.headers["Cache-Control"] == "no-store"
     assert client.call("/app.js")[0] == 200
+
+
+def test_text_goes_out_gzipped_and_a_versioned_file_is_asked_for_once(site):
+    _, client = site
+    conn = http.client.HTTPSConnection("127.0.0.1", client.port, context=client.tls, timeout=30)
+
+    def ask(path, **headers):
+        conn.request("GET", path, headers=headers)
+        response = conn.getresponse()
+        return response, response.read()
+
+    script = (Path(web.__file__).parent / "static" / "app.js").read_bytes()
+    named = f"/app.js?v={web.shell()}"
+    response, body = ask(named, **{"Accept-Encoding": "gzip, br"})
+    assert response.getheader("Content-Encoding") == "gzip" and response.getheader("Vary") == "Accept-Encoding"
+    assert len(body) < len(script) / 2 and gzip.decompress(body) == script
+    assert "immutable" in response.getheader("Cache-Control")
+    # Without gzip it comes plain; without this server's own digest it is not kept.
+    response, body = ask(named)
+    assert response.getheader("Content-Encoding") is None and body == script
+    for path in ("/app.js", "/app.js?v=0123456789abcdef", "/sw.js", "/"):
+        assert ask(path)[0].getheader("Cache-Control") == "no-store", path
+    # A picture is packed already.
+    icon = next(p for p, (_, kind) in web.STATIC.items() if kind == "image/png")
+    assert ask(icon, **{"Accept-Encoding": "gzip"})[0].getheader("Content-Encoding") is None
+    conn.close()
+
+
+def test_looking_at_the_page_writes_the_plan_only_when_it_changed(site):
+    app, client = site
+    sign_in(app, client)
+    wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
+    client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
+    path = app.home / "plan.yaml"
+    before = path.stat()
+    assert client.call("/api/state")[1]["plan"]["text"] == path.read_text()
+    assert (path.stat().st_ino, path.stat().st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    # One edited by hand is put right, as before.
+    path.write_text("guests: {}\n")
+    assert client.call("/api/state")[1]["plan"]["text"] == path.read_text() != "guests: {}\n"
 
 
 def test_every_answer_names_the_page_version_the_page_was_served_with(site):

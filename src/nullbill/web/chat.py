@@ -1659,9 +1659,8 @@ class Tools:
         return path.read_text(errors="replace")
 
     def saved_guests(self) -> dict:
-        path = self.app.home / "plan.yaml"
         try:
-            return (yaml.safe_load(path.read_text()) or {}).get("guests") or {}
+            return self.app.saved_plan().get("guests") or {}
         except (OSError, yaml.YAMLError):
             return {}
 
@@ -1904,9 +1903,8 @@ class Tools:
         return verdict
 
     def backup_vmid(self) -> str:
-        path = self.app.home / "plan.yaml"
         try:
-            guests = (yaml.safe_load(path.read_text()) or {}).get("guests") or {}
+            guests = self.app.saved_plan().get("guests") or {}
         except (OSError, yaml.YAMLError):
             return ""
         return str((guests.get("pbs") or {}).get("vmid") or "")
@@ -2093,7 +2091,7 @@ class Tools:
         login = str(login).strip() or (known or {}).get("login", "")
         had = list((known or {}).get("services", []))
         want = had if services is None else [str(x) for x in services]
-        model = build_model(config)
+        model = self.app.model(config)
         people.save(config, model, name, login, want)  # raises what is wrong with it
         offered = {x["name"]: x for x in people.shareable(model, None)}
         titles = {x: offered[x]["title"] for x in offered}
@@ -2731,8 +2729,7 @@ class Tools:
         return Told("\n".join([f"done: {body['action']} {title}", *notes]), said)
 
     def guest(self, name: str) -> dict:
-        path = self.app.home / "plan.yaml"
-        guests = ((yaml.safe_load(path.read_text()) or {}).get("guests") or {}) if path.exists() else {}
+        guests = self.app.saved_plan().get("guests") or {}
         guest = guests.get(name)
         if guest is None:
             known = ", ".join(sorted(n for n, g in guests.items() if g.get("kind") in {"lxc", "vm"})) or "none yet"
