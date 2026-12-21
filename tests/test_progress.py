@@ -276,7 +276,7 @@ def test_a_traceback_is_said_to_be_nullbills_own_fault():
         [
             mark("ca", 0),
             "Traceback (most recent call last):",
-            '  File "/opt/nullbill/src/nullbill/apply.py", line 1411, in stage_ca',
+            '  File "/opt/nullbill/src/nullbill/apply/certs.py", line 1411, in stage_ca',
             '    token = issue["token"]',
             "KeyError: 'token'",
         ]

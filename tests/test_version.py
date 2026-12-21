@@ -84,7 +84,7 @@ def test_only_what_setup_builds_from_changes_the_setup_digest(repos):
     assert digest("def test(): pass\n", "tests", "tests/test_x.py") == base
     # A role, the catalog and the code that plans and applies do.
     role = digest("- name: install\n", "role", "ansible/roles/forgejo/tasks/main.yml")
-    apply = digest("x = 1\n", "apply", "src/nullbill/apply.py")
+    apply = digest("x = 1\n", "apply", "src/nullbill/apply/guests.py")
     catalog = digest("services: {a: {}}\n", "catalog again", "src/nullbill/data/catalog.yaml")
     assert len({base, role, apply, catalog}) == 4
     # The checkout itself has not moved.

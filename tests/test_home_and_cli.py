@@ -173,7 +173,7 @@ def test_apply_removes_what_ended_runs_left_and_nothing_in_use(tmp_path, monkeyp
         (tmp_path / name / "vars.json").write_text("{}")
     past = time.time() - 3600
     os.utime(tmp_path / names["older"], (past, past))
-    monkeypatch.setattr(apply, "_STARTED", time.time() - 60)
+    monkeypatch.setattr(apply.reach, "_STARTED", time.time() - 60)
     (tmp_path / "nullbill-apply-file").write_text("not a folder")
     gone = apply.clear_work(tmp_path)
     assert sorted(p.name for p in gone) == sorted([names["ended"], names["older"]])

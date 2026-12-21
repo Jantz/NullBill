@@ -515,8 +515,8 @@ def test_a_setup_run_gives_the_client_its_folder_while_stopped_and_sets_it_up_af
     import test_apply
 
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "run_verify", test_apply.passing_verify)
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.run, "run_verify", test_apply.passing_verify)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     model = build_model(torrents_config("home"))
     plan = build_plan(model, facts("large"))
     reach = test_apply.FakeReach()

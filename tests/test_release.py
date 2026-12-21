@@ -8,6 +8,7 @@ import shlex
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from fixturedata import fixture_config
@@ -246,7 +247,7 @@ def test_a_guest_opentofu_made_is_written_down_and_every_other_is_asked(server):
 
 def test_a_guest_that_does_not_come_back_from_its_restart_is_put_back(server, monkeypatch):
     ctx, host = server()
-    monkeypatch.setattr(apply, "RESTART_S", 0)
+    monkeypatch.setattr(apply.debian, "RESTART_S", 0)
     host.silent = {ctx.bare["guests"]["egress-proxy"]["vmid"]}
     with pytest.raises(ApplyError) as stopped:
         apply.stage_release(ctx)
@@ -360,7 +361,7 @@ def test_nullbills_own_container_is_upgraded_last_by_a_unit_of_its_own(server, m
     ctx, host = server()
     own = ctx.bare["guests"]["nullbill"]["vmid"]
     commit = ["a" * 40]
-    monkeypatch.setattr(apply.version, "head", lambda root: commit[0])
+    monkeypatch.setattr(apply.debian.version, "head", lambda root: commit[0])
     apply.controller_release(ctx)
     assert host.done == [] and len(host.local_calls) == 1
 
@@ -473,7 +474,8 @@ def test_the_script_is_placed_from_a_stream_that_cannot_be_opened_again(tmp_path
     refused = subprocess.run(["sh", "-c", "cat /dev/stdin"], stdin=socket.socketpair()[1], capture_output=True, text=True)
     assert refused.returncode != 0
     # Nothing sent into a guest names /dev/stdin.
-    assert "/dev/stdin" not in (apply.REPO_ROOT / "src/nullbill/apply.py").read_text()
+    code = Path(apply.__file__).parent.glob("*.py")
+    assert not [f.name for f in code if "/dev/stdin" in f.read_text()]
 
 
 def test_the_script_names_what_apply_reads_and_the_catalog_names_the_release():

@@ -44,7 +44,7 @@ def base(c, **kw):
 def built(ctx, monkeypatch, config="small", script=None):
     """A server a full setup run has built, with the stand-in host."""
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "run_verify", passing_verify)
+    monkeypatch.setattr(apply.run, "run_verify", passing_verify)
     c = with_client(ctx(PROBED.get(config, "large"), config=CONFIGS[config]()))
     c.secrets.set("ntfy_topic", "nullbill-topic")
     c.secrets.set("claude_oauth_token", "sk-ant-oat-notarealtoken")

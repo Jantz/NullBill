@@ -27,6 +27,7 @@ from nullbill.errors import NullBillError  # noqa: E402
 from nullbill.model import build_model  # noqa: E402
 from nullbill.plan import build_plan  # noqa: E402
 from nullbill.probe import parse  # noqa: E402
+from nullbill.render import strip_notes  # noqa: E402
 from nullbill.results import Result  # noqa: E402
 from nullbill.secretfile import Secrets  # noqa: E402
 
@@ -68,7 +69,7 @@ def probe() -> int:
 
 def checks(plan: dict, *_args: object, say=lambda r: print(r.line(), flush=True), **_kw: object) -> list[Result]:
     """verify's results: a pass or two per guest, and what the demo asks for."""
-    guests = real.strip_notes(plan)["guests"]
+    guests = strip_notes(plan)["guests"]
     results = [Result("PASS", "the LAN cannot reach 8006 or 22")]
     for name in sorted(guests):
         results += [Result("PASS", f"{name} answers on its ports"), Result("PASS", f"{name}: other zones are refused")]
@@ -96,8 +97,8 @@ def apply(args: list[str]) -> int:
     reach = pickle.loads(HOST.read_bytes()) if HOST.exists() else FakeReach()
     reach.calls = []
     tailnet = FakeTailnet()
-    real.Tailnet = lambda client_id, client_secret: tailnet
-    real.run_verify = checks
+    real.network.Tailnet = lambda client_id, client_secret: tailnet
+    real.run.run_verify = checks
     os.environ.setdefault("TF_VAR_windows_iso", "local:iso/windows.iso")
     (HOME / "web").mkdir(exist_ok=True)
     ctx = real.Context(

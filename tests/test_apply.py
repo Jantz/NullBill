@@ -27,6 +27,7 @@ from nullbill import (
     names,
     owner,
     power,
+    probe,
     release,
     sizes,
     torrents,
@@ -258,7 +259,7 @@ class FakeReach:
         if command.startswith("rm -f "):
             self.files.pop(command.split()[2], None)
             return 0, "", ""
-        if apply.NTFS_CHECK in command:
+        if probe.NTFS_CHECK in command:
             return 0, self.ntfs, ""
         if command.startswith(apply.LEGACY) or command.startswith(("findmnt ", "pct status 2023", "pct shutdown 2023", "pct start 2023")):
             return self.kept(command)
@@ -1466,7 +1467,7 @@ def test_ci_stage_bakes_each_golden_image_once_then_runs_the_dispatcher(ctx):
 def test_retiring_a_golden_image_destroys_only_its_pool_clones(ctx, monkeypatch):
     """A VM of the owner's inside the clone range, or a template, is never a
     clone; only VMs in the nb-ci pool and the range are stopped and destroyed."""
-    monkeypatch.setattr(apply, "run_tofu", lambda *a, **kw: None)
+    monkeypatch.setattr(apply.forge, "run_tofu", lambda *a, **kw: None)
     c = ctx("mid")
     guest = c.bare["guests"]["linux-runner"] | {"clone_vmids": "6000-6010"}
     c.reach.vms = [
@@ -1762,7 +1763,7 @@ def tailnet(monkeypatch):
         fake.credential = (client_id, client_secret)
         return fake
 
-    monkeypatch.setattr(apply, "Tailnet", make)
+    monkeypatch.setattr(apply.network, "Tailnet", make)
     return fake
 
 
@@ -1882,7 +1883,7 @@ def test_vpn_stage_waits_for_the_policy_then_a_key_then_logs_in_once_and_forgets
 
 def test_vpn_stage_runs_tailscale_on_the_port_the_firewalls_name_and_says_how_devices_reach_it(ctx, tailnet, monkeypatch):
     pauses = []
-    monkeypatch.setattr(apply, "sleep", pauses.append)
+    monkeypatch.setattr(apply.core, "sleep", pauses.append)
     c = with_client(ctx("small"))
     c.reach.tailnet = "Running"
     apply.stage_vpn(c)
@@ -2098,7 +2099,7 @@ def test_confirm_needs_a_close_first(ctx):
 
 def test_verify_reports_an_open_lan_as_degraded_not_failed(ctx, monkeypatch):
     seen = {}
-    monkeypatch.setattr(apply, "run_verify", lambda *a, **kw: seen.update(kw) or [Result("PASS", "x")])
+    monkeypatch.setattr(apply.run, "run_verify", lambda *a, **kw: seen.update(kw) or [Result("PASS", "x")])
     c = ctx()
     apply.stage_verify(c)
     assert seen.pop("say") and seen.pop("browser_root") == c.home / "browser-ca" / "ca.crt"
@@ -2123,7 +2124,7 @@ def test_verify_stage_fails_on_any_fail(ctx, monkeypatch):
             say(result)
         return found
 
-    monkeypatch.setattr(apply, "run_verify", run_verify)
+    monkeypatch.setattr(apply.run, "run_verify", run_verify)
     c = ctx()
     with pytest.raises(ApplyError, match="apply stopped at verify: 1 checks failed"):
         run_apply(c, only="verify")
@@ -2209,7 +2210,7 @@ def test_tofu_token_is_kept_and_remade_when_the_host_lost_it(ctx):
 
 def test_tofu_downloads_are_retried_with_growing_pauses_and_then_give_up(ctx, monkeypatch):
     pauses = []
-    monkeypatch.setattr(apply, "sleep", pauses.append)
+    monkeypatch.setattr(apply.core, "sleep", pauses.append)
     c = ctx("small", reach=FakeReach(flaky={"tofu init": 1, "tofu apply -auto-approve -input=false -no-color -target=": 2}))
     apply.stage_tofu(c)
     assert pauses == [15, 15, 60]
@@ -2225,14 +2226,14 @@ def test_tofu_downloads_are_retried_with_growing_pauses_and_then_give_up(ctx, mo
 
 
 def test_full_tofu_apply_is_not_retried(ctx, monkeypatch):
-    monkeypatch.setattr(apply, "sleep", lambda s: pytest.fail("slept"))
+    monkeypatch.setattr(apply.core, "sleep", lambda s: pytest.fail("slept"))
     c = ctx("small", reach=FakeReach(flaky={"tofu apply -input=false -no-color nullbill.tfplan$": 1}))
     with pytest.raises(ApplyError, match=r"tofu: tofu apply failed \(exit 1\)"):
         apply.stage_tofu(c)
 
 
 def test_tofu_failure_stops_apply(ctx, monkeypatch):
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = ctx("small", reach=FakeReach(fail_local=["tofu", "apply"]))
     with pytest.raises(ApplyError, match=r"apply stopped at tofu: tofu apply \(downloads\) failed"):
         apply.stage_tofu(c)
@@ -2272,7 +2273,7 @@ def passing_verify(*_args, say, **_kw) -> list[Result]:
 
 
 def test_a_full_apply_runs_every_stage_against_the_stand_ins(ctx, monkeypatch, tailnet):
-    monkeypatch.setattr(apply, "run_verify", passing_verify)
+    monkeypatch.setattr(apply.run, "run_verify", passing_verify)
     c = with_client(ctx("small"))
     c.secrets.set("ntfy_topic", "nullbill-topic")
     c.secrets.set("claude_oauth_token", "sk-ant-oat-notarealtoken")
@@ -2382,9 +2383,9 @@ def test_inference_stage_does_nothing_without_local_models(ctx):
 
 def test_a_host_that_stops_answering_fails_the_stage_instead_of_crashing(monkeypatch, tmp_path):
     def hang(argv, **kwargs):
-        raise apply.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        raise apply.reach.subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-    monkeypatch.setattr(apply.subprocess, "run", hang)
+    monkeypatch.setattr(apply.reach.subprocess, "run", hang)
     reach = apply.SshReach("root@192.0.2.10", tmp_path)
     assert reach.host("vzdump 2010", timeout=5) == (124, "", "no answer from the host within 5 s")
 
@@ -2394,9 +2395,9 @@ def test_ansible_waits_for_a_vm_that_is_still_booting(monkeypatch, tmp_path):
 
     def run(argv, env, check):
         seen.update(env)
-        return apply.subprocess.CompletedProcess(argv, 0)
+        return apply.reach.subprocess.CompletedProcess(argv, 0)
 
-    monkeypatch.setattr(apply.subprocess, "run", run)
+    monkeypatch.setattr(apply.reach.subprocess, "run", run)
     assert apply.SshReach("root@192.0.2.10", tmp_path).playbook("router.yml", {}, {}) == 0
     assert seen["ANSIBLE_SSH_RETRIES"] == "12"
 
@@ -2541,7 +2542,7 @@ def test_the_journal_the_owner_named_is_the_one_the_host_may_discard(ctx, monkey
     c.reach.calls.clear()
     apply.stage_tofu(c)
     assert c.reach.journals == ["jb95e30db0b42"]
-    assert not [x for x in host_calls(c) if isinstance(x, str) and apply.NTFS_CHECK in x]
+    assert not [x for x in host_calls(c) if isinstance(x, str) and probe.NTFS_CHECK in x]
 
 
 def test_a_disk_mounted_without_the_safe_flags_is_mounted_again_with_its_guests_stopped(ctx, monkeypatch):
@@ -2655,7 +2656,7 @@ def test_the_pbs_disk_is_never_one_apply_kept(ctx, monkeypatch, tmp_path):
 
 def test_a_full_apply_with_a_kept_disk(ctx, monkeypatch, tailnet):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "run_verify", passing_verify)
+    monkeypatch.setattr(apply.run, "run_verify", passing_verify)
     c = with_client(ctx("large", config=legacy_config()))
     c.secrets.set("ntfy_topic", "nullbill-topic")
     (c.home / "web").mkdir()
@@ -2682,7 +2683,7 @@ def converting(facts, ctx, evacuate=True, use="pbs"):
 
 def test_converting_a_kept_disk_copies_it_first_then_wipes_and_shares_the_copy(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx)
     apply.stage_tofu(c)
     apply.stage_files(c)
@@ -2709,7 +2710,7 @@ def test_converting_a_kept_disk_copies_it_first_then_wipes_and_shares_the_copy(c
 
 def test_a_kept_disk_made_storage_takes_its_copy_back_checked(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx, use="storage")
     apply.stage_tofu(c)
     calls = host_calls(c)
@@ -2733,7 +2734,7 @@ def test_a_kept_disk_made_storage_takes_its_copy_back_checked(ctx, facts, monkey
 
 def test_a_move_that_fails_keeps_the_first_copy(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx, use="storage")
     real = c.reach.copy
 
@@ -2784,7 +2785,7 @@ def test_a_copy_the_owner_moved_in_pve_stays_where_it_is(ctx, facts, monkeypatch
 
 def test_a_copy_that_fails_leaves_the_kept_disk_as_it_was(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx)
     c.reach.copy_fails = True
     with pytest.raises(ApplyError, match="copying data failed; the kept disk is as it was and is not converted: .*IMG_7"):
@@ -2812,7 +2813,7 @@ def users_of_the_disk(c):
 
 def test_every_guest_that_mounts_the_disk_is_stopped_while_it_is_copied(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx)
     seen = users_of_the_disk(c)
     apply.copy_disks(c)
@@ -2822,7 +2823,7 @@ def test_every_guest_that_mounts_the_disk_is_stopped_while_it_is_copied(ctx, fac
 
 def test_a_copy_that_fails_starts_again_what_it_stopped(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx)
     seen = users_of_the_disk(c)
     c.reach.copy_fails = True
@@ -2834,7 +2835,7 @@ def test_a_copy_that_fails_starts_again_what_it_stopped(ctx, facts, monkeypatch)
 
 def test_a_copy_still_running_is_waited_for_not_started_twice(ctx, facts, monkeypatch):
     monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     c = converting(facts, ctx)
     c.reach.copy_runs.append(("nb-legacy-copy-data", "data", "local-lvm", "2023", "106", OLD))
     c.reach.copy_active["nb-legacy-copy-data"] = 3
@@ -3042,7 +3043,7 @@ def test_games_stage_runs_each_role_waits_and_makes_the_admins(ctx):
 
 
 def test_games_stage_says_which_admin_the_game_does_not_know(ctx, monkeypatch):
-    monkeypatch.setattr(apply, "sleep", lambda s: None)
+    monkeypatch.setattr(apply.core, "sleep", lambda s: None)
     monkeypatch.setattr(games, "ADMIN_WAIT_S", 0.05)
     c = ctx("large", config=games_config())
     c.reach.no_such_player = {"owner_a"}
@@ -3208,7 +3209,7 @@ def test_ansible_gives_up_on_a_vm_that_no_longer_answers(tmp_path, monkeypatch):
         seen["env"] = env
         return subprocess.CompletedProcess(argv, 0)
 
-    monkeypatch.setattr(apply.subprocess, "run", run)
+    monkeypatch.setattr(apply.reach.subprocess, "run", run)
     assert apply.SshReach(TARGET, tmp_path).playbook("desktop.yml", {"desktop": {}}, {}) == 0
     args = seen["env"]["ANSIBLE_SSH_ARGS"].split()
     # Ansible's own defaults stay, keepalives join them.
