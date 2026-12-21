@@ -6,6 +6,8 @@ tools/pins moves the pins; the page reads them from two commits to say what
 an update brings and whether it may install by itself (`steps`, `asks`).
 """
 
+import copy
+import functools
 import re
 from collections.abc import Callable
 from importlib import resources
@@ -195,11 +197,15 @@ def only_pins(path: str, old: str | None, new: str | None) -> str | None:
     return None
 
 
+@functools.cache
+def _shipped() -> dict[str, dict]:
+    return yaml.safe_load(resources.files("nullbill").joinpath("data/pins.yaml").read_text()) or {}
+
+
 def table(text: str | None = None) -> dict[str, dict]:
-    """The pins table, this checkout's or another commit's text of it."""
-    if text is None:
-        text = resources.files("nullbill").joinpath("data/pins.yaml").read_text()
-    return yaml.safe_load(text) or {}
+    """The pins table, this checkout's (parsed once) or another commit's
+    text of it."""
+    return copy.deepcopy(_shipped()) if text is None else yaml.safe_load(text) or {}
 
 
 def checkout(root: Path) -> Read:
@@ -212,8 +218,8 @@ def checkout(root: Path) -> Read:
     return read
 
 
-def _node(text: str, key: str) -> yaml.Node | None:
-    node = yaml.compose(text)
+def _node(root: yaml.Node | None, key: str) -> yaml.Node | None:
+    node = root
     for part in key.split("."):
         if not isinstance(node, yaml.MappingNode):
             return None
@@ -231,11 +237,17 @@ def _is_yaml(path: str) -> bool:
 
 def value(text: str, path: str, key: str) -> str | None:
     """What a file's text pins under key, as text."""
+    return _values(text, path, [key]).get(key)
+
+
+def _values(text: str, path: str, keys: list[str]) -> dict[str, str]:
+    """What a file's text pins under each key it has; the text is parsed once."""
     if not _is_yaml(path):
-        found = _shell(key).search(text)
-        return found[1] if found else None
-    node = _node(text, key)
-    return node.value if isinstance(node, yaml.ScalarNode) else None
+        found = {key: _shell(key).search(text) for key in keys}
+        return {key: match[1] for key, match in found.items() if match}
+    root = yaml.compose(text)
+    nodes = {key: _node(root, key) for key in keys}
+    return {key: node.value for key, node in nodes.items() if isinstance(node, yaml.ScalarNode)}
 
 
 def _safe(new: object) -> str:
@@ -286,7 +298,7 @@ def put(text: str, path: str, key: str, new: object) -> str:
         if not _shell(key).search(text):
             raise NullBillError(f"{path} sets no {key}")
         return _shell(key).sub(f"{key}={_safe(new)}", text, count=1)
-    node = _node(text, key)
+    node = _node(yaml.compose(text), key)
     if node is None:
         raise NullBillError(f"{path} has no {key}")
     start, end = node.start_mark.index, node.end_mark.index
@@ -301,13 +313,13 @@ def put(text: str, path: str, key: str, new: object) -> str:
 
 def current(read: Read, pins: dict[str, dict] | None = None) -> dict[str, str]:
     """Each pin's version as the files read through `read` hold it."""
-    out = {}
-    for name, pin in (table() if pins is None else pins).items():
-        text = read(pin["file"])
-        found = value(text, pin["file"], pin["key"]) if text is not None else None
-        if found is not None:
-            out[name] = found
-    return out
+    pins = table() if pins is None else pins
+    keys: dict[str, list[str]] = {}
+    for pin in pins.values():
+        keys.setdefault(pin["file"], []).append(pin["key"])
+    texts = {file: read(file) for file in keys}
+    found = {file: _values(text, file, keys[file]) for file, text in texts.items() if text is not None}
+    return {name: found[pin["file"]][pin["key"]] for name, pin in pins.items() if pin["key"] in found.get(pin["file"], {})}
 
 
 def numbers(version: str) -> list[int]:

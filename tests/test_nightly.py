@@ -285,6 +285,26 @@ def test_a_catalog_pin_reaches_the_model(server, tmp_path):
     assert build_model(fixture_config("mid"))["games"]["terraria"]["version"] == now("terraria")
 
 
+def test_local_pins_are_parsed_once_until_a_file_changes(tmp_path, monkeypatch):
+    """The page asks for a playbook's local pins once per playbook run it
+    foresees; parsing every role's defaults each time took over 20 s."""
+    parsed = []
+    real = pins.current
+    monkeypatch.setattr(localpins, "_checkout_seen", None)
+    monkeypatch.setattr(localpins, "_values_seen", None)
+    monkeypatch.setattr(pins, "current", lambda *a: parsed.append(1) or real(*a))
+    newer = later(real(pins.checkout(localpins.REPO_ROOT))["grafana"])
+    localpins.write(tmp_path, {"installed": {"grafana": localpins.entry(grafana(newer), newer)}})
+    for _ in range(50):
+        assert localpins.variables(tmp_path, "monitoring.yml")["monitoring_grafana_version"] == newer
+    assert len(parsed) == 1
+    localpins.write(tmp_path, {})
+    assert localpins.variables(tmp_path, "monitoring.yml") == {}
+    # What a caller does to its answer stays with that caller.
+    localpins.checkout().clear()
+    assert localpins.checkout()["grafana"]
+
+
 def test_nothing_built_yet_moves_nothing(server, tmp_path):
     (tmp_path / apply.GUESTS).unlink()
     server.offers = {"grafana": grafana(later(now("grafana")))}

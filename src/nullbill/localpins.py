@@ -16,6 +16,7 @@ in it is checked against pins.WRITES when it is read, as when it was
 written: Ansible templates them.
 """
 
+import copy
 import os
 import re
 import time
@@ -88,8 +89,39 @@ def newer(version: str, than: str | None) -> bool:
     return than is None or pins.numbers(str(version)) > pins.numbers(str(than))
 
 
+def _stamp(*files: Path) -> tuple:
+    """Changes when one of the files does."""
+    out: list[object] = []
+    for file in files:
+        try:
+            found = file.stat()
+        except OSError:
+            out.append(str(file))
+        else:
+            out.append((str(file), found.st_mtime_ns, found.st_size))
+    return tuple(out)
+
+
+# What checkout() and values() last read, with the stamp of the files it
+# came from. The page works out what a setup run does from one Step per
+# playbook run, and each asks for its local pins: read afresh every time,
+# that parsed every role's defaults some sixty times for one page.
+_checkout_seen: tuple[tuple, dict[str, str]] | None = None
+_values_seen: tuple[tuple, dict[str, dict[str, object]]] | None = None
+
+
+def _pin_files() -> list[Path]:
+    return [REPO_ROOT / file for file in sorted({pin["file"] for pin in pins.table().values()})]
+
+
 def checkout() -> dict[str, str]:
-    return pins.current(pins.checkout(REPO_ROOT))
+    """Each pin's version in the checkout, read again only when a file that
+    holds one changed."""
+    global _checkout_seen
+    stamp, seen = _stamp(*_pin_files()), _checkout_seen
+    if seen is None or seen[0] != stamp:
+        seen = _checkout_seen = (stamp, pins.current(pins.checkout(REPO_ROOT)))
+    return dict(seen[1])
 
 
 def effective(home: Path, repo: dict[str, str] | None = None) -> dict[str, list[Edit]]:
@@ -109,14 +141,19 @@ def effective(home: Path, repo: dict[str, str] | None = None) -> dict[str, list[
 
 
 def values(home: Path | None) -> dict[str, dict[str, object]]:
-    """Every local value, by file and key."""
-    if home is None:
+    """Every local value, by file and key, worked out again only when the
+    local pins or the checkout's changed."""
+    global _values_seen
+    if home is None or not path(home).exists():
         return {}
-    out: dict[str, dict[str, object]] = {}
-    for edits in effective(home).values():
-        for file, key, value in edits:
-            out.setdefault(file, {})[key] = value
-    return out
+    stamp, seen = _stamp(path(home), *_pin_files()), _values_seen
+    if seen is None or seen[0] != stamp:
+        out: dict[str, dict[str, object]] = {}
+        for edits in effective(home).values():
+            for file, key, value in edits:
+                out.setdefault(file, {})[key] = value
+        seen = _values_seen = (stamp, out)
+    return copy.deepcopy(seen[1])
 
 
 def variables(home: Path | None, playbook: str) -> dict[str, object]:
@@ -132,19 +169,9 @@ def variables(home: Path | None, playbook: str) -> dict[str, object]:
     return out
 
 
-_catalog_seen: tuple[tuple[str, float], dict] | None = None
-
-
 def catalog(home: Path | None) -> dict[str, object]:
-    """The local values for catalog.yaml, by dotted key. Read again only
-    when the file changed: the page builds the model many times a request."""
-    global _catalog_seen
-    if home is None or not path(home).exists():
-        return {}
-    stamp = (str(path(home)), path(home).stat().st_mtime)
-    if _catalog_seen is None or _catalog_seen[0] != stamp:
-        _catalog_seen = (stamp, values(home).get(pins.CATALOG, {}))
-    return dict(_catalog_seen[1])
+    """The local values for catalog.yaml, by dotted key."""
+    return values(home).get(pins.CATALOG, {})
 
 
 def put_catalog(doc: dict, found: dict[str, object]) -> None:
