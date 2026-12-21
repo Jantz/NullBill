@@ -336,7 +336,7 @@ def test_an_unused_gpu_without_vram_does_not_stop_the_plan(facts):
 
 def test_inference_without_gpu_fails(facts):
     messages = errors_of(facts("small"), {"intent": {"workloads": ["inference"]}})
-    assert messages[0] == "intent asks for inference, but no host-shared GPU budgets VRAM to it"
+    assert messages[0] == "inference: local models need an NVIDIA graphics card, and this server has none"
 
 
 def test_unknown_workload_and_dangling_refs_fail(facts):

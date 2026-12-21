@@ -11,7 +11,7 @@ import re
 import shlex
 from typing import Any
 
-from nullbill import power
+from nullbill import existing, power
 from nullbill.probe import LEGACY_ROOT, Runner
 from nullbill.render import strip_notes
 from nullbill.results import Result
@@ -294,7 +294,7 @@ def plan_convert(disk: dict, pin: dict, facts: dict, capacity: dict, errors: lis
     # The guests' disks count against the same storage, provisioned in full:
     # a thin pool that fills up stops every guest on it.
     needed = getattr(capacity.get("needed_gib"), "value", capacity.get("needed_gib")) or 0
-    free = storage["avail_gib"] - (needed if capacity.get("storage") == evacuate else 0)
+    free = existing.room_gib(facts, storage) - needed if capacity.get("storage") == evacuate else storage["avail_gib"]
     if need > free:
         errors.append(
             f"{where}.evacuate: the copy needs {need} GiB (the files and 5 %, plus 1 GiB each), "

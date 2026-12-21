@@ -131,7 +131,10 @@ ADVICE = [
         "at the disk under What to run: it says how Windows left it and what to do. Or untick Let me change files on it "
         "there. Then press Save and plan and run setup again.",
     ),
-    (r"no host-shared GPU budgets VRAM", "Untick Local AI models under Setup, What to run, then press Save and plan."),
+    (
+        r"no host-shared GPU budgets VRAM|on NVIDIA cards only|need an NVIDIA graphics card",
+        "Untick Local AI models under Setup, What to run, then press Save and plan.",
+    ),
     (
         r"nouveau driver holds the graphics card",
         "Restart the server once (in Proxmox: the node, then Reboot), then press Run setup again. "

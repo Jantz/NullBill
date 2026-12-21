@@ -7,7 +7,7 @@ of them, so the owner sees every problem in one run.
 import ipaddress
 from typing import Any
 
-from nullbill import backups, ci, custom, desktop, games, legacy, media, power, torrents
+from nullbill import backups, ci, custom, desktop, existing, games, legacy, media, power, torrents
 from nullbill.errors import NullBillError
 from nullbill.flows import SHARED
 from nullbill.proxy import allows
@@ -125,8 +125,12 @@ def _gpus(model: dict, facts: dict, planned: dict, errors: _Errors) -> tuple[dic
     """Return the GPU section and the host-shared GPUs that serve inference."""
     pins = model.get("gpus", {})
     discrete = [g for g in facts["gpus"] if not g["integrated"]]
+    onboard = {g["pci"] for g in facts["gpus"] if g["integrated"]}
     for pci in sorted(set(pins) - {g["pci"] for g in discrete}):
-        errors.append(f"gpus.{pci}: no discrete GPU at this address in the probe")
+        # A pin from before the probe knew these graphics for the
+        # processor's own says nothing any more; only a VM cannot have them.
+        if pci not in onboard or pins[pci].get("owner", "").startswith("vm:"):
+            errors.append(f"gpus.{pci}: no discrete GPU at this address in the probe")
     section: dict[str, Any] = {}
     inference_gpus = []
     for gpu in discrete:
@@ -137,7 +141,8 @@ def _gpus(model: dict, facts: dict, planned: dict, errors: _Errors) -> tuple[dic
         # VRAM matters only to what budgets it: inference on a host-shared GPU.
         # Without a driver on the host the probe cannot read it, and an unused
         # GPU must not stop the plan.
-        if vram is None and not owner.startswith("vm:") and ("inference" in planned or "consumers" in pin):
+        serves = gpu["vendor"] == "nvidia"
+        if vram is None and not owner.startswith("vm:") and (("inference" in planned and serves) or "consumers" in pin):
             errors.append(f"gpus.{gpu['pci']}.vram_mib: the probe could not read VRAM for {gpu['name']}; answer it in config.yaml")
         if owner.startswith("vm:"):
             vm = owner[3:]
@@ -155,7 +160,9 @@ def _gpus(model: dict, facts: dict, planned: dict, errors: _Errors) -> tuple[dic
             entry |= desktop.mapping_ids(gpu, f"gpus.{gpu['pci']}", errors) or {}
             section[gpu["pci"]] = Note(entry, f"Passed through whole to {vm} on request, all its functions together.")
             continue
-        default = {"inference": vram} if "inference" in planned and vram else {}
+        # Local models run on NVIDIA cards alone (llm.py); another card
+        # beside one is no reason to refuse them.
+        default = {"inference": vram} if "inference" in planned and vram and serves else {}
         consumers = pin.get("consumers", default)
         for consumer in consumers:
             if not planned.get(consumer, {}).get("gpu"):
@@ -205,14 +212,25 @@ def _model(model: dict, gpus: dict, inference_gpus: list[str], errors: _Errors) 
 
 
 def guest_storage(facts: dict) -> dict | None:
-    """The storage the guests' disks go on: the roomiest one that holds both."""
+    """The storage the guests' disks go on: the one NullBill's guests are on
+    already, whatever has more room by now (OpenTofu would delete and make
+    every guest again to move it), else the roomiest one that holds both."""
     usable = [s for s in facts["storage"] if {"images", "rootdir"} <= set(s["content"])]
+    home = existing.home_storage(facts)
+    if home is not None:
+        return next((s for s in usable if s["name"] == home), None)
     return max(usable, key=lambda s: (s["avail_gib"], s["name"])) if usable else None
 
 
 def _storage(facts: dict, errors: _Errors) -> dict | None:
     storage = guest_storage(facts)
-    if storage is None:
+    home = existing.home_storage(facts)
+    if storage is None and home is not None:
+        errors.append(
+            f"probe: storage {home}, which NullBill's guests are on, is not active or no longer holds VM images and container "
+            "root disks; setup would make every guest again elsewhere. Bring it back in Proxmox and read the hardware again"
+        )
+    elif storage is None:
         errors.append("probe: no active storage holds both VM images and container root disks")
     return storage
 
@@ -273,6 +291,9 @@ def _size(
     floor_total = sum(counted(n, s) for n, s in sizes.items())
     always_floor = sum(counted(n, s) for n, s in sizes.items() if n not in parked)
     has = f"the host has {facts['memory_mib']} MiB minus a {reserve_mib} MiB host reserve"
+    own_mib, own_names = existing.memory(facts, container_pct)
+    if own_names:
+        has += f", {own_mib} MiB of it for guests of your own: {', '.join(own_names)}"
 
     def raised(names: list[str]) -> str:
         """The guests among names given more memory than their floor, said
@@ -321,14 +342,18 @@ def _size(
     storage = _storage(facts, errors)
     # Copies of kept disks this apply makes stay on their storage for good.
     reserved = legacy.reserved_gib(model, facts).get(storage["name"], 0) if storage else 0
-    room = storage["avail_gib"] - reserved if storage else 0
+    total = existing.room_gib(facts, storage) if storage else 0
+    room = total - reserved
     # Without a disk of its own, PBS keeps the backups in a volume beside the
     # guests. It comes before a pool's further clones, after every floor.
     datastore = None
     if storage and "pbs" in planned and not backups.separate_disk(model, facts):
         floors = sum(s["disk_gib"] * (2 if n in counts else 1) for n, s in sizes.items())
-        datastore = backups.same_disk_gib(model, room - floors)
-        room -= datastore or 0
+        fits = backups.same_disk_gib(model, room - floors)
+        room -= fits or 0
+        # The volume there is never shrinks: apply stops at a smaller size.
+        has = 0 if model.get("backups", {}).get("size_gib") else existing.datastore_gib(facts, storage["name"], backups.DISK_SERIAL)
+        datastore = max(fits or 0, has) or None
     while storage and disk_needed() > room:
         shrinkable = [n for n in growing if counts[n] > 1]
         if not shrinkable:
@@ -340,7 +365,11 @@ def _size(
         if counts[name] > ci.MAX_CLONES:
             errors.append(f"{name}: {counts[name]} clones; its zone's DHCP range has {ci.MAX_CLONES} leases")
     disk = disk_needed()
-    if storage and disk > room:
+    # A thin storage may hold less than its guests may grow to. What is
+    # there stays there; only a disk setup would still make or grow is refused.
+    vmid_base = model["network"]["vmid_base"]
+    grows = any(s["disk_gib"] > existing.disk_gib(facts, vmid_base + planned[n]["id"]) for n, s in sizes.items())
+    if storage and disk > room and grows:
         copies = f" besides {reserved} GiB for copies of kept disks" if reserved else ""
         store = f" besides {datastore} GiB for the backups (backups.size_gib)" if datastore else ""
         errors.append(f"disk: guests need {disk} GiB, storage {storage['name']} has {room} GiB free{copies}{store}")
@@ -362,7 +391,8 @@ def _size(
     disk_section = {
         "storage": storage["name"] if storage else None,
         "needed_gib": Note(disk, "Includes one golden template per pool."),
-        "free_gib": storage["avail_gib"] if storage else None,
+        # With what NullBill's guests take of it already.
+        "free_gib": total if storage else None,
         **({"copies_gib": Note(reserved, "Taken by the copies of kept disks apply makes before converting them.")} if reserved else {}),
         **(
             {"backups_gib": Note(datastore, "The backups, in a volume beside the guests: PBS has no disk of its own.")} if datastore else {}
@@ -421,7 +451,7 @@ def disk_over(model: dict, facts: dict) -> int:
     need += legacy.reserved_gib(model, facts).get(storage["name"], 0)
     if "pbs" in planned and not backups.separate_disk(model, facts):
         need += model.get("backups", {}).get("size_gib") or backups.SAME_DISK_GIB
-    return need - storage["avail_gib"]
+    return need - existing.room_gib(facts, storage)
 
 
 def reserve(model: dict, facts: dict) -> tuple[int, str]:
@@ -441,6 +471,10 @@ def reserve(model: dict, facts: dict) -> tuple[int, str]:
     if host["console"]["enabled"]:
         mib += host["console"]["memory_mib"]
         why += " Includes the on-site screen."
+    own, names = existing.memory(facts, host.get("container_share_pct", 100))
+    if names:
+        mib += own
+        why += f" Includes {own} MiB for guests of your own: {', '.join(names)}."
     return mib, why
 
 
@@ -729,10 +763,18 @@ def build_plan(model: dict, facts: dict) -> dict:
     errors.raise_if_any()
 
     planned = _planned_services(model, errors, facts)
+    vmid_base = model["network"]["vmid_base"]
+    errors.extend(existing.vmid_problems(facts, {vmid_base + svc["id"]: name for name, svc in planned.items()}))
     gpu_section, inference_gpus = _gpus(model, facts, planned, errors)
     lent = desktop.lend(model, facts, planned, gpu_section, errors)
     if "inference" in planned and not inference_gpus:
-        errors.append("intent asks for inference, but no host-shared GPU budgets VRAM to it")
+        cards = [g["name"] for g in facts["gpus"] if not g["integrated"]]
+        if any(g["vendor"] == "nvidia" for g in facts["gpus"] if not g["integrated"]):
+            errors.append("intent asks for inference, but no host-shared GPU budgets VRAM to it")
+        elif cards:
+            errors.append(f"inference: local models run on NVIDIA cards only so far; this server has {', '.join(cards)}")
+        else:
+            errors.append("inference: local models need an NVIDIA graphics card, and this server has none")
     engine = _engine(model, inference_gpus) if "inference" in planned else None
     llm = _model(model, gpu_section, inference_gpus, errors) if "inference" in planned and inference_gpus else None
     on_demand = power.groups(model, planned, errors)
@@ -756,7 +798,6 @@ def build_plan(model: dict, facts: dict) -> dict:
         # Out to the VPN's server alone, not to the internet (torrents.py).
         zones[torrents.ZONE]["egress"] = torrents.TUNNEL
     guests = {}
-    vmid_base = model["network"]["vmid_base"]
     for name, svc in planned.items():
         entry = {"kind": svc["kind"], "zone": svc["zone"], **sizes[name]}
         if svc["kind"] == "vm-pool":

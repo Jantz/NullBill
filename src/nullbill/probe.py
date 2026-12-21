@@ -85,6 +85,20 @@ COMMANDS: dict[str, tuple[str, bool]] = {
         '"$(cat "$d/product" 2>/dev/null)"; done; true',
         False,
     ),
+    # Every VM and container on this node, from PVE's own configuration
+    # files: what plan needs to know of what is here already (existing.py),
+    # and which of them run. Snapshot sections are left out.
+    "guests": (
+        'for f in /etc/pve/qemu-server/*.conf /etc/pve/lxc/*.conf; do [ -r "$f" ] || continue; echo "== $f"; '
+        "sed '/^\\[/,$d' \"$f\" | grep -E '^(name|hostname|memory|onboot|tags|template|"
+        "scsi|sata|virtio|ide|efidisk|tpmstate|rootfs|mp|unused)[0-9]*:'; "
+        'done; echo "== running"; qm list | awk \'$3 == "running" {print $1}\'; pct list | awk \'$2 == "running" {print $1}\'; true',
+        False,
+    ),
+    # What each guest volume really takes of its storage: a thin volume
+    # takes what was written to it, not its size.
+    "lvs": ("lvs --reportformat json --units b --nosuffix -o lv_name,lv_size,data_percent", False),
+    "zfs": ("command -v zfs >/dev/null || exit 127; zfs list -Hp -t filesystem,volume -o name,used", False),
 }
 
 Runner = Callable[[str, str], tuple[int, str, str]]
@@ -361,6 +375,8 @@ def _storage(text: str) -> list[dict]:
 GPU_CLASSES = {"0300", "0302", "0380"}
 # Host and PCI(-to-PCI) bridges.
 BRIDGES = {"0600", "0604"}
+# ASPEED and Matrox: the graphics of a server board's management controller.
+MANAGEMENT = {"1a03", "102b"}
 VENDORS = {"10de": "nvidia", "1002": "amd", "8086": "intel"}
 LSPCI_LINE = re.compile(r"^(?P<addr>\S+) .*?\[(?P<cls>[0-9a-f]{4})\]: (?P<name>.+) \[(?P<ven>[0-9a-f]{4}):(?P<dev>[0-9a-f]{4})\]")
 
@@ -394,11 +410,26 @@ def _subsystems(text: str | None) -> dict[str, str]:
     return found
 
 
+def _own_graphics(m: re.Match, functions: dict[str, set[str]]) -> bool:
+    """Whether a display controller is the processor's or the mainboard's
+    own, which stays with the host: Intel's sits on bus 00. AMD's sits on a
+    bus of its own like a card, but shares its slot with the processor's
+    security processor (class 1080), which no card has. A server board's
+    management chip shows a console and nothing else."""
+    addr = m["addr"]
+    if addr.split(":")[1] == "00" or m["ven"] in MANAGEMENT:
+        return True
+    return VENDORS.get(m["ven"]) == "amd" and "1080" in functions.get(addr.rsplit(".", 1)[0], set())
+
+
 def _gpus(lspci_text: str, iommu_text: str | None, nvidia_text: str | None, subsystem_text: str | None = None) -> list[dict]:
     groups = _iommu(iommu_text)
     subsystems = _subsystems(subsystem_text)
     vram = _nvidia_vram(nvidia_text)
     classes = {m["addr"]: m["cls"] for m in map(LSPCI_LINE.match, lspci_text.splitlines()) if m}
+    functions: dict[str, set[str]] = {}
+    for address, cls in classes.items():
+        functions.setdefault(address.rsplit(".", 1)[0], set()).add(cls)
     gpus = []
     for line in lspci_text.splitlines():
         m = LSPCI_LINE.match(line)
@@ -420,8 +451,7 @@ def _gpus(lspci_text: str, iommu_text: str | None, nvidia_text: str | None, subs
                 # None when unread; the plan then asks for a new reading.
                 "subsystem_id": subsystems.get(addr),
                 "name": re.sub(r" \[[0-9a-f]{4}\]$", "", m["name"]),
-                # Bus 00 holds integrated graphics; those are left to the host.
-                "integrated": addr.split(":")[1] == "00",
+                "integrated": _own_graphics(m, functions),
                 "vram_mib": vram.get(addr),
                 "iommu_group": group,
                 "iommu_peers": peers,
@@ -446,7 +476,103 @@ def parse(raw: Path) -> dict:
         "copies": _copies(texts["copies"]),
         "lan": _lan(texts["routes"]),
         "usb": _usb(texts["usb"]),
+        "guests": _guests(texts["guests"], texts["lvs"], texts["zfs"]),
     }
+
+
+GUEST_CONF = re.compile(r"^== /etc/pve/(?P<kind>qemu-server|lxc)/(?P<vmid>\d+)\.conf$")
+VOLUME_KEY = re.compile(r"^(scsi|sata|virtio|ide|efidisk|tpmstate|rootfs|mp|unused)\d*$")
+SIZE = re.compile(r"(?:^|,)size=(\d+(?:\.\d+)?)([KMGT]?)(?:,|$)")
+UNITS = {"": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
+SERIAL = re.compile(r"(?:^|,)serial=([^,]+)")
+# The disk a guest starts from: a container's, a VM's, a Windows VM's.
+ROOT_DISKS = ("rootfs", "scsi0", "sata0")
+# What NullBill tags every guest it makes with (tofu.TAGS, install.sh).
+TAG = "nullbill"
+
+
+def _volume_use(lvs: str | None, zfs: str | None) -> dict[str, int]:
+    """Volume name (vm-2001-disk-0) -> the bytes it takes of its storage.
+    The same name on two storages is two volumes; the smaller counts, so
+    that no plan counts on room that is not there."""
+    use: dict[str, int] = {}
+
+    def add(name: str, taken: int) -> None:
+        use[name] = min(taken, use.get(name, taken))
+
+    try:
+        reports = json.loads(lvs).get("report", []) if lvs else []
+    except ValueError:
+        reports = []
+    for report in reports:
+        for lv in report.get("lv", []):
+            share = lv.get("data_percent") or "100"
+            add(lv["lv_name"], int(float(lv["lv_size"]) * float(share) / 100))
+    for line in (zfs or "").splitlines():
+        name, _, used = line.partition("\t")
+        if used.strip().isdigit():
+            add(name.rsplit("/", 1)[-1], int(used))
+    return use
+
+
+def _guests(text: str | None, lvs: str | None, zfs: str | None) -> list[dict] | None:
+    """The VMs and containers on this node; None when the probe could not
+    read them (or is from before it did)."""
+    if text is None:
+        return None
+    use = _volume_use(lvs, zfs)
+    out: list[dict] = []
+    running: set[int] = set()
+    guest: dict | None = None
+    for line in text.splitlines():
+        if line == "== running":
+            guest = None
+        elif m := GUEST_CONF.match(line):
+            kind = "vm" if m["kind"] == "qemu-server" else "lxc"
+            # PVE's own defaults for a file that does not say.
+            guest = {"vmid": int(m["vmid"]), "kind": kind, "name": "", "ours": False, "template": False, "starts": False}
+            guest |= {"memory_mib": 512, "disk_gib": None, "volumes": []}
+            out.append(guest)
+        elif guest is None:
+            running |= {int(line)} if line.strip().isdigit() else set()
+        else:
+            key, _, value = line.partition(":")
+            value = value.strip()
+            if key in ("name", "hostname"):
+                guest["name"] = value
+            elif key == "memory":
+                amount = value.removeprefix("current=").partition(",")[0]
+                guest["memory_mib"] = int(amount) if amount.isdigit() else guest["memory_mib"]
+            elif key == "tags":
+                guest["ours"] = TAG in re.split(r"[;, ]+", value)
+            elif key == "template":
+                guest["template"] = value == "1"
+            elif key == "onboot":
+                guest["starts"] = value == "1"
+            elif VOLUME_KEY.match(key) and "media=cdrom" not in value:
+                volume = value.partition(",")[0]
+                storage, _, name = volume.partition(":")
+                size, serial = SIZE.search(value), SERIAL.search(value)
+                size_gib = round(float(size[1]) * UNITS[size[2]] / 2**30, 1) if size else None
+                # A bind mount or a raw device is a path, on no storage.
+                if not name or storage.startswith("/"):
+                    continue
+                if key in ROOT_DISKS:
+                    guest["disk_gib"] = size_gib
+                taken = use.get(name.rsplit("/", 1)[-1])
+                guest["volumes"].append(
+                    {
+                        "storage": storage,
+                        "volume": volume,
+                        "size_gib": size_gib,
+                        "serial": serial[1] if serial else None,
+                        # None where the storage does not say (a directory).
+                        "used_gib": None if taken is None else round(taken / 2**30, 1),
+                    }
+                )
+    for found in out:
+        found["running"] = found["vmid"] in running
+    return sorted(out, key=lambda g: g["vmid"])
 
 
 USB_PORT = re.compile(r"^[0-9]{1,3}-[0-9]{1,3}(\.[0-9]{1,3}){0,4}$")

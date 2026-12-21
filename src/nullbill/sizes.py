@@ -28,7 +28,7 @@ import copy
 import json
 from pathlib import Path
 
-from nullbill import custom
+from nullbill import custom, existing
 from nullbill import plan as planning
 from nullbill.errors import NullBillError, Refused
 
@@ -71,7 +71,7 @@ def limits(facts: dict | None) -> dict:
     return {
         "cores": facts["cpu"]["threads"],
         "memory_mib": facts["memory_mib"] // STEP_MIB * STEP_MIB,
-        "disk_gib": min(MAX_GIB, storage["avail_gib"]) if storage else MAX_GIB,
+        "disk_gib": min(MAX_GIB, existing.room_gib(facts, storage)) if storage else MAX_GIB,
     }
 
 

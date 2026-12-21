@@ -312,7 +312,7 @@ def _disk_room(plan: dict | None, facts: dict | None) -> dict | None:
     if storage is None or disk.get("needed_gib") is None:
         return None
     taken = disk["needed_gib"] + disk.get("copies_gib", 0) + disk.get("backups_gib", 0)
-    return {"storage": storage["name"], "needed_gib": taken, "free_gib": storage["avail_gib"]}
+    return {"storage": storage["name"], "needed_gib": taken, "free_gib": disk["free_gib"]}
 
 
 def _blocked(name: str, facts: dict | None) -> str | None:

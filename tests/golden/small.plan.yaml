@@ -1,5 +1,5 @@
 # NullBill plan. Generated; change config.yaml instead of this file.
-# facts sha256: da23a541e5b7f5a2
+# facts sha256: a1e24aa5a0c82b59
 # Follows the discrete GPU count: none, one, several.
 class: small
 host:
