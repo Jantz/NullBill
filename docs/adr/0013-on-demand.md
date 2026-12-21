@@ -135,6 +135,26 @@ reports off; the update alerts give a started guest six hours. New
 alerts: `OnDemandLeftOn` (the `ask` rule's one message),
 `OnDemandOverbooked`, `OnDemandNotWatched`.
 
+## Amended 2026-12-22: Linux VMs answer too
+
+- `nb-power` asks a Linux VM as it asks a container, with `qm guest exec`
+  through the guest agent, where the rules say `busy: true` (every VM but
+  Windows). Before, only containers were asked: the KDE desktop had its
+  answer in `busy.d` and nobody read it, so it always counted as unused.
+  Fedora's SELinux policy (selinux-policy-targeted 45.34, read with
+  sesearch) lets the agent run programs under `/etc` and `/usr`, read
+  `/proc/net` and talk to logind, and hides other programs' processes. So
+  the desktop finds updates in progress in logind's inhibitors, which rpm
+  takes for each transaction (`rpm-plugin-systemd-inhibit`).
+- `stop: auto` is allowed on such a VM of the owner's own. The KDE desktop
+  still needs `busy.cpu_pct` for it: what is open behind its lock screen
+  is not known.
+- `start` settles every question before it stops anything: who has the
+  graphics card, then whether the memory is there once they are off. A
+  guest that uses the card and runs on demand stops, and comes back, with
+  its whole workload; it stays off when something else took its memory
+  meanwhile.
+
 ## Alternatives considered
 
 - **Memory ballooning or lower limits instead of stopping.** A container's

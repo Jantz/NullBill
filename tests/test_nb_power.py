@@ -37,6 +37,14 @@ elif args[0] == "guest":
     if args[1] == "cmd":
         g["pings"] = g.get("pings", 0) + 1
         rc = 0 if g["state"] == "running" and g["pings"] > g.get("boot_pings", 0) else 255
+    elif args[1] == "exec" and args[-1] == "/usr/local/sbin/nb-busy":
+        if g.get("busy_rc") == "slow":
+            print(json.dumps({"pid": 4711}))
+        elif g["state"] != "running" or g.get("busy_rc"):
+            print("QEMU guest agent is not running", file=sys.stderr)
+            rc = 255
+        else:
+            print(json.dumps({"exitcode": 0, "exited": 1, "out-data": "\n".join(g.get("busy", []))}))
     elif args[1] == "exec":
         rc = 0 if g.get("pings", 0) > g.get("boot_pings", 0) else 255
 else:
@@ -140,7 +148,7 @@ class Host:
         for tool in ("pct", "qm"):
             (bindir / tool).write_text(FAKE.replace("__PYTHON__", sys.executable))
             (bindir / tool).chmod(0o755)
-        (tmp_path / "policy.json").write_text(json.dumps(policy))
+        self.write_policy(policy)
         (tmp_path / "meminfo").write_text("MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n")
         self.set(
             {
@@ -159,6 +167,9 @@ class Host:
         (site / "sitecustomize.py").write_text(
             "import os, time\nif os.environ.get('NB_FAKE_NOW'):\n    time.time = lambda: float(os.environ['NB_FAKE_NOW'])\n"
         )
+
+    def write_policy(self, policy):
+        (self.dir / "policy.json").write_text(json.dumps(policy))
 
     def set(self, guests):
         self.world.write_text(json.dumps({"guests": guests}))

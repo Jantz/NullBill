@@ -12,7 +12,7 @@ import test_web
 import yaml
 from fixturedata import fixture_config
 
-from nullbill import apply, custom, proxy
+from nullbill import apply, custom, power, proxy
 from nullbill.errors import NullBillError
 from nullbill.firewall import render_firewall
 from nullbill.flows import resolve_flows
@@ -537,3 +537,15 @@ def test_a_container_that_shows_no_use_never_stops_by_itself(facts):
     with pytest.raises(NullBillError) as raised:
         build_plan(build_model(config), facts("large"))
     assert raised.value.messages == [f"power.world.stop: auto: {custom.NO_AUTO}; use stop: ask"]
+
+
+def test_a_linux_vm_of_the_owners_own_may_stop_by_itself(facts):
+    """It answers nb-busy like a container, through its guest agent."""
+    vm = {"title": "Docker box", "kind": "vm", "run": "on-demand", "stop": "auto", "ports": [{"port": 8080}]}
+    config = fixture_config("large")
+    config = custom.define(config, build_model(config), "dockerbox", vm)
+    plan = build_plan(build_model(config), facts("large"))
+    group = power.policy(plan)["groups"]["dockerbox"]
+    assert group["stop"] == "auto" and group["guests"][0]["busy"] is True
+    with pytest.raises(NullBillError, match="stop auto: it listens on no TCP port"):
+        custom.define(config, build_model(config), "dockerbox", {"ports": []})

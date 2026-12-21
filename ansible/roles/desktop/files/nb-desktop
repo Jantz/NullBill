@@ -5,8 +5,9 @@ nb-desktop password USER   the password on stdin becomes USER's, unless it
                            already is: prints `same` or `changed`
 nb-desktop busy            why the desktop is in use, a line per reason
                            (nb-busy's busy.d): someone on Remote Desktop,
-                           the screen at the server unlocked, updates
-                           installing
+                           the desktop unlocked, or a program that asks
+                           not to be shut down, as rpm does while it
+                           installs updates
 nb-desktop metrics         the update metrics the monitoring role's alerts
                            read, as the updates role's nb-update-metrics
                            writes them on Debian
@@ -31,8 +32,6 @@ STATE = "/var/lib/nullbill"
 SINCE = f"{STATE}/updates-since"
 OK = f"{STATE}/updates-ok"
 TIMER = "dnf5-automatic.timer"
-# dnf or rpm at work: a VM stopped under it comes back with half-installed packages.
-UPDATING = re.compile(r"(^|[ /])(dnf5?|rpm|packagekitd)( |$)")
 
 
 def crypt(password: str, setting: str) -> str:
@@ -94,6 +93,22 @@ def sessions() -> list[dict]:
     return found
 
 
+def holding_back() -> list[str]:
+    """What asks logind not to shut down now. rpm does for each of its
+    transactions (rpm-plugin-systemd-inhibit), whoever started it: a VM
+    stopped under one comes back with half-installed packages. Asked of
+    logind because nb-power's question comes in through the guest agent,
+    where SELinux hides every other program's processes."""
+    argv = ["busctl", "--json=short", "call", "org.freedesktop.login1", "/org/freedesktop/login1"]
+    argv += ["org.freedesktop.login1.Manager", "ListInhibitors"]
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=True).stdout
+    found = []
+    for what, who, why, mode, *_ in json.loads(out)["data"][0]:
+        if mode == "block" and "shutdown" in what.split(":"):
+            found.append("updates are installing" if who == "RPM" else f"{who} asks not to be shut down ({why})"[:100])
+    return list(dict.fromkeys(found))
+
+
 def cmd_busy() -> int:
     reasons = []
     n = remote()
@@ -101,10 +116,7 @@ def cmd_busy() -> int:
         reasons.append("someone is on Remote Desktop" if n == 1 else f"{n} Remote Desktop connections")
     if any(s["active"] and not s["locked"] for s in sessions()):
         reasons.append("the desktop is unlocked")
-    ps = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True, timeout=10).stdout
-    if any(UPDATING.search(line.strip()) for line in ps.splitlines()):
-        reasons.append("updates are installing")
-    for reason in reasons:
+    for reason in [*reasons, *holding_back()]:
         print(reason)
     return 0
 

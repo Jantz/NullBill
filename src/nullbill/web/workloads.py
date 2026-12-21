@@ -444,11 +444,10 @@ def _when(model: dict, planned: dict, counted_for: dict[str, int]) -> list[dict]
             blocked = "Nothing to stop: its VMs exist only while a job runs."
         elif workload in UNFINISHED:
             blocked = UNFINISHED[workload]
-        # A container says whether it is in use and a pool's clones show
-        # it; a VM alone shows only its CPU (power.groups).
-        sees_use = kinds != {"vm"} or "cpu_pct" in rule.get("busy", {})
+        # What a guest tells may not be enough to stop it unasked (power.groups).
+        sees_use = any(power.may_stop_itself(n, planned[n]) for n in members) or "cpu_pct" in rule.get("busy", {})
         # One of the owner's own that listens on no TCP port shows no use either.
-        blind = workload in own and not any(custom.shows_use(planned[n]) for n in members)
+        blind = workload in own and "cpu_pct" not in rule.get("busy", {}) and not any(custom.shows_use(planned[n]) for n in members)
         rows.append(
             {
                 "name": workload,
@@ -465,7 +464,7 @@ def _when(model: dict, planned: dict, counted_for: dict[str, int]) -> list[dict]
                 else None
                 if sees_use
                 else (
-                    "A VM does not say whether someone is using it, so it never stops by itself. "
+                    f"It never stops by itself: {power.no_auto(members)}. "
                     f"To let it, set power.{workload}.busy.cpu_pct in config.yaml (docs/runbooks/on-demand.md)."
                 ),
             }

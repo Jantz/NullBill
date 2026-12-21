@@ -531,8 +531,8 @@ power:
     idle_minutes: 240
   # The desktop borrows the graphics card while it runs, so it is off until
   # started: starting it stops what else uses the card, and stopping it
-  # gives the card back (desktop.py). In use while someone is signed in
-  # on Remote Desktop or a keyboard at the server was used lately.
+  # gives the card back (desktop.py). In use while someone is on Remote
+  # Desktop, it is not locked, or updates are installing (nb-desktop busy).
   desktop:
     title: KDE desktop
     run: on-demand

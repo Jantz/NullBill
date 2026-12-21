@@ -36,8 +36,9 @@ when nobody uses them; once the desktop is off, by whatever means, the
 card goes back to its host drivers and what was stopped for it starts again.
 
 Use: a container answers `nb-busy` (the updates role) with a line per
-reason it is in use; a pool is in use while a clone runs; cpu_pct, when
-the rules give one, counts a guest's CPU over the last minute. A probe that
+reason it is in use, and so does a Linux VM (`busy` in its rules), through
+its guest agent; a pool is in use while a clone runs; cpu_pct, when the
+rules give one, counts a guest's CPU over the last minute. A probe that
 fails counts as use: a guest is never stopped because it could not be asked.
 """
 
@@ -66,6 +67,8 @@ BUSY = "/usr/local/sbin/nb-busy"
 TLS = "/etc/nullbill/tls"
 STEP = "/etc/step-ca"
 HOLD_S = 6 * 3600
+# How long a VM's guest agent gets to answer whether the VM is in use.
+ASK_VM_S = 20
 # Left to the host when apply starts a guest that the counted memory has
 # no room for.
 SPARE_MIB = 512
@@ -197,14 +200,31 @@ def cpu_pct(guest: dict, record: dict, now: float) -> float | None:
     return (usage - before[0]) / 1e6 / (now - before[1]) * 100
 
 
+def ask_guest(guest: dict) -> tuple[int, str, str]:
+    """nb-busy's exit status and output in a guest. A VM's guest agent
+    wraps both in JSON, without an exit status while the program still runs."""
+    vmid = str(guest["vmid"])
+    if guest["kind"] == "lxc":
+        return sh(["pct", "exec", vmid, "--", BUSY], timeout=30)
+    rc, out, err = sh(["qm", "guest", "exec", vmid, "--timeout", str(ASK_VM_S), "--", BUSY], timeout=ASK_VM_S + 10)
+    if rc != 0:
+        return 1, out, err
+    try:
+        found = json.loads(out)
+        code = found.get("exitcode")
+        return 1 if code is None else int(code), str(found.get("out-data", "")), str(found.get("err-data", "")) or "no answer in time"
+    except (ValueError, AttributeError):
+        return 1, "", "the guest agent's answer is not JSON"
+
+
 def in_use(group: dict, states: dict[int, str], record: dict, now: float) -> list[str]:
     """Why the group counts as in use right now; empty when it is idle."""
     reasons = []
     for guest in switches(group):
         if guest_state(guest, states) != "running":
             continue
-        if guest["kind"] == "lxc":
-            rc, out, err = sh(["pct", "exec", str(guest["vmid"]), "--", BUSY], timeout=30)
+        if guest["kind"] == "lxc" or guest.get("busy"):
+            rc, out, err = ask_guest(guest)
             if rc == 0:
                 reasons += [line.strip()[:120] for line in out.splitlines() if line.strip()]
             else:
@@ -320,27 +340,53 @@ def card_lent(policy: dict) -> bool:
     return bool(rules) and any(bound_driver(a) == "vfio-pci" for a in card_functions(rules["slot"]))
 
 
+def group_of(policy: dict, guest: str) -> str | None:
+    """The on-demand workload a guest belongs to, or None when it always runs."""
+    return next((name for name, group in policy["groups"].items() if any(g["name"] == guest for g in switches(group))), None)
+
+
 def gpu_users(policy: dict, state: dict, states: dict[int, str], now: float) -> list[dict]:
     """The host's guests that use the card and run now, each with whether it
-    is in use."""
+    is in use and the guests that stop with it: one that runs on demand
+    stops with its whole workload, whose other guests (the model gateway)
+    are no use without it."""
     out = []
     for guest in yields(policy):
         if guest_state(guest, states) != "running":
             continue
-        record = state.setdefault("gpu_use", {}).setdefault(guest["name"], {"since": now})
-        busy = in_use({"guests": [guest]}, states, record, now)
-        out.append({"name": guest["name"], "title": guest["title"], "busy": busy, "guest": guest})
+        name = group_of(policy, guest["name"])
+        if name:
+            group, records = policy["groups"][name], state["groups"]
+        else:
+            group, records = {"guests": [guest]}, state.setdefault("gpu_use", {})
+        busy = in_use(group, states, records.setdefault(name or guest["name"], {"since": now}), now)
+        out.append({"name": guest["name"], "title": guest["title"], "busy": busy, "group": name, "guests": switches(group)})
     return out
 
 
-def gpu_refusal(policy: dict, group: dict, users: list[dict]) -> dict:
-    rules = policy["gpu"]
+def card_question(policy: dict, state: dict, states: dict[int, str], name: str, now: float) -> list[dict]:
+    """What has to stop before workload `name` starts because of the
+    graphics card: the card's users before the desktop, the desktop before
+    one of them; else nothing."""
+    rules = policy.get("gpu")
+    if not rules:
+        return []
+    if name == rules["group"]:
+        return gpu_users(policy, state, states, now)
+    if holder_on(policy, states) and any(group_of(policy, y["name"]) == name for y in yields(policy)):
+        holder = policy["groups"][rules["group"]]
+        busy = in_use(holder, states, state["groups"].setdefault(rules["group"], {"since": now}), now)
+        return [{"name": rules["group"], "title": holder["title"], "busy": busy, "group": rules["group"], "guests": switches(holder)}]
+    return []
+
+
+def gpu_refusal(policy: dict, name: str, users: list[dict]) -> dict:
     return {
         "ok": False,
         "error": "gpu",
-        "name": rules["group"],
-        "title": group["title"],
-        "card": rules["name"],
+        "name": name,
+        "title": policy["groups"][name]["title"],
+        "card": policy["gpu"]["name"],
         "stop": [{"name": u["name"], "title": u["title"], "busy": u["busy"]} for u in users],
     }
 
@@ -351,12 +397,36 @@ def take_card(policy: dict, state: dict, states: dict[int, str], users: list[dic
     record = state.setdefault("gpu", {"since": now, "stopped": []})
     stopped = []
     for user in users:
-        stop_guest(user["guest"])
+        # Noted first: one that stops half way is started again as well.
         if user["name"] not in record["stopped"]:
             record["stopped"].append(user["name"])
+        stop_group({"guests": user["guests"]}, states)
+        if user["group"]:
+            state["groups"].pop(user["group"], None)
         event(state, user["name"], "stopped", why)
         stopped.append(user["title"])
     return stopped
+
+
+def start_again(policy: dict, state: dict, states: dict[int, str], guest: dict) -> list[str]:
+    """What the desktop stopped for the card runs again: the guest, or its
+    whole workload when that runs on demand and still fits. Returns what
+    could not be done."""
+    name = group_of(policy, guest["name"])
+    group = policy["groups"][name] if name else {"guests": [guest]}
+    if name and not takes(group, states):
+        free = policy.get("headroom_mib", 0) - sum(takes(g, states) for g in policy["groups"].values())
+        if group["memory_mib"] > free:
+            event(state, name, "left off", "the graphics card is back, but what runs now needs its memory")
+            return []
+    try:
+        problems = start_group(policy, group, states)
+    except Failed as e:
+        return [str(e)]
+    if name:
+        state["groups"].setdefault(name, {"since": time.time()})
+    event(state, name or guest["name"], "started", "the desktop gave the graphics card back")
+    return problems
 
 
 def give_back(policy: dict, state: dict, states: dict[int, str]) -> list[str]:
@@ -396,16 +466,8 @@ def give_back(policy: dict, state: dict, states: dict[int, str]) -> list[str]:
     # The NVIDIA driver makes no device nodes by itself (nvidia_host's unit).
     sh(["systemctl", "restart", "nb-nvidia-devices.service"])
     for guest in yields(policy):
-        if guest["name"] not in record.get("stopped", []) or guest_state(guest, states) == "running":
-            continue
-        try:
-            start_guest(guest)
-        except Failed as e:
-            problems.append(str(e))
-            continue
-        if guest["kind"] == "lxc":
-            problems += refresh_certs(policy, guest)
-        event(state, guest["name"], "started", "the desktop gave the graphics card back")
+        if guest["name"] in record.get("stopped", []) and guest_state(guest, states) != "running":
+            problems += start_again(policy, state, states, guest)
     if not problems:
         state.pop("gpu", None)
     return problems
@@ -760,48 +822,20 @@ def cmd_start(args: argparse.Namespace) -> int:
         agreed = [n for n in (args.stop or "").split(",") if n]
         stopped: list[str] = []
         problems: list[str] = []
-        rules = policy.get("gpu")
-        if current != "on" and rules:
-            # The card changes hands only with the caller's yes for each
-            # guest that uses it: the page asks the owner.
-            if args.name == rules["group"]:
-                users = gpu_users(policy, state, states, now)
-                stop = [u["name"] for u in users]
-            elif args.name in {y["name"] for y in yields(policy)} and holder_on(policy, states):
-                holder = policy["groups"][rules["group"]]
-                users = [
-                    {
-                        "name": rules["group"],
-                        "title": holder["title"],
-                        "busy": in_use(holder, states, state["groups"].setdefault(rules["group"], {"since": now}), now),
-                    }
-                ]
-                stop = [rules["group"]]
-            else:
-                users, stop = [], []
-            if any(n not in agreed for n in stop):
-                save(STATE, json.dumps(state))
-                refusal = gpu_refusal(policy, group, users)
-                answer(
-                    args,
-                    refusal,
-                    f"{group['title']} needs {rules['name']}, which {', '.join(u['title'] for u in users)} uses; "
-                    "stopping it frees the card",
-                )
-                return NO_ROOM
-            if args.name == rules["group"] and users:
-                stopped += take_card(policy, state, states, users, f"{group['title']} borrows the graphics card", now)
-            elif users:
-                stop_group(policy["groups"][rules["group"]], states)
-                state["groups"].pop(rules["group"], None)
-                event(state, rules["group"], "stopped", f"to give the graphics card to {group['title']}")
-                stopped.append(users[0]["title"])
-                states = guest_states(policy)
-                problems += give_back(policy, state, states)
-            agreed = [n for n in agreed if n not in stop]
-            states = guest_states(policy)
         if current != "on":
-            victims, refusal = room_for(policy, state, states, args.name, agreed, now)
+            # Both questions come before anything stops: who has the
+            # graphics card, and whether the memory is there once they are off.
+            users = card_question(policy, state, states, args.name, now)
+            after = states | {g["vmid"]: "stopped" for u in users for g in u["guests"]}
+            others = [n for n in agreed if n not in [u["name"] for u in users]]
+            victims, refusal = room_for(policy, state, after, args.name, others, now)
+            asks = [u for u in users if u["name"] not in agreed]
+            if asks and (refusal is None or refusal["enough"]):
+                save(STATE, json.dumps(state))
+                titles = ", ".join(u["title"] for u in users)
+                text = f"{group['title']} needs {policy['gpu']['name']}, which {titles} uses; stopping it frees the card"
+                answer(args, gpu_refusal(policy, args.name, users), text)
+                return NO_ROOM
             if refusal:
                 save(STATE, json.dumps(state))
                 names = ", ".join(o["title"] for o in refusal["stop"])
@@ -809,18 +843,24 @@ def cmd_start(args: argparse.Namespace) -> int:
                 text += f"; stopping {names} would make room" if refusal["enough"] else "; it does not fit even alone"
                 answer(args, refusal, text)
                 return NO_ROOM
-            for other in victims:
-                stop_group(policy["groups"][other], states)
-                state["groups"].pop(other, None)
-                event(state, other, "stopped", f"to make room for {group['title']}")
-                stopped.append(policy["groups"][other]["title"])
-            states = guest_states(policy) if victims else states
-            if victims:
-                problems += give_back(policy, state, states)
             try:
+                if users and args.name == policy["gpu"]["group"]:
+                    stopped += take_card(policy, state, states, users, f"{group['title']} borrows the graphics card", now)
+                for other in [u["group"] for u in users if args.name != policy["gpu"]["group"]] + victims:
+                    stop_group(policy["groups"][other], states)
+                    state["groups"].pop(other, None)
+                    why = "make room for" if other in victims else "give the graphics card to"
+                    event(state, other, "stopped", f"to {why} {group['title']}")
+                    stopped.append(policy["groups"][other]["title"])
+                if stopped:
+                    states = guest_states(policy)
+                    if args.name != (policy.get("gpu") or {}).get("group"):
+                        problems += give_back(policy, state, states)
+                        states = guest_states(policy)
                 problems += start_group(policy, group, states)
             except Failed:
-                # A desktop that did not start gives the card back at once.
+                # What stopped for a workload that did not start is noted,
+                # and a card the desktop did not take goes back at once.
                 give_back(policy, state, guest_states(policy))
                 save(STATE, json.dumps(state))
                 raise

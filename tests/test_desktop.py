@@ -9,6 +9,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -151,7 +152,7 @@ DESKTOP = {
     "memory_mib": 4096,
     "stop": "ask",
     "idle_minutes": 240,
-    "guests": [{"name": "desktop", "kind": "vm", "vmid": 2029, "memory_mib": 4096}],
+    "guests": [{"name": "desktop", "kind": "vm", "vmid": 2029, "memory_mib": 4096, "busy": True}],
 }
 
 
@@ -244,6 +245,102 @@ def test_with_a_yes_it_stops_the_local_models_and_gives_the_card_back_after(card
     found = card.status()
     assert found["gpu"]["lent"] is False and found["gpu"]["yielded"] == []
     assert card.metrics()['nb_power_guest_off{guest="inference",group="gpu"}'] == "0"
+
+
+def models_on_demand(headroom_mib: int) -> dict:
+    """The local models run on demand too, with their gateway."""
+    policy = card_policy()
+    policy["groups"] = {**policy["groups"], "inference": POLICY["groups"]["inference"]}
+    return {**policy, "headroom_mib": headroom_mib}
+
+
+def test_the_desktop_says_whether_it_is_in_use(card):
+    card.json("start", "desktop", "--stop", "inference")
+    card.change(2029, busy=["someone is on Remote Desktop"])
+    card.minutes(1)
+    assert card.status()["by_name"]["desktop"]["busy"] == ["someone is on Remote Desktop"]
+    card.minutes(300)
+    assert card.status()["by_name"]["desktop"]["asks"] is False
+    card.change(2029, busy=[])
+    card.minutes(239)
+    assert card.status()["by_name"]["desktop"]["asks"] is False
+    card.minutes(2)
+    found = card.status()["by_name"]["desktop"]
+    assert found["asks"] is True and found["busy"] == []
+    assert card.running() == ["desktop"]
+
+
+@pytest.mark.parametrize("answer, why", [("slow", "no answer in time"), (255, "QEMU guest agent is not running")])
+def test_a_desktop_that_cannot_be_asked_counts_as_in_use(card, answer, why):
+    card.json("start", "desktop", "--stop", "inference")
+    card.change(2029, busy_rc=answer)
+    card.minutes(600)
+    found = card.status()["by_name"]["desktop"]
+    assert found["busy"] == [f"cannot tell whether desktop is in use ({why})"] and found["asks"] is False
+
+
+def test_nothing_stops_for_the_card_before_the_memory_is_settled_too(tmp_path):
+    host = CardHost(tmp_path)
+    # Jellyfin is played on, and the desktop fits only without it.
+    host.write_policy({**card_policy(), "headroom_mib": 4500})
+    host.change(2024, state="running", busy=["playing on 1 device"])
+    assert host.json("start", "desktop", rc=power.NO_ROOM)["error"] == "gpu"
+    answer = host.json("start", "desktop", "--stop", "inference", rc=power.NO_ROOM)
+    assert answer["error"] == "no-room" and [o["name"] for o in answer["stop"]] == ["media"]
+    assert host.running() == ["inference", "jellyfin"]
+    answer = host.json("start", "desktop", "--stop", "inference,media")
+    assert answer["stopped"] == ["Local AI models", "Jellyfin"]
+    assert host.running() == ["desktop"]
+    # And no question about the card when it could not start even then.
+    host.json("stop", "desktop")
+    host.write_policy({**card_policy(), "headroom_mib": 4000})
+    answer = host.json("start", "desktop", rc=power.NO_ROOM)
+    assert answer["error"] == "no-room" and answer["enough"] is False
+
+
+def test_models_on_demand_stop_and_come_back_with_their_gateway(tmp_path):
+    host = CardHost(tmp_path)
+    host.write_policy(models_on_demand(5000))
+    host.set(host.guests() | {"2021": guest("model-gateway", state="running", cert="valid")})
+    host.change(2021, busy=["1 request in the last 2 minutes"])
+    asked = host.json("start", "desktop", rc=power.NO_ROOM)
+    # The gateway answers for the whole workload.
+    assert asked["stop"] == [{"name": "inference", "title": "Local AI models", "busy": ["1 request in the last 2 minutes"]}]
+    # Their memory counts as free once they are off: 1536 of 5000 MiB.
+    assert host.json("start", "desktop", "--stop", "inference")["ok"]
+    assert host.running() == ["desktop"]
+    host.json("stop", "desktop")
+    assert host.running() == ["inference", "model-gateway"]
+    assert host.status()["by_name"]["inference"]["state"] == "on"
+
+
+def test_models_on_demand_stay_off_when_something_else_took_their_memory(tmp_path):
+    host = CardHost(tmp_path)
+    host.write_policy(models_on_demand(5000))
+    host.set(host.guests() | {"2021": guest("model-gateway", state="running", cert="valid")})
+    host.json("start", "desktop", "--stop", "inference")
+    host.write_policy(models_on_demand(1200))
+    host.change(2024, state="running")
+    host.json("stop", "desktop")
+    assert host.running() == ["jellyfin"]
+    found = host.status()
+    assert found["gpu"]["yielded"] == [] and found["events"][-1]["what"] == "left off"
+
+
+def test_starting_the_models_asks_to_stop_the_desktop(tmp_path):
+    host = CardHost(tmp_path)
+    host.write_policy(models_on_demand(5000))
+    host.set(host.guests() | {"2021": guest("model-gateway", cert="valid")})
+    host.change(2020, state="stopped")
+    host.json("start", "desktop")
+    host.change(2029, busy=["the desktop is unlocked"])
+    asked = host.json("start", "inference", rc=power.NO_ROOM)
+    assert asked["name"] == "inference" and asked["stop"] == [
+        {"name": "desktop", "title": "KDE desktop", "busy": ["the desktop is unlocked"]}
+    ]
+    assert host.running() == ["desktop"]
+    answer = host.json("start", "inference", "--stop", "desktop")
+    assert answer["stopped"] == ["KDE desktop"] and host.running() == ["inference", "model-gateway"]
 
 
 def test_a_desktop_that_does_not_start_gives_the_card_back(card):
@@ -485,3 +582,38 @@ def test_a_new_sign_in_at_boot_restarts_the_desktop_and_waits_for_the_session():
     handlers = yaml.safe_load((role / "handlers" / "main.yml").read_text())
     assert not any("plasmalogin" in json.dumps(h) for h in handlers)
     assert not any("Restart the login manager" in str(t.get("notify", "")) for t in tasks)
+
+
+def test_updates_in_progress_show_through_logind(tmp_path):
+    """nb-desktop asks logind what holds back a shutdown: through the guest
+    agent, SELinux shows it no other program's processes."""
+    held = [
+        ["handle-power-key:handle-suspend-key", "PowerDevil", "KDE handles power events", "block", 1000, 900],
+        ["sleep", "NetworkManager", "NetworkManager needs to turn off networks", "delay", 0, 800],
+        ["idle:sleep:shutdown", "RPM", "Transaction running", "block", 0, 4000],
+        ["shutdown", "Kasts", "Saving", "block", 1000, 4100],
+    ]
+    busctl = tmp_path / "busctl"
+    busctl.write_text(f"#!/bin/sh\ncat <<'X'\n{json.dumps({'type': 'a(ssssuu)', 'data': [held]})}\nX\n")
+    busctl.chmod(0o755)
+    script = Path(__file__).parents[1] / "ansible/roles/desktop/files/nb-desktop"
+    ask = (
+        "import importlib.machinery as m, importlib.util as u, sys\n"
+        "loader = m.SourceFileLoader('d', sys.argv[1])\n"
+        "d = u.module_from_spec(u.spec_from_loader('d', loader)); loader.exec_module(d)\n"
+        "print('\\n'.join(d.holding_back()))"
+    )
+    env = os.environ | {"PATH": f"{tmp_path}:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-c", ask, str(script)], env=env, capture_output=True, text=True, check=True)
+    assert done.stdout.splitlines() == ["updates are installing", "Kasts asks not to be shut down (Saving)"]
+
+
+def test_the_host_asks_the_desktop_but_never_stops_it_on_a_guess():
+    config = desktop_config()
+    plan = strip_notes(plan_for(config))
+    [vm] = power.policy(plan)["groups"]["desktop"]["guests"]
+    assert vm["busy"] is True
+    config["power"] = {"desktop": {"stop": "auto"}}
+    with pytest.raises(NullBillError) as refused:
+        plan_for(config)
+    assert any("nothing tells NullBill what is left open behind its lock screen" in m for m in refused.value.messages)

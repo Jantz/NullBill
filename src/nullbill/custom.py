@@ -94,11 +94,12 @@ def own_ports(svc: dict) -> list[dict]:
 
 
 def shows_use(svc: dict) -> bool:
-    """Whether a container of the owner's own shows that someone is using
-    it: its nb-busy counts SSH sessions, apt at work and TCP connections to
-    its ports, so one that listens on no TCP port looks unused while it
-    works. (NullBill's own UDP services bring a busy.d program instead.)"""
-    return svc["kind"] != "lxc" or any(p["proto"] == "tcp" for p in own_ports(svc))
+    """Whether a guest of the owner's own shows that someone is using it:
+    its nb-busy counts SSH sessions, apt at work and TCP connections to its
+    ports, so one that listens on no TCP port looks unused while it works.
+    (NullBill's own UDP services bring a busy.d program instead.) A pool
+    is in use while a clone runs."""
+    return svc["kind"] == "vm-pool" or any(p["proto"] == "tcp" for p in own_ports(svc))
 
 
 NO_AUTO = "it listens on no TCP port, so nothing shows that it is in use and it would be stopped under its users"
@@ -112,7 +113,7 @@ def power_problems(model: dict, planned_services: dict) -> list[str]:
     for workload in workloads(model):
         rule = {**POWER_DEFAULTS, **model["power"].get(workload, {})}
         members = [n for n, svc in planned_services.items() if svc["workload"] == workload]
-        if members and rule["run"] == "on-demand" and rule["stop"] == "auto":
+        if members and rule["run"] == "on-demand" and rule["stop"] == "auto" and "cpu_pct" not in rule.get("busy", {}):
             if all(n in own and not shows_use(model["services"][n]) for n in members):
                 out.append(f"power.{workload}.stop: auto: {NO_AUTO}; use stop: ask")
     return out
@@ -409,9 +410,7 @@ def define(config: dict, model: dict, name: str, want: dict) -> dict:
         rule["idle_minutes"] = idle
     if "busy" in old_rule:
         rule["busy"] = old_rule["busy"]
-    if rule.get("stop") == "auto" and kind == "vm" and "busy" not in rule:
-        problems.append("stop auto: a VM does not show whether it is in use, so it cannot stop by itself; use stop ask")
-    if rule.get("stop") == "auto" and kind == "lxc" and not any(p["proto"] == "tcp" for p in ports):
+    if rule.get("stop") == "auto" and "busy" not in rule and not any(p["proto"] == "tcp" for p in ports):
         problems.append(f"stop auto: {NO_AUTO}; use stop ask")
 
     if "id" in before:

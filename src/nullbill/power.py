@@ -7,7 +7,7 @@ and asks of each on-demand workload only that it fits beside that; which
 of them run at once is decided on the host, by host_baseline's nb-power,
 from the rules this module renders (`policy`, written to POLICY_FILE by
 apply's host stage). nb-power starts and stops their guests, sees use
-(each container's nb-busy, a pool's running clones, a VM's CPU), stops
+(each Linux guest's nb-busy, a pool's running clones, a VM's CPU), stops
 what its rule lets it stop, and exports what the monitoring role's alerts
 and the page read. verify asks it what is off, so a check of a guest that
 is off on purpose reports SKIP.
@@ -31,12 +31,27 @@ TIMER = "nb-power.timer"
 NO_ROOM = 3
 # nb-power ensure: the graphics card cannot go to the desktop for setup now.
 GPU_BUSY = 4
+# The workload and guest that borrows the graphics card (desktop.py).
+DESKTOP = "desktop"
 # verify: the timer runs nb-power every minute; this long without a run
 # means it has stopped.
 STALE_S = 300
 # apply's hold: a setup run that died is given up on after this long, and
 # what it started is stopped again.
 HOLD_S = 6 * 3600
+
+
+def tells_use(guest: dict) -> bool:
+    """Whether the guest answers nb-busy: every container, and a Linux VM
+    through its guest agent. Windows has neither; a pool's clones show its use."""
+    return guest["kind"] == "lxc" or (guest["kind"] == "vm" and guest["zone"] != "windows")
+
+
+def may_stop_itself(name: str, svc: dict) -> bool:
+    """Whether what a guest tells is enough to stop it unasked. The KDE
+    desktop says who is signed in, but not what they left open behind the
+    lock screen."""
+    return svc["kind"] == "vm-pool" or (tells_use(svc) and name != DESKTOP)
 
 
 def groups(model: dict, planned: dict[str, dict], errors: list[str]) -> dict[str, list[str]]:
@@ -59,16 +74,19 @@ def groups(model: dict, planned: dict[str, dict], errors: list[str]) -> dict[str
         if not switches:
             errors.append(f"{where}.run: nothing to start or stop: {', '.join(members)} only makes clones")
             continue
-        # A container says whether it is in use, a pool's clones show it; a
-        # VM by itself shows only its CPU.
-        seen = any(planned[n]["kind"] != "vm" for n in members) or "cpu_pct" in entry.get("busy", {})
+        seen = any(may_stop_itself(n, planned[n]) for n in members) or "cpu_pct" in entry.get("busy", {})
         if entry["stop"] == AUTO and not seen:
-            errors.append(
-                f"{where}.stop: auto needs a way to see that {entry['title']} is in use, and a VM shows none; "
-                f"set {where}.busy.cpu_pct, or stop: ask"
-            )
+            why = f"auto would stop {entry['title']} on a guess: {no_auto(members)}"
+            errors.append(f"{where}.stop: {why}; set {where}.busy.cpu_pct, or stop: ask")
         out[name] = members
     return out
+
+
+def no_auto(members: list[str]) -> str:
+    """Why a workload of these guests does not stop by itself."""
+    if DESKTOP in members:
+        return "nothing tells NullBill what is left open behind its lock screen"
+    return "Windows does not say whether someone is using it"
 
 
 def section(model: dict, found: dict[str, list[str]], mib: dict[str, int], headroom_mib: int) -> Note | None:
@@ -146,6 +164,8 @@ def policy(plan_with_notes: dict) -> dict:
                 guests.append({"name": member, "kind": "vm-pool", "first": first, "last": last, "memory_mib": g["memory_mib"]})
             else:
                 entry = {"name": member, "kind": g["kind"], "vmid": g["vmid"], "memory_mib": g["memory_mib"]}
+                if g["kind"] == "vm" and tells_use(g):
+                    entry["busy"] = True
                 if member in CERT_GUESTS:
                     entry["certs"] = [f"{member}.{plan['domain']}"]
                 guests.append(entry)
@@ -169,15 +189,14 @@ def gpu_rules(plan: dict) -> dict | None:
     (every function goes along), and the host's guests that use the card
     and stop meanwhile, each with what it belongs to."""
     lent = (plan.get("desktop") or {}).get("gpu") or {}
-    holder = "desktop"
-    if not lent or holder not in ((plan.get("power") or {}).get("groups") or {}):
+    if not lent or DESKTOP not in ((plan.get("power") or {}).get("groups") or {}):
         return None
     yields = []
     for service, title in sorted(lent.get("takes_from", {}).items()):
         g = plan["guests"].get(service)
         if g and g["kind"] in ("lxc", "vm"):
             yields.append({"name": service, "kind": g["kind"], "vmid": g["vmid"], "title": title})
-    return {"group": holder, "slot": lent["pci"].rsplit(".", 1)[0], "name": lent["name"], "yields": yields}
+    return {"group": DESKTOP, "slot": lent["pci"].rsplit(".", 1)[0], "name": lent["name"], "yields": yields}
 
 
 def lent_guests(found: dict | None) -> dict[str, str]:

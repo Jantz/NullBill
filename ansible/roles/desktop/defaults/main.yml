@@ -33,5 +33,7 @@ desktop_packages:
   - mesa-vulkan-drivers
   - pciutils
   - qemu-guest-agent
+  # rpm tells logind while it installs, which nb-desktop busy reads.
+  - rpm-plugin-systemd-inhibit
   - node-exporter
   - dnf5-plugin-automatic
