@@ -24,6 +24,11 @@ def _iface(zone: str) -> str:
     return f"nb-{zone}"[:15]  # Linux interface names are at most 15 bytes
 
 
+def legs(plan: dict) -> dict[str, str]:
+    """Each leg's name on the router and its address there."""
+    return {_iface(zone): z["gateway"] for zone, z in plan["zones"].items()}
+
+
 def _links(plan: dict, model: dict) -> dict[str, str]:
     files = {}
     legs = [(UPLINK, mac(0, 1))] + [(_iface(z), mac(model["zones"][z]["index"], 1)) for z in plan["zones"]]
@@ -34,10 +39,9 @@ def _links(plan: dict, model: dict) -> dict[str, str]:
 
 def _interfaces(plan: dict) -> str:
     # Each leg is allow-hotplug: udev brings it up in a unit of its own when
-    # its card appears. As `auto`, one leg without a card failed
-    # networking.service, whose end took the uplink's DHCP client with it;
-    # a day later the lease ran out and the router had no way out.
-    out = [HEADER, "auto lo\niface lo inet loopback\n\n", f"auto {UPLINK}\niface {UPLINK} inet dhcp\n"]
+    # its card appears, so a leg without a card stays down alone. The uplink
+    # is not here: UPLINK_UNIT holds its address.
+    out = [HEADER, "auto lo\niface lo inet loopback\n"]
     for zone, z in plan["zones"].items():
         prefix = z["subnet"].split("/")[1]
         out.append(f"\nallow-hotplug {_iface(zone)}\niface {_iface(zone)} inet static\n    address {z['gateway']}/{prefix}\n")
@@ -46,6 +50,24 @@ def _interfaces(plan: dict) -> str:
 
 def _set(cidrs) -> str:
     return "{ " + ", ".join(cidrs) + " }"
+
+
+def _antispoof(plan: dict, base: str, pool_zones: list[str]) -> str:
+    """Before any rule reads a source address: each leg carries its own
+    zone's addresses only, and no NullBill address comes from outside. The
+    rules below name senders by address, and pve-firewall's ipfilter, which
+    holds each guest to its own, does not see the home network. Counted, so
+    that `nft list chain inet nullbill antispoof` on the router shows
+    whether anything ever is."""
+    lines = [
+        "    chain antispoof {\n        type filter hook prerouting priority raw; policy accept;\n",
+        f'        iifname "{UPLINK}" ip saddr {base} counter drop\n',
+    ]
+    for zone, z in plan["zones"].items():
+        # A clone asks for its lease (DHCP) before it has an address.
+        own = _set([z["subnet"], "0.0.0.0"]) if zone in pool_zones else z["subnet"]
+        lines.append(f'        iifname "{_iface(zone)}" ip saddr != {own} counter drop\n')
+    return "".join([*lines, "    }\n\n"])
 
 
 def _nftables(plan: dict, model: dict) -> str:
@@ -57,6 +79,7 @@ def _nftables(plan: dict, model: dict) -> str:
         "flush ruleset\n\n",
         "table inet nullbill {\n",
         f"    set private {{\n        type ipv4_addr\n        flags interval\n        elements = {_set(PRIVATE)}\n    }}\n\n",
+        _antispoof(plan, model["network"]["base"], pool_zones),
         "    chain input {\n        type filter hook input priority filter; policy drop;\n",
         "        ct state established,related accept\n        ct state invalid drop\n        iif lo accept\n",
     ]
@@ -155,16 +178,59 @@ def _dnsmasq(plan: dict, model: dict, zones: list[str], external: bool) -> str:
     return "".join(lines)
 
 
+# The uplink's DHCP client as a service of its own: started again whenever it
+# ends, and by nothing else's failure ended. Under ifupdown it was a child of
+# networking.service, and when that unit failed for one leg without a card,
+# systemd ended the client with it; a day later the lease ran out and the
+# server had no way in. No link-local address meanwhile (--noipv4ll): it
+# brings a default route that leads nowhere.
+UPLINK_UNIT = "nullbill-uplink.service"
+_UPLINK_SERVICE = (
+    HEADER
+    + f"""[Unit]
+Description=NullBill: the router's address on the home network (DHCP)
+After=network-pre.target nftables.service
+Wants=network-pre.target
+Before=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/sbin/dhcpcd --nobackground --ipv4only --noipv4ll --timeout 0 {UPLINK}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+)
+# dhcpcd runs it after each event. A new lease may be a new address, and the
+# port the home router forwards still leads to the old one.
+DHCPCD_HOOK = (
+    HEADER
+    + f"""case "$interface:$reason" in
+{UPLINK}:BOUND | {UPLINK}:REBIND | {UPLINK}:REBOOT)
+  systemctl start --no-block nullbill-portmap.service || true
+  ;;
+esac
+"""
+)
+
+
+# dnsmasq answers the zones whether or not the uplink is up, and reads the
+# home router's DNS servers again when a lease brings them, so it waits for
+# nothing outside. Without StartLimitIntervalSec=0 systemd gives a unit up
+# for good after five failures in ten seconds.
 DNSMASQ_UNIT = (
     HEADER
     + """[Unit]
 Description=NullBill dnsmasq (%i)
-After=network-online.target
-Wants=network-online.target
+After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/nullbill/dnsmasq-%i.conf
-Restart=on-failure
+Restart=always
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target
@@ -234,6 +300,10 @@ WantedBy=timers.target
     return {"etc/systemd/system/nullbill-portmap.service": service, f"etc/systemd/system/{PORTMAP_TIMER}": timer}
 
 
+# What has to run for the router to be one.
+UNITS = (UPLINK_UNIT.removesuffix(".service"), "nftables", "nullbill-dnsmasq@internal", "nullbill-dnsmasq@external")
+
+
 def render_router(plan_with_notes: dict, model: dict) -> dict[str, str]:
     """Return {path on the router: content}."""
     plan = strip_notes(plan_with_notes)
@@ -243,6 +313,7 @@ def render_router(plan_with_notes: dict, model: dict) -> dict[str, str]:
         "etc/network/interfaces": _interfaces(plan),
         "etc/nftables.conf": _nftables(plan, model),
         "etc/sysctl.d/90-nullbill.conf": HEADER + "net.ipv4.ip_forward = 1\n",
+        f"etc/systemd/system/{UPLINK_UNIT}": _UPLINK_SERVICE,
         "etc/systemd/system/nullbill-dnsmasq@.service": DNSMASQ_UNIT,
         "etc/nullbill/dnsmasq-external.conf": _dnsmasq(plan, model, direct, external=True),
         "etc/nullbill/dnsmasq-internal.conf": _dnsmasq(plan, model, internal, external=False),
@@ -254,5 +325,5 @@ def render_router(plan_with_notes: dict, model: dict) -> dict[str, str]:
         if more:
             settings["more"] = {torrents.WORKLOAD: more}
         files[PORTMAP.removeprefix("/")] = json.dumps(settings) + "\n"
-        files |= _portmap_units(model["network"]["base"])
+        files |= _portmap_units(model["network"]["base"]) | {"etc/dhcpcd.exit-hook": DHCPCD_HOOK}
     return files

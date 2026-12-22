@@ -101,6 +101,8 @@ def serve(port):
     sock.bind(("0.0.0.0", port))
     while True:
         _, sender = sock.recvfrom(64)
+        with open("/tmp/heard", "a") as heard:
+            print(sender[0], port, file=heard)
         sock.sendto(sender[0].encode(), sender)
 
 for port in sys.argv[1:]:
@@ -163,6 +165,31 @@ ok "the home router opens UDP $port for nb-portmap (NAT-PMP), and a device on th
 ns home nft add rule ip portmap prerouting iifname wan udp dport "$((port - 1))" dnat to "$uplink:$((port - 1))"
 [[ $(probe "$((port - 1))") == none ]] || fail "UDP $((port - 1)) reached the vpn guest"
 ok "another port the home router forwards never passes the router"
+
+# One of NullBill's own addresses written on a packet from the home network,
+# or one zone's on a packet from another, ends at the router before any rule
+# that names a sender reads it. The home router's own address passes there.
+send_as() { # namespace source destination port
+  ns "$1" python3 -c 'import socket, sys
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+sock.bind((sys.argv[1], 0))
+sock.sendto(b"hello", (sys.argv[2], int(sys.argv[3])))' "$2" "$3" "$4"
+}
+dropped() { ns router nft list chain inet nullbill antispoof | awk -v leg="\"$1\"" '$2 == leg {print $(NF - 3); exit}'; }
+ns home ip route add "$vpn_ip/32" via "$uplink"
+ns home ip addr add "$zone.77/32" dev lan
+: >/tmp/heard
+send_as home "$lan" "$vpn_ip" "$port"
+send_as home "$zone.77" "$vpn_ip" "$port"
+sleep 0.5
+[[ $(cat /tmp/heard) == "$lan $port" ]] || fail "the vpn guest heard: $(cat /tmp/heard)"
+[[ $(dropped nb-uplink) == 1 ]] || fail "a NullBill address from the home network was not dropped"
+ns vpn ip addr add 192.0.2.99/32 dev eth0
+send_as vpn 192.0.2.99 "$zone.1" 53
+[[ $(dropped nb-access) == 1 ]] || fail "an address of no zone passed the access leg"
+ns home ip addr del "$zone.77/32" dev lan
+ns vpn ip addr del 192.0.2.99/32 dev eth0
+ok "the router drops NullBill addresses that come from the home network, and addresses that are not their leg's"
 
 portmap /tmp/off.json
 [[ $(field method) == null && $(field held) == '[]' && $(probe "$port") == none ]] || fail "the mapping stayed after tailnet.port_mapping: false"
