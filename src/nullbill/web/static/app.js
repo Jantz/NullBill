@@ -117,6 +117,7 @@ function duration(s) {
 }
 function clock(t) { return new Date(t * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}); }
 function day(t) { return new Date(t * 1000).toLocaleDateString([], {month: "short", day: "numeric"}); }
+function clockTime(t) { return new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
 // When something was read: to the second today, with the day before that.
 function readAt(t) {
   const d = new Date(t * 1000);
@@ -194,24 +195,31 @@ function greetUpdated() {
   toast("NullBill was updated, and this page reloaded with the new version.", currentView === "updates" ? null : {text: "What changed", href: "#updates"}, 20);
 }
 
+// How long an answer may take before the page says the server is away: a
+// phone that lost its network otherwise waits for minutes, saying nothing.
+const LOOK_LIMIT = 30000, READ_LIMIT = 90000;
+const LOOKS = new Set(["/api/state", "/api/status", "/api/chat"]);
 async function api(path, body) {
-  const options = body === undefined ? {} : {
+  const options = body === undefined ? {signal: AbortSignal.timeout(LOOKS.has(path.split("?")[0]) ? LOOK_LIMIT : READ_LIMIT)} : {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-NullBill": "1"},
     body: JSON.stringify(body),
+  };
+  const lost = () => {
+    connection(false);
+    return new ApiError("The page cannot reach the NullBill server. While NullBill updates it is away for about a minute; then try again.", 0);
   };
   let response;
   try {
     response = await fetch(path, {credentials: "same-origin", cache: "no-store", ...options});
   } catch {
-    connection(false);
-    throw new ApiError("The page cannot reach the NullBill server. While NullBill updates it is away for about a minute; then try again.", 0);
+    throw lost();
   }
   connection(true);
   const shell = response.headers.get("X-NullBill-Shell");
   if (SHELL && shell && shell !== SHELL && outdated(shell)) return new Promise(() => {});
   let data = {};
-  try { data = await response.json(); } catch { /* not JSON */ }
+  try { data = await response.json(); } catch { if (response.ok) throw lost(); /* cut off halfway; else not JSON */ }
   if (response.status === 401 && path !== "/api/login") {
     signedOut();
     throw new ApiError("You were signed out. Sign in again; nothing you saved is lost.", 401);
@@ -229,9 +237,36 @@ async function api(path, body) {
   return data;
 }
 
-// Said only when it is lost: a connected page needs no word for it.
+// Said only when it is lost: a connected page needs no word for it. Then the
+// page asks again every few seconds, not at its usual half minute.
+let heardAt = Date.now() / 1000, lostTimer = null;
 function connection(ok) {
+  if (ok) heardAt = Date.now() / 1000;
+  else $("conn-text").textContent = `No answer since ${clockTime(heardAt)}`;
   show("conn", !ok);
+  $("app").classList.toggle("lost", !ok);
+  clearTimeout(lostTimer);
+  lostTimer = !ok && state ? setTimeout(() => refreshStatus().catch(() => {}), 5000) : null;
+}
+
+// The first look. Until the server answers, the page says what that can be
+// and tries again by itself.
+let bootTimer = null;
+async function boot() {
+  clearTimeout(bootTimer);
+  const slow = setTimeout(() => { $("loading-text").textContent = "Still waiting for the server…"; }, 6000);
+  try {
+    await refresh();
+  } catch (error) {
+    show("loading", false);
+    $("offline-title").textContent = error.status ? "The server answers with an error" : "The server does not answer";
+    $("offline-why").textContent = error.status ? error.message : "This page keeps trying.";
+    show("offline-hints", !error.status);
+    show("offline", true);
+    bootTimer = setTimeout(boot, 5000);
+  } finally {
+    clearTimeout(slow);
+  }
 }
 
 // A line at the bottom until it is closed, or for `seconds` when it only
@@ -4633,6 +4668,7 @@ async function refreshStatus() {
 async function refresh() {
   const st = await api("/api/state");
   show("loading", false);
+  show("offline", false);
   if (!st.auth || !st.has_password) {
     clearInterval(statusTimer);
     stopChat();
@@ -6252,7 +6288,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Back in sight after minutes or hours in the background, where timers
   // sleep: everything is asked again at once.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state) { refreshSoon(); refreshStatus().catch(() => {}); pollChat(); }
+    if (document.hidden) return;
+    if (state) { refreshSoon(); refreshStatus().catch(() => {}); pollChat(); } else if (!$("offline").hidden) boot();
   });
   document.addEventListener("input", (event) => { if (event.target.removeAttribute) event.target.removeAttribute("aria-invalid"); });
   // Buttons that hand a question to the agent.
@@ -6754,8 +6791,7 @@ document.addEventListener("DOMContentLoaded", () => {
   paintInstall();
   checkTrust();
 
-  refresh().catch((error) => {
-    show("loading", false);
-    toast(error.message);
-  });
+  $("offline-retry").addEventListener("click", () => { $("offline-why").textContent = "Asking the server…"; boot(); });
+  window.addEventListener("online", () => { if (state) refreshStatus().catch(() => {}); else boot(); });
+  boot();
 });

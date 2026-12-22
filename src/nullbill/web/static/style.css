@@ -263,6 +263,7 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .gate h1 { font-size: 20px; margin-bottom: 4px; }
 .gate section { display: grid; gap: 4px; padding: 24px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .gate .form { margin-top: 12px; }
+.gate .facts { margin: 10px 0 14px; }
 .loading { display: flex; gap: 8px; align-items: center; color: var(--text-3); }
 
 /* The shell: sidebar, top bar, page, agent. */
@@ -317,7 +318,11 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .side-btn span { flex: 1; }
 .side-btn:hover { background: var(--bg-hover); color: var(--text); }
 .side-btn .icon { color: var(--text-3); }
-.conn { display: flex; align-items: center; gap: 8px; padding: 4px 8px; color: var(--bad); font-size: 12px; }
+/* Stands in for the last run, which may be old news by then. */
+.conn { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 0 8px; color: var(--bad); font-size: 13px; font-weight: 500; white-space: nowrap; }
+.conn:not([hidden]) { display: flex; }
+#conn-text { overflow: hidden; text-overflow: ellipsis; }
+.lost .runbox { display: none; }
 
 .topbar {
   grid-area: top; position: relative; display: flex; align-items: center; gap: 10px; min-width: 0;
@@ -1357,6 +1362,7 @@ dialog::backdrop { background: var(--scrim); }
   .vh-phone { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .sidebar, .dock, .scrim { display: none !important; }
   .topbar { padding: 0 8px 0 12px; gap: 6px; }
+  .lost #guide-btn { display: none; }
   .runbox { padding: 0 6px; flex: 1; }
   .run-sub { display: none; }
   .split .btn:first-child span { display: none; }

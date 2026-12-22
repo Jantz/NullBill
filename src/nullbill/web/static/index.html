@@ -85,7 +85,17 @@
 <div id="gate" class="gate">
   <div class="gate-box">
     <div class="gate-brand"><svg class="logo" aria-hidden="true"><use href="#i-null"/></svg><span>NullBill</span></div>
-    <p id="loading" class="loading"><span class="spin" aria-hidden="true"></span> Loading…</p>
+    <p id="loading" class="loading"><span class="spin" aria-hidden="true"></span> <span id="loading-text">Loading…</span></p>
+    <section id="offline" aria-labelledby="offline-title" hidden>
+      <h1 id="offline-title">The server does not answer</h1>
+      <p class="help" id="offline-why"></p>
+      <ul class="facts" id="offline-hints">
+        <li><b>Not at home?</b> Tailscale must be on, on this device.</li>
+        <li><b>Just updated or restarted?</b> It is back in about a minute.</li>
+        <li><b>Neither?</b> Look whether the server has power and its network cable.</li>
+      </ul>
+      <div class="row"><button type="button" class="btn primary" id="offline-retry">Try again</button></div>
+    </section>
     <section id="login" aria-labelledby="login-title" hidden>
       <h1 id="login-title">Sign in</h1>
       <p id="login-hint" class="help"></p>
@@ -139,7 +149,6 @@
     </ul>
     <div class="side-foot">
       <a class="version" id="version-line" href="#updates" hidden></a>
-      <p id="conn" class="conn" role="status" hidden><span class="dot bad" aria-hidden="true"></span><span id="conn-text">Not connected</span></p>
       <button type="button" class="side-btn" id="account" aria-haspopup="menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-cog"/></svg><span>Preferences</span><svg class="icon end" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
     </div>
   </nav>
@@ -152,6 +161,7 @@
       <span class="run-mark" aria-hidden="true"></span>
       <span class="run-text"><span id="run-title">No runs yet</span><span id="run-sub" class="run-sub"></span></span>
     </a>
+    <p id="conn" class="conn" role="status" hidden><span class="dot bad" aria-hidden="true"></span><span id="conn-text"></span></p>
     <div class="top-actions">
       <button type="button" class="btn ghost" id="guide-btn" aria-haspopup="dialog" hidden><span class="ring" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><circle class="ring-fill" cx="10" cy="10" r="8"/></svg></span><span class="vh-phone">Setup guide</span><span class="guide-frac" id="guide-frac" aria-hidden="true"></span><span class="sr-only" id="guide-count"></span></button>
       <a class="btn ghost update-btn" id="update-btn" href="#updates" hidden><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span class="vh-phone">Update</span><span class="count run" id="update-count"></span></a>
