@@ -53,7 +53,9 @@ def litellm_lock(version: str) -> None:
     (files / "requirements.in").write_text(f"litellm[proxy]=={version}\n")
     subprocess.run(
         # --no-build: building a source distribution runs its code here.
-        ["uv", "pip", "compile", "requirements.in", "--generate-hashes", "--no-build", "--python-version", "3.13"]
+        # --upgrade: uv otherwise keeps every version the lock already has,
+        # and what LiteLLM depends on would never get its fixes.
+        ["uv", "pip", "compile", "requirements.in", "--upgrade", "--generate-hashes", "--no-build", "--python-version", "3.13"]
         + ["--python-platform", "x86_64-manylinux_2_40", "--no-header", "--quiet", "-o", "requirements.txt"],
         cwd=files,
         check=True,

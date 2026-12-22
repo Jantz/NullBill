@@ -78,6 +78,13 @@ if [ ! -x "$claude_dir/package/claude" ] && ! (install_agent_cli); then
 fi
 if [ -x "$claude_dir/package/claude" ]; then
   ln -sfn "$claude_dir/package/claude" /usr/local/bin/claude
+  # Its pin moves most days and each version is a large program: earlier ones
+  # go, except one an open turn of the agent still runs from.
+  for old in /opt/claude-code/*; do
+    [ "$old" = "$claude_dir" ] && continue
+    cat /proc/[0-9]*/maps 2>/dev/null | grep -qF -- " $old/" && continue
+    rm -rf -- "$old"
+  done
 fi
 if ! id nbagent >/dev/null 2>&1; then
   useradd --system --home-dir /var/lib/nullbill-agent --create-home --shell /usr/sbin/nologin nbagent
