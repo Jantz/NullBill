@@ -28,6 +28,10 @@ READY = {
     "Loki": "http://127.0.0.1:3101/ready",
     "Grafana": "http://127.0.0.1:3001/api/health",
 }
+# Loki says "waiting for 15s after being ready" to whoever asks first after it
+# started, and its 15 seconds begin with that ask, however long it has run.
+# Nothing else asks, so each setup run that restarted it failed its checks.
+ASK_FOR_S = 30
 RELAY_PORT = 9097
 # A machine counts as silent after three minutes: a guest or node_exporter
 # that restarted a moment ago misses a scrape or two.
@@ -35,8 +39,13 @@ SILENT = 'max by (instance) (max_over_time(up{job=~"node|host"}[3m])) == 0'
 UNDELIVERED = 'ALERTS{alertname="AlertsNotDelivered",alertstate="firing"}'
 
 ASK = (
-    """
-import json, socket, urllib.parse, urllib.request
+    f"""
+READY = {READY!r}
+ASK_FOR_S, RELAY_PORT = {ASK_FOR_S}, {RELAY_PORT}
+SILENT = {SILENT!r}
+UNDELIVERED = {UNDELIVERED!r}
+"""
+    """import json, socket, time, urllib.parse, urllib.request
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def get(url):
     with direct.open(url, timeout=10) as answer:
@@ -44,12 +53,19 @@ def get(url):
 def query(expr):
     found = json.loads(get("http://127.0.0.1:9090/api/v1/query?" + urllib.parse.urlencode({"query": expr})))
     return [r["metric"].get("instance", "?") for r in found["data"]["result"]]
-out = {"silent_parts": []}
-for name, url in READY.items():
-    try:
-        get(url)
-    except Exception as e:
-        out["silent_parts"].append(f"{name} ({e})"[:80])
+out, silent, until = {}, READY, time.monotonic() + ASK_FOR_S
+while True:
+    said = {}
+    for name in silent:
+        try:
+            get(READY[name])
+        except Exception as e:
+            said[name] = f"{name} ({e})"[:80]
+    silent = said
+    if not silent or time.monotonic() >= until:
+        break
+    time.sleep(5)
+out["silent_parts"] = list(silent.values())
 try:
     groups = json.loads(get("http://127.0.0.1:9090/api/v1/rules"))["data"]["groups"]
     rules = [r for g in groups for r in g["rules"]]
@@ -65,10 +81,7 @@ try:
 except OSError as e:
     out["relay"] = False
 print(json.dumps(out))
-""".replace("READY.items()", f"{READY!r}.items()")
-    .replace("query(SILENT)", f"query({SILENT!r})")
-    .replace("query(UNDELIVERED)", f"query({UNDELIVERED!r})")
-    .replace("RELAY_PORT", str(RELAY_PORT))
+"""
 )
 
 

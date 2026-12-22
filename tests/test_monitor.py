@@ -61,8 +61,10 @@ def test_no_answer_fails_once_and_skips_the_rest(plan):
     assert found[monitor.PARTS][0] == "FAIL" and {found[label][0] for label in monitor.LABELS[1:]} == {"SKIP"}
 
 
-def test_what_runs_in_the_guest_reads_the_real_answers():
-    """The program itself, against stand-ins on ports of their own."""
+@pytest.mark.parametrize("starting", [True, False])
+def test_what_runs_in_the_guest_reads_the_real_answers(starting):
+    """The program itself, against stand-ins on ports of their own. Loki
+    refuses the first ask after it started, however long ago that was."""
     asked = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -70,7 +72,7 @@ def test_what_runs_in_the_guest_reads_the_real_answers():
             url = urllib.parse.urlsplit(self.path)
             expr = urllib.parse.parse_qs(url.query).get("query", [""])[0]
             asked.append(expr or url.path)
-            if url.path == "/loki-ready":
+            if url.path == "/loki-ready" and not (starting and asked.count("/loki-ready") > 1):
                 self.send_error(503)
                 return
             bad = {"name": "DiskFailing", "health": "err", "lastError": "many-to-many"}
@@ -95,13 +97,16 @@ def test_what_runs_in_the_guest_reads_the_real_answers():
         for old in (9090, 9093, 3001):
             program = program.replace(f"127.0.0.1:{old}", f"127.0.0.1:{port}")
         program = program.replace(str(monitor.RELAY_PORT), str(port))
+        program = program.replace(f"ASK_FOR_S, RELAY_PORT = {monitor.ASK_FOR_S}", "ASK_FOR_S, RELAY_PORT = 0.2").replace(
+            "sleep(5)", "sleep(0.05)"
+        )
         done = subprocess.run([sys.executable, "-I", "-c", program], capture_output=True, text=True, check=True, timeout=30)
     finally:
         server.shutdown()
         thread.join()
         server.server_close()
     assert json.loads(done.stdout) == {
-        "silent_parts": ["Loki (HTTP Error 503: Service Unavailable)"],
+        "silent_parts": [] if starting else ["Loki (HTTP Error 503: Service Unavailable)"],
         "rules": 2,
         "bad_rules": ["DiskFailing (many-to-many)"],
         "silent": ["forgejo"],
@@ -109,3 +114,4 @@ def test_what_runs_in_the_guest_reads_the_real_answers():
         "relay": True,
     }
     assert monitor.SILENT in asked and monitor.UNDELIVERED in asked
+    assert asked.count("/-/ready") == 2, "a part that answered is not asked again"
