@@ -26,10 +26,13 @@ Files under $NULLBILL_HOME/agent/:
 
 import base64
 import binascii
+import bisect
+import gzip
 import hashlib
 import hmac
 import json
 import os
+import posixpath
 import re
 import secrets
 import shlex
@@ -145,6 +148,13 @@ AUTO_FIX_WINDOW_S = 6 * 3600
 AWAY_S = 60
 NOTIFY_GAP_S = 300
 MAX_FILE = 200_000
+# A file goes to the machine packed inside one command, and Linux takes at
+# most 128 KiB in one argument.
+MAX_PACKED = 100_000
+# The end of what the agent is writing right now, on each look at the chat.
+MAX_WRITING = 8000
+# Where a file the agent replaced is kept, on the machine it is on.
+KEPT_FILES = "/var/lib/nullbill-agent-backup"
 BACKGROUND_DIR = "/var/log/nb-agent"
 # Jobs the agent may start, and their tier. probe and verify only read.
 JOB_TIERS = {"probe": gate.READ, "verify": gate.READ, "apply": gate.CHANGE, "upgrade": gate.CHANGE}
@@ -280,6 +290,10 @@ def now() -> float:
     return time.time()
 
 
+def log(text: str) -> None:
+    print(f"nullbill-web: {text}", file=sys.stderr, flush=True)
+
+
 class Redactor:
     """Takes every secret the page knows, and anything shaped like one, out
     of what goes to the model: each secret whole, the parts of one that is
@@ -366,6 +380,8 @@ class Chat:
         self.token: str | None = None
         # What waits for the agent's next turn: {text, images}.
         self.queue: list[dict] = []
+        # Whether the owner stopped the running turn.
+        self.stopped = False
         self.started_at = now()
         self.turn_started = 0.0
         self.turn_effort = "default"
@@ -377,6 +393,12 @@ class Chat:
         self.auto_fixes: list[float] = []
         self.last_poll = 0.0
         self.last_notify = 0.0
+        # What the running turn is writing right now, and why it waits.
+        self.partial = ""
+        self.waiting = ""
+        # The conversation as read so far: chat.jsonl only ever grows.
+        self.log: list[dict] = []
+        self.log_at = (0, 0)
         self._interrupted()
 
     def _interrupted(self) -> None:
@@ -430,8 +452,12 @@ class Chat:
         """An output's fields for an event: its end as the panel shows it
         and, when that cut it, the key under which `output` returns all of it."""
         text = str(text or "")
+        # How a command ended is a word on its card, not a line of its output.
+        ended = re.match(r"exit (-?\d+)(?:\n|\Z)", text)
+        code = {"rc": int(ended[1])} if ended else {}
+        text = text[ended.end() :] if ended else text
         if len(text) <= SHOWN_OUTPUT:
-            return {"output": text}
+            return code | {"output": text}
         key = re.sub(r"[^A-Za-z0-9_-]", "", key)[:80] or secrets.token_hex(6)
         kept = self.dir / "outputs"
         kept.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -445,7 +471,7 @@ class Chat:
         cut = end.find("\n")
         if 0 <= cut < 400:
             end = end[cut + 1 :]
-        return {"output": f"[{len(text) - len(end)} characters cut]\n" + end, "full": key}
+        return code | {"output": f"[{len(text) - len(end)} characters cut]\n" + end, "full": key}
 
     def output(self, key: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", key or ""):
@@ -464,6 +490,9 @@ class Chat:
             text = text.rstrip()
             fence = "````" if "```" in text else "```"
             return f"{fence}\n{text}\n{fence}" if text else ""
+
+        def ending(event: dict) -> str:
+            return f" (exit code {event['rc']})" if event.get("rc") else ""
 
         for e in self.events(0, limit=100000):
             kind = e.get("kind")
@@ -485,7 +514,7 @@ class Chat:
                         text = self.output(str(e["full"]))
                     except NullBillError:
                         pass
-                parts.append("\n".join(filter(None, [f"[{label}]" + ("" if e.get("ok", True) else " failed"), block(text)])))
+                parts.append("\n".join(filter(None, [f"[{label}]" + ("" if e.get("ok", True) else " failed") + ending(e), block(text)])))
             elif kind == "proposal":
                 parts.append(f"[Asked to approve: {e.get('title', '')}]" + (f"\n{block(str(e['command']))}" if e.get("command") else ""))
             elif kind == "proposal_update" and e.get("state") in {"done", "failed", "declined"}:
@@ -495,7 +524,7 @@ class Chat:
                         text = self.output(str(e["full"]))
                     except NullBillError:
                         pass
-                parts.append("\n".join(filter(None, [f"[Request {e['state']}]", str(e.get("says") or ""), block(text)])))
+                parts.append("\n".join(filter(None, [f"[Request {e['state']}]" + ending(e), str(e.get("says") or ""), block(text)])))
             elif kind == "ask":
                 parts.append(f"[The agent asks: {e.get('question', '')}]")
             elif kind == "answer":
@@ -519,19 +548,29 @@ class Chat:
         return "\n\n".join(p for p in parts if p.strip()) + "\n"
 
     def events(self, after: int = 0, limit: int = 400) -> list[dict]:
-        try:
-            lines = self.events_file.read_text().splitlines()
-        except OSError:
-            return []
-        out = []
-        for line in lines:
+        """What the conversation holds past `after`. An open page asks every
+        second, so only what was added since the last look is read."""
+        with self.lock:
             try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if event["seq"] > after:
-                out.append(event)
-        return out[-limit:]
+                with open(self.events_file, "rb") as f:
+                    found = os.fstat(f.fileno())
+                    inode, offset = self.log_at
+                    if inode != found.st_ino or found.st_size < offset:
+                        self.log, offset = [], 0
+                    f.seek(offset)
+                    new = f.read()
+            except OSError:
+                self.log, self.log_at = [], (0, 0)
+                return []
+            whole = new[: new.rfind(b"\n") + 1]
+            for line in whole.splitlines():
+                try:
+                    self.log.append(json.loads(line))
+                except ValueError:
+                    continue
+            self.log_at = (found.st_ino, offset + len(whole))
+            start = bisect.bisect_right(self.log, after, key=lambda e: e["seq"])
+            return self.log[max(start, len(self.log) - limit) :]
 
     def audit(self, **fields: object) -> None:
         """One line per action, before it runs; an action that cannot be
@@ -605,6 +644,8 @@ class Chat:
             "pending": [p["id"] for p in self.proposals().values() if p["state"] == "pending"],
             "queued": len(self.queue),
             "task": self.task_view(),
+            "writing": self.partial[-MAX_WRITING:],
+            "waiting": self.waiting,
         }
 
     def summary(self) -> dict:
@@ -765,8 +806,19 @@ class Chat:
         return work
 
     def _start(self) -> None:
+        """Start a turn with everything that waits. One that cannot start
+        says why and leaves the chat free for the next message."""
         entries = list(self.queue)
         self.queue.clear()
+        try:
+            self._start_with(entries)
+        except (OSError, LookupError, ValueError) as exc:
+            self.token = None
+            self.process = None
+            log(f"the agent did not start: {exc!r}")
+            raise NullBillError(f"the agent did not start ({exc}). Send the message again; if it stays, press Update NullBill") from exc
+
+    def _start_with(self, entries: list[dict]) -> None:
         prompt = self._message(entries)
         self.token = secrets.token_urlsafe(32)
         self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -789,6 +841,8 @@ class Chat:
         session = self._read("session.json", {}).get("id")
         # The message goes in as stream-json, which carries pictures too.
         argv = [*self.app.agent_command, "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose"]
+        # Its words as it writes them, not a paragraph at a time.
+        argv += ["--include-partial-messages"]
         allowed, denied = permission_rules(self.app.agent_cwd, home, self.app.home)
         argv += ["--tools", ",".join(BUILTIN_TOOLS), "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(denied)]
         argv += ["--permission-mode", "dontAsk", "--mcp-config", str(config), "--strict-mcp-config"]
@@ -828,6 +882,8 @@ class Chat:
                 **kwargs,
             )
         self.turn_started = now()
+        self.partial = self.waiting = ""
+        self.stopped = False
         self.emit("turn", state="start")
         process = self.process
         threading.Thread(target=self._feed, args=(process, prompt), daemon=True).start()
@@ -841,95 +897,136 @@ class Chat:
             pass
 
     def _read_turn(self, process: subprocess.Popen, entries: list[dict], session: str | None) -> None:
-        ended: dict = {}
-        tools: dict[str, str] = {}
-        model = ""
-        for line in process.stdout:
-            try:
-                message = json.loads(line)
-            except ValueError:
-                continue
-            kind = message.get("type")
-            if kind == "system" and message.get("subtype") == "init":
-                self._write(self.dir / "session.json", {"id": message.get("session_id")})
-                model = str(message.get("model") or "")
-                broken = [s.get("name") for s in message.get("mcp_servers") or [] if s.get("status") != "connected"]
-                if broken:
-                    self.emit("error", text="The agent's tools did not start, so it can only read NullBill's source this turn.")
-            elif kind == "assistant":
-                for block in (message.get("message") or {}).get("content") or []:
-                    if block.get("type") == "text" and block.get("text", "").strip():
-                        self.emit("assistant", text=block["text"].strip())
-                    elif block.get("type") == "tool_use":
-                        tools[block.get("id", "")] = block.get("name", "")
-                        # The checklist is its own card: no line per update, unless one fails.
-                        if short_name(block.get("name", "")) in QUIET_TOOLS:
-                            continue
-                        self.emit(
-                            "tool",
-                            id=block.get("id", ""),
-                            name=short_name(block.get("name", "")),
-                            label=tool_label(block.get("name", ""), block.get("input") or {}),
-                        )
-            elif kind == "user":
-                for block in (message.get("message") or {}).get("content") or []:
-                    if isinstance(block, dict) and block.get("type") == "tool_result":
-                        content = block.get("content")
-                        if isinstance(content, list):
-                            content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
-                        name = short_name(tools.get(block.get("tool_use_id", ""), ""))
-                        if name in QUIET_TOOLS:
-                            if not block.get("is_error"):
-                                continue
-                            self.emit("tool", id=block.get("tool_use_id", ""), name=name, label=tool_label(name, {}))
-                        self.emit(
-                            "tool_done",
-                            id=block.get("tool_use_id", ""),
-                            ok=not block.get("is_error"),
-                            **self.shown(f"tool-{block.get('tool_use_id', '')}", content),
-                        )
-            elif kind == "result":
-                ended = message
+        """The turn, from the CLI's output to its last line in the chat. It
+        always ends: a turn left open would keep the chat busy for good."""
+        heard: dict = {"ended": {}, "model": "", "tools": {}}
+        try:
+            for line in process.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(message, dict):
+                    self._hear(message, heard)
+        except Exception as exc:  # a full disk, or output of a shape nobody knows
+            log(f"reading the agent's turn failed: {exc!r}")
+            heard["broke"] = f"the page could not follow the agent's turn: {exc}"
+            process.kill()
         process.wait()
+        with self.lock:
+            self.token = None
+            self.process = None
+            self.partial = self.waiting = ""
+            try:
+                self._end_turn(process, entries, session, heard)
+            except NullBillError as exc:
+                self.emit("error", text=f"{str(exc)[0].upper()}{str(exc)[1:]}.")
+
+    def _hear(self, message: dict, heard: dict) -> None:
+        """One line of the CLI's stream-json output."""
+        kind = message.get("type")
+        if kind == "stream_event":
+            self._hear_piece(message.get("event") or {})
+        elif kind == "system" and message.get("subtype") == "init":
+            self._write(self.dir / "session.json", self._read("session.json", {}) | {"id": message.get("session_id")})
+            heard["model"] = str(message.get("model") or "")
+            broken = [s.get("name") for s in message.get("mcp_servers") or [] if s.get("status") not in ("connected", "pending")]
+            if broken:
+                self.emit("error", text="The agent's tools did not start, so it can only read NullBill's source this turn.")
+        elif kind == "system" and message.get("subtype") == "api_retry":
+            self.waiting = retry_text(message)
+        elif kind == "assistant":
+            self.waiting = ""
+            for block in (message.get("message") or {}).get("content") or []:
+                if block.get("type") == "text" and block.get("text", "").strip():
+                    # The whole paragraph takes the place of its pieces.
+                    self.partial = ""
+                    self.emit("assistant", text=block["text"].strip())
+                elif block.get("type") == "tool_use":
+                    heard["tools"][block.get("id", "")] = block.get("name", "")
+                    # The checklist is its own card: no line per update, unless one fails.
+                    if short_name(block.get("name", "")) in QUIET_TOOLS:
+                        continue
+                    self.emit(
+                        "tool",
+                        id=block.get("id", ""),
+                        name=short_name(block.get("name", "")),
+                        label=tool_label(block.get("name", ""), block.get("input") or {}),
+                    )
+        elif kind == "user":
+            for block in (message.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    content = block.get("content")
+                    if isinstance(content, list):
+                        content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+                    use = block.get("tool_use_id", "")
+                    name = short_name(heard["tools"].get(use, ""))
+                    if name in QUIET_TOOLS:
+                        if not block.get("is_error"):
+                            continue
+                        self.emit("tool", id=use, name=name, label=tool_label(name, {}))
+                    self.emit("tool_done", id=use, ok=not block.get("is_error"), **self.shown(f"tool-{use}", content))
+        elif kind == "result":
+            heard["ended"] = message
+
+    def _hear_piece(self, event: dict) -> None:
+        """What the agent is writing, a few words at a time. Kept in memory
+        alone: the whole paragraph follows as a message of its own."""
+        if event.get("type") in ("message_start", "content_block_start"):
+            self.partial = self.waiting = ""
+        elif event.get("type") == "content_block_delta" and (event.get("delta") or {}).get("type") == "text_delta":
+            self.partial += str(event["delta"].get("text") or "")
+
+    def _end_turn(self, process: subprocess.Popen, entries: list[dict], session: str | None, heard: dict) -> None:
+        ended = heard["ended"]
         try:
             err = (self.dir / "stderr.log").read_text(errors="replace")[-4000:]
         except OSError:
             err = ""
-        with self.lock:
-            self.token = None
-            self.process = None
-            failed = ended.get("is_error") or (not ended and process.returncode != 0)
-            text = str(ended.get("result") or err.strip()[-500:] or f"the agent CLI ended with exit code {process.returncode}")
-            if failed and session and re.search(r"no conversation found|session.*not found", text, re.I):
-                # The CLI lost the session (its home was reset): start a new one with the same words.
-                self._write(self.dir / "session.json", {})
-                self.queue[:0] = entries
-                self.emit("system", text="The agent's earlier conversation was gone, so it starts a new one.")
-                self._start()
-                return
-            error, detail = friendly_error(text) if failed else (None, "")
-            if ended.get("subtype") == "error_max_turns":
-                error, detail = f"The agent stopped after {MAX_STEPS} steps in one go. Say carry on if it should keep going.", ""
-            self.emit(
-                "turn",
-                state="end",
-                cost=ended.get("total_cost_usd"),
-                seconds=round(now() - self.turn_started),
-                steps=ended.get("num_turns"),
-                error=error,
-                detail=detail,
-                model=model_name(model),
-                effort=None if self.turn_effort == "default" else EFFORT_TEXT[self.turn_effort],
-            )
-            if self.queue:
-                self._start()
+        broke = heard.get("broke")
+        failed = not self.stopped and (broke or ended.get("is_error") or (not ended and process.returncode != 0))
+        text = str(broke or ended.get("result") or err.strip()[-500:] or f"the agent CLI ended with exit code {process.returncode}")
+        if failed and session and re.search(r"no conversation found|session.*not found", text, re.I):
+            # The CLI lost the session (its home was reset): start a new one with the same words.
+            self._write(self.dir / "session.json", {})
+            self.queue[:0] = entries
+            self.emit("system", text="The agent's earlier conversation was gone, so it starts a new one.")
+            self._start()
+            return
+        error, detail = friendly_error(text) if failed else (None, "")
+        if ended.get("subtype") == "error_max_turns":
+            error, detail = f"The agent stopped after {MAX_STEPS} steps in one go. Say carry on if it should keep going.", ""
+        self.emit(
+            "turn",
+            state="end",
+            cost=self._spent(ended.get("total_cost_usd")),
+            seconds=round(now() - self.turn_started),
+            steps=ended.get("num_turns"),
+            error=error,
+            detail=detail,
+            model=model_name(heard["model"]),
+            effort=None if self.turn_effort == "default" else EFFORT_TEXT[self.turn_effort],
+        )
+        if self.queue:
+            self._start()
+
+    def _spent(self, total: object) -> float | None:
+        """What this turn cost. A resumed conversation reports what all of it
+        has cost so far, so the last turn's total comes off."""
+        if not isinstance(total, int | float) or isinstance(total, bool):
+            return None
+        kept = self._read("session.json", {})
+        before = kept.get("spent") if isinstance(kept.get("spent"), int | float) else 0
+        self._write(self.dir / "session.json", kept | {"spent": total})
+        return round(total - before, 4) if total >= before else total
 
     def stop(self) -> None:
         with self.lock:
             process = self.process
             self.queue.clear()
-        if process is None or process.poll() is not None:
-            raise NullBillError("the agent is not working on anything")
+            if process is None or process.poll() is not None:
+                raise NullBillError("the agent is not working on anything")
+            self.stopped = True
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -1027,10 +1124,16 @@ class Chat:
         except NullBillError as exc:
             # The page's own refusal: sentences, so the card lists them and shows no terminal box.
             state, text = "failed", Told(problems(exc), problems(exc))
+        except Exception as exc:  # a card left at "running" would never say what happened
+            log(f"the request {proposal['id']} failed: {exc!r}")
+            said = "The page could not finish this. It may have done a part of it."
+            state, text = "failed", Told(f"{said} What went wrong: {exc!r}. Look at what it left before trying again.", said)
         with self.lock:
             stored = self.proposals().get(proposal["id"])
             if stored is not None:
                 stored["state"] = state
+                # A whole new file has no place here once it is written.
+                stored.pop("content", None)
                 self._write(self.dir / "proposals.json", self._proposals)
         said = {"says": text.owner} if isinstance(text, Told) else self.shown(f"request-{proposal['id']}", text)
         self.emit("proposal_update", id=proposal["id"], state=state, **said)
@@ -1239,6 +1342,37 @@ class Told(str):
         return told
 
 
+def write_script(path: str, content: str, keep: str) -> str:
+    """The commands that put `content` at `path` as root on a machine. The
+    new file takes the old one's owner, mode and attributes (a service's own
+    0600 settings stay its own, and nobody else can read them); a file that
+    was not there is root's, 0644. It is written beside the old one and
+    renamed over it, so nothing ever reads half a file, and a full disk
+    leaves the old one as it was."""
+    packed = base64.b64encode(gzip.compress(content.encode(), 9, mtime=0)).decode()
+    if len(packed) > MAX_PACKED:
+        raise NullBillError("that file is too large to send in one go; have the machine fetch or make it instead")
+    path = posixpath.normpath(path)
+    # Proxmox keeps its settings in a file system that sets owner and mode by itself.
+    mark = " 2>/dev/null" if path.startswith("/etc/pve/") else ' || { echo "its owner and mode could not be kept; nothing changed" >&2; exit 1; }'
+    p, kept, folder = shlex.quote(path), shlex.quote(keep), shlex.quote(posixpath.dirname(keep))
+    return "\n".join(
+        [
+            # A link would send root's words somewhere the owner was not asked about.
+            f"if [ -L {p} ]; then echo {p}' is a link to '\"$(readlink -- {p})\"'; write that file instead' >&2; exit 1; fi",
+            f"if [ -d {p} ]; then echo {p}' is a folder' >&2; exit 1; fi",
+            f"umask 077; new=$(mktemp -- {p}.nb-XXXXXXXX) || exit 1",
+            "trap 'rm -f -- \"$new\"' EXIT",
+            f"if [ -e {p} ]; then mkdir -p {folder} && cp -a -- {p} {kept} || exit 1",
+            f'  cp --attributes-only --preserve=all -- {p} "$new"{mark}',
+            f'else chmod 644 "$new"{mark}',
+            "fi",
+            f'set -o pipefail; echo {packed} | base64 -d | gzip -d > "$new" && mv -f -- "$new" {p} || exit 1',
+            f"if [ -e {kept} ]; then echo 'kept the old file'; fi",
+        ]
+    )
+
+
 def model_name(model_id: str) -> str:
     """claude-sonnet-5-5 as the owner reads it under a turn: Sonnet 5.5."""
     match = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[.*\])?", model_id)
@@ -1404,7 +1538,57 @@ def friendly_error(text: str) -> tuple[str, str]:
     return "The agent's program stopped with an error.", raw[-1500:]
 
 
+# Why the agent's program waits before it asks the model again, by the
+# category its api_retry line names.
+RETRY_WHY = {
+    "rate_limit": "Your plan's limit for now is reached",
+    "overloaded": "The model is busy",
+    "server_error": "Anthropic's service has a problem",
+}
+
+
+def retry_text(message: dict) -> str:
+    """The line that stands in for "Working" while the agent's program waits
+    to try again: without it a turn looked stuck."""
+    if message.get("error_status") is None:
+        why = "No answer from Anthropic: the server's internet connection may be down"
+    else:
+        why = RETRY_WHY.get(str(message.get("error")), "Anthropic's service refused the request")
+    try:
+        return f"{why}. Trying again, {int(message['attempt'])} of {int(message['max_retries'])}"
+    except (KeyError, TypeError, ValueError):
+        return f"{why}. Trying again"
+
+
 BY_NAME = {"alone": "leaves_alone", "unknown": "not_known", "create": "creates"}
+
+
+def short_usage(status: dict) -> dict:
+    """/api/status for the agent, with how busy the server is in words
+    instead of bytes: a line per guest keeps `status` short."""
+    use = status.get("usage")
+    if not use:
+        return status
+
+    def of(used: float | None, size: float | None) -> str:
+        if used is None or not size:
+            return "not known"
+        return f"{used / 2**30:.1f} of {size / 2**30:.1f} GiB"
+
+    out: dict = {}
+    host = use.get("host")
+    if host:
+        out["host"] = {
+            "cpu_pct": host["cpu_pct"],
+            "cpu_pct_most_in_a_day": host["cpu_peak_pct"],
+            "memory": of(host["memory_used"], host["memory"]),
+            "memory_pct_most_in_a_day": host["memory_peak_pct"],
+            "storage": {s["name"]: of(s["used"], s["size"]) for s in host["storage"]},
+        }
+    out["guests"] = {
+        name: f"memory {of(g['memory_used'], g['memory'])}, disk {of(g['disk_used'], g['disk'])}" for name, g in use["guests"].items()
+    }
+    return status | {"usage": out}
 
 
 def foreseen(found: dict | None) -> dict | str:
@@ -1539,7 +1723,7 @@ class Tools:
             "path_to_the_server": self.path_view(),
             "agent_root_on_host": st["agent_powers"],
             "waiting_to_delete": st["removals"],
-            "monitoring": self.app.status(),
+            "monitoring": short_usage(self.app.status()),
             # Off here is off on purpose; in_use is why a running one stays on.
             "on_demand": [
                 {"name": g["name"], "title": g["title"], "state": g["state"], "memory_mib": g["memory_mib"], "stops": g["stop"]}
@@ -1957,8 +2141,9 @@ class Tools:
             verdict = gate.Verdict(gate.RISKY, "changes how the machine starts, connects or lets people in", "write")
         before = ""
         if verdict.tier != gate.BLOCKED:
-            out = self.run(where, f"cat -- {shlex.quote(path)} 2>/dev/null | head -c {MAX_FILE}", label=f"read {path} for a diff")
-            before = out.split("\n", 1)[1] if out.startswith("exit 0\n") else ""
+            out = self.run(where, f"cat -- {shlex.quote(path)} 2>/dev/null | head -c {MAX_FILE}; echo .", label=f"read {path} for a diff")
+            # The dot keeps the file's own last newline, which run() would take off.
+            before = out.removeprefix("exit 0\n").removesuffix(".") if out.startswith("exit 0\n") else ""
         import difflib
 
         diff = (
@@ -2550,19 +2735,17 @@ class Tools:
                     break
             return "\n\n".join(out)
         if kind == "write":
-            import base64
-
-            path = shlex.quote(action["path"])
-            data = base64.b64encode(action["content"].encode()).decode()
             stamp = time.strftime("%Y%m%dT%H%M%S")
-            keep = f"/var/lib/nullbill-agent-backup/{stamp}{action['path'].replace('/', '_')}"
-            script = (
-                f"mkdir -p /var/lib/nullbill-agent-backup && chmod 700 /var/lib/nullbill-agent-backup; "
-                f"if [ -e {path} ]; then cp -a -- {path} {shlex.quote(keep)} || exit 1; fi; "
-                f"echo {data} | base64 -d > {path}.nb-new && mv -- {path}.nb-new {path}"
-            )
+            keep = f"{KEPT_FILES}/{stamp}{action['path'].replace('/', '_')[-150:]}"
+            script = write_script(action["path"], action["content"], keep)
             result = self.run(action["where"], script, label=f"write {action['path']}")
-            return result + f"\nthe old file is kept at {keep}" if result.startswith("exit 0") else result
+            if result != "exit 0" and not result.startswith("exit 0\n"):
+                return result
+            kept = "kept the old file" in result
+            return Told(
+                f"exit 0\nwrote {action['path']}" + (f"; the old file is kept at {keep}" if kept else ""),
+                "Written." + (f" The old file is kept at `{keep}` on the same machine." if kept else ""),
+            )
         if kind == "job":
             job = self.app.start(action["action"], action.get("stage") or None, by="agent" if by == "agent" else "owner")
             self.chat.emit("job", id=job.id, action=job.action, title=action.get("title"))

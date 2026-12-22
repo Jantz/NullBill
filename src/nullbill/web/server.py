@@ -3974,7 +3974,8 @@ def tools_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
             # Read the body first: a reply before it is read can reach a
             # client still sending it as a broken pipe.
             length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(min(length, 256 * 1024))
+            # A file to write comes whole, with JSON's escapes around it.
+            raw = self.rfile.read(min(length, 1024 * 1024))
             if self.path != "/call":
                 return self.reply(404, {"error": "not found"})
             if not chat.valid_token(app.chat, self.headers.get("Authorization")):

@@ -5126,7 +5126,7 @@ function signInAgent(event, fieldId, resultId) {
 // The chat with the agent.
 const chat = {
   seq: 0, timer: null, running: false, busy: false, pending: [], asks: new Set(), nodes: new Map(),
-  typing: null, seen: 0, latest: 0, mode: "manual", failures: 0,
+  typing: null, live: null, writing: "", waiting: "", seen: 0, latest: 0, mode: "manual", failures: 0,
   // The agent's checklist that is still current, and pictures waiting to be sent.
   plan: null, pictures: [], task: null,
 };
@@ -5146,7 +5146,7 @@ function scheduleChat() {
   clearTimeout(chat.timer);
   if (!chat.running) return;
   const quick = chat.busy || chat.pending.length;
-  const delay = chat.failures ? Math.min(15000, 2000 * chat.failures) : quick ? 1200 : chatVisible() ? 4000 : 12000;
+  const delay = chat.failures ? Math.min(15000, 2000 * chat.failures) : chat.writing && chatVisible() ? 500 : quick ? 1200 : chatVisible() ? 4000 : 12000;
   chat.timer = setTimeout(pollChat, delay);
 }
 
@@ -5168,6 +5168,7 @@ function clearChatLog() {
   chat.nodes.clear();
   chat.asks.clear();
   chat.typing = null;
+  chat.live = null;
   chat.plan = null;
 }
 
@@ -5195,6 +5196,10 @@ function applyChat(view) {
   const hadPending = chat.pending.length;
   chat.busy = view.busy;
   chat.queued = view.queued || 0;
+  chat.writing = view.busy ? view.writing || "" : "";
+  const waiting = view.busy ? view.waiting || "" : "";
+  if (waiting && !chat.waiting) announce(waiting);
+  chat.waiting = waiting;
   chat.pending = view.pending || [];
   // A request that is no longer pending on the server has expired.
   for (const [id, node] of chat.nodes) {
@@ -5210,7 +5215,7 @@ function applyChat(view) {
   if (state && state.chat) { state.chat.busy = view.busy; state.chat.pending = chat.pending.length; }
   paintTyping();
   paintChatShell();
-  if (news && atEnd || view.events.some((e) => e.kind === "user")) log.scrollTop = log.scrollHeight;
+  if (atEnd && (news || chat.writing) || view.events.some((e) => e.kind === "user")) log.scrollTop = log.scrollHeight;
   if (news && chatVisible()) markSeen();
   if (news && !chatVisible()) {
     const last = view.events.filter((e) => ["assistant", "proposal", "ask"].includes(e.kind)).at(-1);
@@ -5255,10 +5260,10 @@ function paintChatShell() {
   show("chat-copy", signed);
   const missing = signed && c.installed === false;
   show("chat-notice", missing);
-  if (missing) $("chat-notice").textContent = "The agent's program is not on the server yet. Press Update NullBill in the menu beside Run setup, then ask again.";
+  if (missing) $("chat-notice").textContent = "The agent's program is not on the server yet. Press Update NullBill on the Updates page, then ask again.";
   const log = $("chat-log");
   const empty = log.querySelector(".chat-empty");
-  const hasMessages = [...log.children].some((n) => !n.classList.contains("chat-empty") && !n.classList.contains("typing"));
+  const hasMessages = [...log.children].some((n) => !["chat-empty", "typing", "live"].some((c) => n.classList.contains(c)));
   if (signed && !hasMessages && !empty) log.prepend(chatEmpty());
   if (hasMessages && empty) empty.remove();
   $("chat").classList.toggle("blank", signed && !hasMessages);
@@ -5268,14 +5273,36 @@ function paintChatShell() {
   show("chat-stop", chat.busy);
 }
 
+// What the agent is writing right now. The paragraph itself follows as a
+// message of its own and is what a screen reader reads, once.
+function paintWriting() {
+  const log = $("chat-log");
+  if (!chat.writing) {
+    if (chat.live) chat.live.remove();
+    chat.live = null;
+    return;
+  }
+  if (!chat.live) {
+    chat.live = make("div", {className: "msg assistant live"});
+    chat.live.setAttribute("aria-hidden", "true");
+  }
+  if (chat.live.dataset.text !== chat.writing) {
+    chat.live.dataset.text = chat.writing;
+    chat.live.replaceChildren(...markdown(chat.writing));
+  }
+  log.append(chat.live);
+}
+
 function paintTyping() {
+  paintWriting();
   const log = $("chat-log");
   if (chat.busy) {
     if (!chat.typing) {
       chat.typing = make("div", {className: "typing"}, make("i"), make("i"), make("i"), make("span"));
       chat.typing.setAttribute("aria-hidden", "true");
     }
-    chat.typing.lastChild.textContent = chat.queued ? `Working, then ${chat.queued} more message${chat.queued === 1 ? "" : "s"} of yours` : "Working";
+    const doing = chat.waiting || (chat.writing ? "Writing" : "Working");
+    chat.typing.lastChild.textContent = chat.queued ? `${doing}, then ${chat.queued} more message${chat.queued === 1 ? "" : "s"} of yours` : doing;
     log.append(chat.typing);
   } else if (chat.typing) {
     chat.typing.remove();
@@ -5287,7 +5314,8 @@ function addToLog(node) {
   const log = $("chat-log");
   const empty = log.querySelector(".chat-empty");
   if (empty) empty.remove();
-  if (chat.typing && chat.typing.parentElement === log) log.insertBefore(node, chat.typing);
+  const tail = [chat.live, chat.typing].find((n) => n && n.parentElement === log);
+  if (tail) log.insertBefore(node, tail);
   else log.append(node);
   return node;
 }
@@ -5388,8 +5416,9 @@ function renderEvent(e) {
       if (!node) break;
       node.dataset.state = e.ok ? "ok" : "fail";
       node.querySelector(".t-mark").replaceChildren(icon(e.ok ? "check" : "x"));
+      if (e.rc) node.querySelector(".t-label").after(make("span", {className: "t-rc", textContent: `exit code ${e.rc}`}));
       if (e.output) node.append(...shownOutput(e.output, e.full));
-      else node.querySelector("summary").addEventListener("click", (ev) => ev.preventDefault());
+      else node.append(make("p", {className: "out-note", textContent: "It printed nothing."}));
       break;
     }
     case "proposal":
@@ -5397,7 +5426,7 @@ function renderEvent(e) {
       break;
     case "proposal_update": {
       const node = chat.nodes.get(e.id);
-      if (node) settleRequest(node, e.state, e.output, e.full, e.says);
+      if (node) settleRequest(node, e.state, e);
       break;
     }
     case "ask":
@@ -5527,19 +5556,27 @@ const SETTLED = {
   declined: ["", "Declined"], expired: ["", "Expired: not answered in 30 minutes"],
 };
 
-function settleRequest(card, stateName, output, full, says) {
+function settleRequest(card, stateName, {output = "", full = "", says = "", rc = 0} = {}) {
   card.dataset.state = stateName;
   if (stateName === "pending") return;
   card.classList.add("settled");
   const actions = card.querySelector(".actions");
   if (actions) actions.remove();
   const body = card.querySelector(".card-body");
+  // Decided: what it would change is there to look up, not to read past.
+  const diff = body.querySelector(":scope > .diff");
+  if (diff) {
+    const more = make("details", {className: "ran-diff"}, make("summary", {textContent: "What it changes"}));
+    diff.replaceWith(more);
+    more.append(diff);
+  }
   let line = card.querySelector(".settled-line");
   if (!line) {
     line = make("p", {className: "settled-line"});
     body.append(line);
   }
-  const [kind, text] = SETTLED[stateName] || ["", stateName];
+  // A command that ran and said no is neither "Done" nor the page's failure.
+  const [kind, text] = stateName === "done" && rc ? ["warn", `Ended with exit code ${rc}`] : SETTLED[stateName] || ["", stateName];
   line.replaceChildren(status(kind, text));
   if (says) {
     // The page's own word on what it did: a sentence, not a terminal's output.

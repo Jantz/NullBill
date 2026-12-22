@@ -1128,6 +1128,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .tool[data-state="fail"] .t-mark { color: var(--bad); }
 .t-mark .icon { width: 13px; height: 13px; stroke-width: 2.2; }
 .t-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-rc { flex: none; color: var(--warn); }
 .tool[open] > summary { margin-bottom: 6px; }
 .card { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); font-size: 13px; overflow: hidden; }
 .card-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--bg-sub); border-bottom: 1px solid var(--line); font-size: 12px; }
@@ -1145,6 +1146,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .card.request[data-tier="risky"][data-state="pending"] { border-color: var(--bad-dot); }
 .card.request[data-tier="risky"][data-state="pending"] .card-head { background: var(--bad-bg); border-bottom-color: var(--bad-line); }
 .card.settled { border-color: var(--line); }
+.card.settled .why { display: none; }
 .settled-line { font-size: 12px; }
 .steps-list { display: grid; gap: 8px; list-style: decimal; padding-left: 18px; }
 .steps-list li > div { margin-top: 4px; }
@@ -1156,7 +1158,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .card.ask .card-head { background: var(--accent-bg); }
 .answer-form { display: flex; gap: 6px; }
 .typing { display: flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 12px; }
-.typing i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s infinite; }
+.typing i { flex: none; width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s infinite; }
 .typing i:nth-child(2) { animation-delay: 0.2s; }
 .typing i:nth-child(3) { animation-delay: 0.4s; }
 .typing span { margin-left: 4px; }

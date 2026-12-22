@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ import yaml
 from test_web import FAKE_PROBE, Client, MemoryCodec, Sent, sign_in
 
 from nullbill import agenttools
+from nullbill.errors import NullBillError
 from nullbill.web import chat as chat_module
 from nullbill.web import server as web
 
@@ -22,7 +24,7 @@ from nullbill.web import server as web
 # config names, and for each line `CALL <tool> <json>` calls that tool,
 # printing what `claude -p --output-format stream-json` prints.
 FAKE_AGENT = r"""
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 args = sys.argv[1:]
 json.dump(args, open(os.path.join(os.environ["HOME"], "argv.json"), "w"))
 config = json.load(open(args[args.index("--mcp-config") + 1]))["mcpServers"]["nullbill"]
@@ -60,8 +62,26 @@ for line in prompt.splitlines():
         said.append(text)
 if "EFFORT" in prompt:
     prompt = f"effort {effort}. " + prompt
+assert "--include-partial-messages" in args
+piece = lambda e: out({"type": "stream_event", "event": e, "parent_tool_use_id": None})
+wait = lambda name: [time.sleep(0.02) for _ in range(500) if not os.path.exists(os.path.join(os.environ["HOME"], name))]
+if "SLOWLY" in prompt:
+    retry = {"attempt": 2, "max_retries": 10, "error_status": 529, "error": "overloaded"}
+    out({"type": "system", "subtype": "api_retry"} | retry)
+    wait("go-1")
+    piece({"type": "message_start"})
+    piece({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    for word in ("hea", "rd: **"):
+        piece({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": word}})
+    wait("go-2")
+if "HANG" in prompt:
+    time.sleep(60)
 out({"type": "assistant", "message": {"content": [{"type": "text", "text": "heard: " + prompt[:400]}]}})
-out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "s-1", "total_cost_usd": 0.01})
+# A resumed conversation reports what all of it has cost so far.
+spent = os.path.join(os.environ["HOME"], "spent")
+total = round((float(open(spent).read()) if "--resume" in args else 0) + 0.01, 2)
+open(spent, "w").write(str(total))
+out({"type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "s-1", "total_cost_usd": total})
 """
 
 
@@ -359,11 +379,164 @@ def test_write_file_shows_a_diff_and_keeps_the_old_file(agent):
             break
         time.sleep(0.05)
     script = next(c for _, c in host.ran if "base64 -d" in c)
-    assert "/var/lib/nullbill-agent-backup" in script and "/etc/default/grub.nb-new" in script
+    assert "/var/lib/nullbill-agent-backup" in script and "/etc/default/grub.nb-" in script
     view = say(client, "CALL write_file " + json.dumps({"path": "/etc/network/interfaces", "content": "x"}))
     assert kinds(view, "proposal")[-1]["tier"] == "risky" and kinds(view, "proposal")[-1]["word"] == "write"
     view = say(client, "CALL write_file " + json.dumps({"path": "/root/.ssh/authorized_keys", "content": "x"}))
     assert kinds(view, "refused")
+
+
+def bash(script):
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20)
+
+
+def test_a_written_file_keeps_its_owner_and_mode(tmp_path):
+    folder = tmp_path / "it's a folder"
+    folder.mkdir()
+    settings, keep = folder / "app settings.ini", tmp_path / "kept" / "old"
+    settings.write_text("password = old\n")
+    settings.chmod(0o600)
+    if os.geteuid() == 0:
+        os.chown(settings, 1000, 1000)
+    new = "password = new $HOME `id` 'x'\n" * 9000  # past what one argument holds unpacked
+    done = bash(chat_module.write_script(str(settings), new, str(keep)))
+    assert (done.returncode, done.stderr) == (0, "") and done.stdout == "kept the old file\n"
+    found = settings.stat()
+    assert settings.read_text() == new and stat.S_IMODE(found.st_mode) == 0o600
+    assert found.st_uid == (1000 if os.geteuid() == 0 else os.geteuid())
+    assert keep.read_text() == "password = old\n" and stat.S_IMODE(keep.parent.stat().st_mode) == 0o700
+    # A new file can be read by the program it is for; nothing is kept, and nothing lies beside it.
+    done = bash(chat_module.write_script(str(folder / "new.conf"), "x\n", str(tmp_path / "kept" / "none")))
+    assert (done.returncode, done.stdout) == (0, "") and stat.S_IMODE((folder / "new.conf").stat().st_mode) == 0o644
+    assert sorted(p.name for p in folder.iterdir()) == ["app settings.ini", "new.conf"]
+
+
+def test_a_file_is_never_written_through_a_link_or_over_a_folder(tmp_path):
+    (tmp_path / "secret").write_text("theirs\n")
+    (tmp_path / "link").symlink_to(tmp_path / "secret")
+    done = bash(chat_module.write_script(str(tmp_path / "link"), "mine\n", str(tmp_path / "kept" / "a")))
+    assert done.returncode == 1 and done.stderr == f"{tmp_path}/link is a link to {tmp_path}/secret; write that file instead\n"
+    (tmp_path / "folder").mkdir()
+    done = bash(chat_module.write_script(str(tmp_path / "folder"), "mine\n", str(tmp_path / "kept" / "b")))
+    assert done.returncode == 1 and done.stderr == f"{tmp_path}/folder is a folder\n"
+    done = bash(chat_module.write_script(str(tmp_path / "nowhere" / "x"), "mine\n", str(tmp_path / "kept" / "c")))
+    assert done.returncode == 1 and "nowhere" in done.stderr
+    assert (tmp_path / "secret").read_text() == "theirs\n" and not (tmp_path / "kept").exists()
+    # What does not pack small enough is refused in words, not by the kernel.
+    with pytest.raises(NullBillError, match="too large to send in one go"):
+        chat_module.write_script("/etc/x", os.urandom(90_000).hex(), "/var/lib/x/y")
+
+
+def until(check, what="it"):
+    for _ in range(400):
+        found = check()
+        if found:
+            return found
+        time.sleep(0.02)
+    raise AssertionError(f"{what} did not happen")
+
+
+def test_the_owner_reads_along_while_the_agent_writes(agent):
+    app, client, _ = signed_in(agent)
+    assert client.call("/api/chat", {"text": "SLOWLY"})[0] == 200
+
+    def look():
+        return client.call("/api/chat?after=0")[1]
+
+    waiting = until(lambda: look()["waiting"], "the wait for the model")
+    assert waiting == "The model is busy. Trying again, 2 of 10"
+    (app.agent_home / "go-1").touch()
+    until(lambda: look()["writing"] == "heard: **", "the first words")
+    assert look()["waiting"] == ""
+    (app.agent_home / "go-2").touch()
+    view = settle(client)
+    # The paragraph took the place of its pieces.
+    assert (view["writing"], view["waiting"]) == ("", "")
+    assert [e["text"][:6] for e in kinds(view, "assistant")][-1] == "heard:"
+
+
+def test_a_turn_costs_what_it_added_to_the_conversation(agent):
+    _, client, _ = signed_in(agent)
+    say(client, "one")
+    view = say(client, "two")
+    assert [e["cost"] for e in kinds(view, "turn") if e["state"] == "end"] == [0.01, 0.01, 0.01]
+    client.call("/api/chat/new", {})
+    assert [e["cost"] for e in kinds(say(client, "three"), "turn") if e["state"] == "end"] == [0.01]
+
+
+def test_a_stopped_turn_is_no_failure(agent):
+    _, client, _ = signed_in(agent)
+    assert client.call("/api/chat", {"text": "HANG"})[0] == 200
+    until(lambda: client.call("/api/chat?after=0")[1]["busy"], "the turn")
+    assert client.call("/api/chat/stop", {})[0] == 200
+    view = settle(client)
+    assert kinds(view, "turn")[-1]["error"] is None and "You stopped the agent" in kinds(view, "system")[-1]["text"]
+    assert kinds(say(client, "again"), "assistant")[-1]["text"].endswith("again")
+
+
+def test_a_request_that_breaks_says_so_instead_of_running_for_ever(agent, monkeypatch):
+    app, client, _ = signed_in(agent)
+    proposal = kinds(say(client, 'CALL run_command {"command": "systemctl restart pveproxy"}'), "proposal")[-1]
+
+    def broken(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(app, "host_run", broken)
+    approve(client, proposal["id"])
+    last = until(lambda: [u for u in kinds(settle(client), "proposal_update") if u["state"] == "failed"], "the failure")[-1]
+    assert last["says"] == "The page could not finish this. It may have done a part of it."
+    assert "No space left" in kinds(settle(client), "assistant")[-1]["text"]
+
+
+def test_an_agent_that_cannot_start_leaves_the_chat_free(agent):
+    app, client, _ = signed_in(agent)
+    command, app.agent_command = app.agent_command, [str(app.home / "install.json")]  # a file nobody can run
+    status, said = client.call("/api/chat", {"text": "hello"})
+    assert status == 400 and said["error"].startswith("the agent did not start (")
+    assert client.call("/api/chat?after=0")[1]["busy"] is False
+    app.agent_command = command
+    assert kinds(say(client, "hello again"), "assistant")[-1]["text"].endswith("hello again")
+
+
+def test_how_a_command_ended_is_apart_from_what_it_printed(agent):
+    app, client, _ = signed_in(agent, "auto")
+    done = kinds(say(client, 'CALL run_command {"command": "echo FAILME"}'), "tool_done")[-1]
+    assert (done["rc"], done["output"]) == (1, "stderr:\nit broke")
+    done = kinds(say(client, 'CALL run_command {"command": "uptime"}'), "tool_done")[-1]
+    assert (done["rc"], done["output"]) == (0, "done")
+    assert "(exit code 1)" in app.chat.transcript() and "exit 0" not in app.chat.transcript()
+
+
+def test_the_conversation_is_read_on_from_the_last_look(agent):
+    app, _, _ = agent
+    chat = app.chat
+    for n in range(5):
+        chat.emit("system", text=str(n))
+    first = chat.seq - 4
+    assert [e["text"] for e in chat.events(first)] == ["1", "2", "3", "4"]
+    # Half a line, as a look in the middle of a write finds it, waits for its rest.
+    line = json.dumps({"seq": chat.seq + 1, "kind": "system", "text": "5"})
+    with open(chat.events_file, "a") as f:
+        f.write(line[:9])
+        f.flush()
+        assert [e["text"] for e in chat.events(first)][-1] == "4"
+        f.write(line[9:] + "\n")
+    assert [e["text"] for e in chat.events(first, limit=2)] == ["4", "5"]
+    # A new conversation is a new file.
+    chat.new_conversation()
+    assert [e["kind"] for e in chat.events()] == ["system"] and chat.events()[0]["reset"]
+
+
+def test_status_says_how_busy_the_server_is_in_words():
+    gib = 2**30
+    host = {"cpu_pct": 7, "cpu_peak_pct": 63, "memory": 16 * gib, "memory_used": 11.2 * gib, "memory_peak_pct": 91}
+    host["storage"] = [{"name": "local-lvm", "size": 800 * gib, "used": 300 * gib}]
+    guests = {"forgejo": {"memory": 2 * gib, "memory_used": 0.5 * gib, "disk": 32 * gib, "disk_used": None}}
+    short = chat_module.short_usage({"monitoring": "ok", "usage": {"host": host, "guests": guests}})
+    assert short["usage"]["guests"] == {"forgejo": "memory 0.5 of 2.0 GiB, disk not known"}
+    assert short["usage"]["host"]["memory"] == "11.2 of 16.0 GiB"
+    assert short["usage"]["host"]["storage"] == {"local-lvm": "300.0 of 800.0 GiB"}
+    assert chat_module.short_usage({"monitoring": "not planned"}) == {"monitoring": "not planned"}
 
 
 def test_background_runs_and_what_ran_unasked_is_shown(agent):
