@@ -63,6 +63,15 @@ class Codec:
     alone = staticmethod(contextlib.nullcontext)
 
 
+# Something that happened, with nothing to settle: a rule's label says so.
+NEWS = (
+    "HostStarted",
+    "warn",
+    "pve",
+    "The PVE host started 12m ago, after a power cut or a reboot; nothing to do unless a service stays down",
+)
+
+
 class Server:
     """Prometheus and the host, as a built server answers them."""
 
@@ -95,11 +104,16 @@ class Server:
             raise OSError("[Errno 113] No route to host")
         plan, now = self.plan(), time.time()
         if url.endswith("/alerts"):
-            firing = ALERTS if self.state == "degraded" else []
+            firing = {"degraded": ALERTS, "changed": [NEWS]}.get(self.state, [])
             return {
                 "data": {
                     "alerts": [
-                        {"state": "firing", "labels": {"alertname": n, "severity": s, "instance": i}, "annotations": {"summary": text}}
+                        {
+                            "state": "firing",
+                            "labels": {"alertname": n, "severity": s, "instance": i}
+                            | ({"event": "yes"} if (n, s, i, text) == NEWS else {}),
+                            "annotations": {"summary": text},
+                        }
                         for n, s, i, text in firing
                     ]
                 }
@@ -157,8 +171,8 @@ class Server:
         off = [n for g in self.groups() if g["state"] == "off" for n in (m["name"] for m in g["guests"])]
         down = ["forgejo"] if self.state == "degraded" else []
         answers = {
-            "up": [row(0 if n in down else 1, instance=n) for n in ["pve", *plan.get("guests", {})]],
-            "nb_power_guest_off == 1": [row(1, guest=n) for n in off],
+            web.MACHINES: [row(0 if n in down else 1, instance=n) for n in ["pve", *plan.get("guests", {})]],
+            'nb_power_guest_off{job="host"} == 1': [row(1, guest=n) for n in off],
             "node_reboot_required == 1": [row(1, instance="pve")] if self.state == "degraded" else [],
             'sum by (instance) (apt_upgrades_pending{origin=~".*-security.*"}) > 0': [row(3, instance="router")] if down else [],
         }

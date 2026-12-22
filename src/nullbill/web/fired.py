@@ -17,16 +17,19 @@ QUERY = 'ALERTS{alertstate="firing", alertname!="Watchdog"}'
 
 
 def read(query_range: Callable[[str, float, float, int], list[dict]], now: float) -> list[dict]:
-    """Newest first: {name, instance, severity, times, began, ended,
-    total_s}, where began and ended are the last time's; ended is None
-    while it still fires. query_range(query, start, end, step) is
+    """Newest first: {name, instance, severity, event, times, began,
+    ended, total_s}, where began and ended are the last time's; ended is
+    None while it still fires, event says that it is news alone. query_range(query, start, end, step) is
     Prometheus's matrix."""
     spans: dict[tuple[str, str], list[list[float]]] = {}
     severity: dict[tuple[str, str], str] = {}
+    news: set[tuple[str, str]] = set()
     for series in query_range(QUERY, now - DAYS * 86400, now, STEP_S):
         labels = series["metric"]
         key = (labels.get("alertname", "?"), labels.get("instance", ""))
         severity[key] = "page" if "page" in (labels.get("severity"), severity.get(key)) else labels.get("severity", "")
+        if labels.get("event") == "yes":
+            news.add(key)
         for at, _ in series["values"]:
             spans.setdefault(key, []).append([float(at), float(at)])
     rows = []
@@ -44,6 +47,7 @@ def read(query_range: Callable[[str, float, float, int], list[dict]], now: float
                 "name": name,
                 "instance": instance,
                 "severity": severity[(name, instance)],
+                "event": (name, instance) in news,
                 "times": len(runs),
                 "began": began,
                 "ended": None if now - last < STEP_S else last,
