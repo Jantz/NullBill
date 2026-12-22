@@ -7,7 +7,7 @@ import secrets
 import subprocess
 
 from nullbill import hostroot, owner
-from nullbill.apply.certs import STEP, ca_root, page_spki, page_url, pve_ca, ssh_user_ca
+from nullbill.apply.certs import STEP, browser_root, ca_root, page_spki, page_url, pve_ca, ssh_user_ca
 from nullbill.apply.core import Context, Step, agent_guests, fqdn, guest_out, host_out, planned, proxy_url, run_playbook, step
 from nullbill.apply.provision import tofu_output
 from nullbill.home import REPO_ROOT
@@ -57,6 +57,13 @@ def workspace_keys(ctx: Context) -> None:
         ctx.say(f"agents: the workspace takes {len(keys)} SSH key(s) of yours for root")
 
 
+def workspace_inputs(ctx: Context) -> dict:
+    return {
+        "workspace_proxy_url": proxy_url(ctx, "workspace"),
+        "workspace_no_proxy": f".{ctx.bare['domain']},{ctx.model['network']['base']},localhost,127.0.0.1",
+    }
+
+
 def agent_credential(ctx: Context) -> dict:
     """The agent CLI's credential as the operator role takes it, or {} while none is saved."""
     stored = {var: ctx.secrets.data.get(name, "") for name, var in AGENT_CREDENTIALS.items()}
@@ -88,8 +95,12 @@ OPERATOR_READ = (
 
 
 def stage_agents(ctx: Context) -> None:
-    """The owner's keys on the workspace, the operator with the agent CLI and
-    its tokens, and agent SSH on each agent-managed guest."""
+    """The workspace's tools and the owner's keys on it, the operator with
+    the agent CLI and its tokens, and agent SSH on each agent-managed guest."""
+    if planned(ctx, "workspace"):
+        # The run makes the root when there is none yet, so a preview does not.
+        root = {"workspace_browser_root": browser_root(ctx).read_text()}
+        run_playbook(ctx, "agents", "workspace.yml", "workspace", workspace_inputs(ctx) | root)
     workspace_keys(ctx)
     if not planned(ctx, "operator"):
         return
@@ -112,10 +123,14 @@ def stage_agents(ctx: Context) -> None:
 
 
 def foresee_agents(ctx: Context) -> list[Step]:
+    steps = []
+    if planned(ctx, "workspace"):
+        steps.append(step(ctx, "agents", "workspace.yml", "workspace", workspace_inputs(ctx), ("workspace_browser_root",)))
     if not planned(ctx, "operator") or not agent_credential(ctx):
-        return []
+        return steps
     key = ("agent_ssh_user_ca_key",)
     return [
+        *steps,
         step(ctx, "agents", "operator.yml", "operator", operator_inputs(ctx), OPERATOR_READ),
         *(step(ctx, "agents", "agent-ssh.yml", name, {}, key) for name in agent_guests(ctx)),
     ]

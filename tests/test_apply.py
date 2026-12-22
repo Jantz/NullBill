@@ -1580,8 +1580,13 @@ def test_a_bake_that_stopped_partway_starts_again_from_a_fresh_vm(ctx):
 def test_agents_stage_waits_for_a_credential(ctx):
     c = ctx("small")
     apply.stage_agents(c)
-    assert not [call for call in c.reach.calls if call[0] == "playbook"]
+    ((_, playbook, hosts, workspace),) = [call for call in c.reach.calls if call[0] == "playbook"]
     assert any("paste one on the page" in line for line in c.log)
+    # The workspace is set up without one: its way out, and Forgejo's certificate trusted.
+    assert (playbook, list(hosts)) == ("workspace.yml", ["workspace"])
+    assert workspace["workspace_proxy_url"] == "http://10.42.2.10:3128"
+    assert workspace["workspace_no_proxy"] == ".nullbill.internal,10.42.0.0/16,localhost,127.0.0.1"
+    assert workspace["workspace_browser_root"].startswith("-----BEGIN CERTIFICATE-----")
 
 
 @pytest.mark.parametrize("stored", ["anthropic_api_key", "claude_oauth_token"])
@@ -1590,8 +1595,12 @@ def test_agents_stage_signs_in_the_operator_and_opens_agent_guests(ctx, stored):
     c.secrets.set(stored, "sk-ant-credential")
     apply.stage_agents(c)
     playbooks = [call[1:] for call in c.reach.calls if call[0] == "playbook"]
-    assert [(p[0], next(iter(p[1]))) for p in playbooks] == [("operator.yml", "operator"), ("agent-ssh.yml", "workspace")]
-    operator = playbooks[0][2]
+    assert [(p[0], next(iter(p[1]))) for p in playbooks] == [
+        ("workspace.yml", "workspace"),
+        ("operator.yml", "operator"),
+        ("agent-ssh.yml", "workspace"),
+    ]
+    operator = playbooks[1][2]
     kinds = {"anthropic_api_key": "operator_anthropic_api_key", "claude_oauth_token": "operator_claude_oauth_token"}
     assert operator[kinds[stored]] == "sk-ant-credential" and not [
         v for k, v in operator.items() if k in kinds.values() and k != kinds[stored] and v
@@ -1600,7 +1609,7 @@ def test_agents_stage_signs_in_the_operator_and_opens_agent_guests(ctx, stored):
     assert operator["operator_pve_token"] == "secret-token"
     assert operator["operator_step_password"] == "agent-password"
     assert operator["operator_ca_url"] == "https://step-ca.nullbill.internal"
-    assert playbooks[1][2] == {"agent_ssh_user_ca_key": "ecdsa-sha2-nistp256 AAAAuserca"}
+    assert playbooks[2][2] == {"agent_ssh_user_ca_key": "ecdsa-sha2-nistp256 AAAAuserca"}
     # verify through the page: a token whose hash only the page keeps, and the page's key to pin.
     token = c.secrets.data["agent_page_token"]
     assert operator["operator_page_token"] == token and operator["operator_page_url"] == "https://10.42.1.2:8443/"
