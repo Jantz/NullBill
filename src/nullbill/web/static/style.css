@@ -759,8 +759,6 @@ ul.notes[hidden] { display: none; }
 .group > legend .count { margin-left: 6px; color: var(--text-3); font-weight: 400; font-size: 12px; }
 .opts-more { margin-top: 6px; }
 .opts .opt:not([hidden]):not(:has(~ .opt:not([hidden]))) { border-bottom: 0; }
-.linkish { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-.linkish:hover { color: var(--text); }
 .own-tools { display: grid; gap: 8px; margin-top: 8px; max-width: 88ch; }
 .own-path { color: var(--text-3); font-size: 12px; margin: 4px 0 0; }
 pre.own-script { margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-sub); font-size: 12px; line-height: 1.5; white-space: pre; }
