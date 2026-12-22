@@ -11,7 +11,7 @@ import yaml
 from jsonschema import Draft202012Validator, ValidationError
 from jsonschema.exceptions import best_match
 
-from nullbill import localpins
+from nullbill import localpins, mods
 from nullbill.errors import NullBillError
 
 # The NULLBILL_HOME whose local pins (localpins.py) the catalog takes: set by
@@ -236,8 +236,11 @@ def build_model(config: dict) -> dict:
     _check("model", catalog, "catalog.yaml")
     model = merge(catalog, config)
     _more_games(model, catalog, config)
+    held = mods.hold(model, config, LOCAL_HOME)
     _power_defaults(model)
     _check("model", model, "catalog.yaml + config.yaml")
+    for name, waits in held.items():
+        model["games"][name]["held"] = waits
     _own_vm_ssh(model)
     _agent_ssh(model)
     _node_exporter(model)

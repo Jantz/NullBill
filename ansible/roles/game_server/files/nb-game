@@ -7,6 +7,7 @@ its own systemd units and the owner on its console.
     nb-game wait [SECONDS]    until the server answers (default 300)
     nb-game console TEXT...   type a line on the server's console
     nb-game stop PID          ask the server to save and exit, and wait for it
+    nb-game warn SECONDS      tell whoever plays of a restart, and wait that long; nobody there, no wait
     nb-game admins            the players who are admins, one name a line
     nb-game busy              why this guest is in use, or nothing when it is not
     nb-game metrics           write node_exporter's textfile metrics
@@ -240,6 +241,24 @@ def stop(game: dict, pid: int) -> None:
     deadline = time.monotonic() + game.get("stop_seconds", 60)
     while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
         time.sleep(0.5)
+
+
+def warn(game: dict, seconds: int) -> str:
+    """Before a restart nobody in the game asked for: say it in the game's
+    chat and give the players that long. Over sooner once they have left."""
+    count = players(game)
+    if not count:
+        return ""
+    console(game, game.get("say", "say ") + f"This server restarts in {seconds} seconds.")
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+        try:
+            if not players(game):
+                break
+        except NotAnswering:
+            break
+    return f"told {count} {'player' if count == 1 else 'players'}"
 
 
 def admins(game: dict) -> list[str]:
@@ -1189,7 +1208,22 @@ def report(game: dict) -> dict:
 
 
 def main(argv: list[str]) -> int:
-    commands = ("status", "players", "wait", "console", "stop", "admins", "busy", "metrics", "report", "mods", "service", "world", "pack")
+    commands = (
+        "status",
+        "players",
+        "wait",
+        "console",
+        "stop",
+        "warn",
+        "admins",
+        "busy",
+        "metrics",
+        "report",
+        "mods",
+        "service",
+        "world",
+        "pack",
+    )
     if len(argv) < 2 or argv[1] not in commands:
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
@@ -1225,6 +1259,10 @@ def main(argv: list[str]) -> int:
             console(game, " ".join(args))
         elif command == "stop":
             stop(game, int(args[0]))
+        elif command == "warn":
+            told = warn(game, int(args[0]))
+            if told:
+                print(told)
         elif command == "admins":
             print("\n".join(admins(game)))
         elif command == "busy":

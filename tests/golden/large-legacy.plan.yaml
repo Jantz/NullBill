@@ -263,9 +263,9 @@ inference:
   # Chosen for 2 inference GPU(s) by the catalog engine table.
   engine: llama.cpp
   # The largest of the catalog's models that fits the 98280 MiB of VRAM inference has.
-  model: qwen3.6-27b
+  model: qwen3.8-27b
   # The model file; verify expects most of it in VRAM.
-  model_mib: 16038
+  model_mib: 15797
   # Host-shared GPUs that budget VRAM to inference.
   gpus:
     - '0000:17:00.0'

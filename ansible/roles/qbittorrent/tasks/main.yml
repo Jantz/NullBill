@@ -86,21 +86,6 @@
   environment:
     PATH: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-- name: Releases built before this one
-  ansible.builtin.find:
-    paths: /opt/qbittorrent
-    file_type: directory
-    excludes: "{{ qbittorrent_version }}"
-  register: qbittorrent_old
-
-- name: Releases built before this one go
-  ansible.builtin.file:
-    path: "{{ item.path }}"
-    state: absent
-  loop: "{{ qbittorrent_old.files }}"
-  loop_control:
-    label: "{{ item.path }}"
-
 # A guest set up before NullBill built qBittorrent itself has Debian's.
 - name: Debian's own qBittorrent goes
   ansible.builtin.apt:
@@ -312,3 +297,16 @@
     daemon_reload: true
   loop: [qbittorrent, nb-torrents.timer]
   when: qbittorrent_manage_services | bool
+
+# Last, once the client runs from the new release: until then its unit
+# names the one before, which a restart of the guest still needs.
+- name: The client runs from this release
+  ansible.builtin.meta: flush_handlers
+
+- name: Releases built before this one go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/qbittorrent
+    downloads_prune_keep: ["{{ qbittorrent_version }}"]

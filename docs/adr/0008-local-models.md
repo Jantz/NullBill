@@ -70,7 +70,13 @@ files pinned to a Hugging Face commit and by SHA-256, each with the VRAM it
 is given. plan picks the largest that fits the inference budget;
 `inference.model` pins another. For 12 GiB that was Qwen3.5-9B at Q4_K_M;
 since 2026-11-09 it is Bonsai 2 27B (Prism ML's ternary Qwen3.8-27B in
-llama.cpp's own Q2_0, Apache-2.0), a 27B model in the room a 9B one took.
+llama.cpp's own Q2_0, Apache-2.0), a 27B model in the room a 9B one took,
+and since 2026-12-22 Bonsai 2.5 27B, the same weights' format trained on for
+tools and code. (24 GiB: Qwen3.8-27B in place of Qwen3.6-27B.) A model
+another took over from stays in the list for an owner who pinned it.
+Bonsai 2.5's draft head, which makes answers 1.5 to 1.8 times as fast on
+CUDA, is not used: it needs Prism ML's fork of llama.cpp, and nobody has
+measured it on Vulkan.
 Each entry also carries its model card's sampling, reasoning and cache
 settings, which become llama-server's defaults: run with llama.cpp's
 generic sampling and without the thinking Qwen's card assumes, Qwen3.5-9B

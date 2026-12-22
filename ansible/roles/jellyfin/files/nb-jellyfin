@@ -13,7 +13,8 @@ its API on 127.0.0.1, as apply's media stage runs them.
                                    only then let Jellyfin listen on every address
                                    again (a restart)
   nb-jellyfin encoding none        transcode on the CPU
-  nb-jellyfin encoding qsv DEVICE  transcode with Intel Quick Sync on DEVICE
+  nb-jellyfin encoding qsv DEVICE  transcode with Intel Quick Sync on DEVICE,
+                                   decoding what its driver says it decodes
   nb-jellyfin library NAME PATH    add a library NAME of PATH, once: never when a
                                    library holds PATH already, or after the
                                    owner removed the one made here (ADDED_DIR)
@@ -65,9 +66,23 @@ APP = "NullBill"
 CLIENT = 'MediaBrowser Client="nullbill", Device="apply", DeviceId="nullbill-apply", Version="1"'
 # Jellyfin answers in camelCase unless asked for the names its API documents.
 ACCEPT = 'application/json; profile="PascalCase"'
-# What Quick Sync decodes on Intel graphics from the 7th generation on
-# (https://jellyfin.org/docs/general/post-install/transcoding/hardware-acceleration/intel).
-QSV_DECODE = ["h264", "hevc", "mpeg2video", "vc1", "vp8", "vp9"]
+# Jellyfin's names of the codecs graphics may decode, by the start of the
+# profiles the driver names for each (VA-API's).
+VAINFO = "/usr/lib/jellyfin-ffmpeg/vainfo"
+DECODES = {
+    "av1": "VAProfileAV1",
+    "h264": "VAProfileH264",
+    "hevc": "VAProfileHEVC",
+    "mpeg2video": "VAProfileMPEG2",
+    "vc1": "VAProfileVC1",
+    "vp8": "VAProfileVP8",
+    "vp9": "VAProfileVP9",
+}
+HEVC_10 = "VAProfileHEVCMain10"
+VP9_10 = "VAProfileVP9Profile2"
+# Where the driver does not answer: what every Intel generation from the
+# 7th on decodes.
+SURE = ("VAProfileH264High", "VAProfileHEVCMain", HEVC_10, "VAProfileMPEG2Main", "VAProfileVP9Profile0", VP9_10)
 # Never through a proxy: this is Jellyfin on the same guest.
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # Jellyfin's settings (JELLYFIN_CONFIG_DIR in /etc/default/jellyfin).
@@ -265,6 +280,20 @@ def setup(user: str) -> None:
     print("changed" if changed else "same")
 
 
+def decoded(device: str) -> set[str]:
+    """The profiles the graphics decode, as their driver says: a codec
+    Jellyfin counts on and they lack does not play at all, and one it does
+    not know of (AV1, from the 11th generation on) keeps the processor busy."""
+    command = ["runuser", "-u", "jellyfin", "--", VAINFO, "--display", "drm", "--device", device]
+    try:
+        said = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        said = ""
+    lines = (line.split(":") for line in said.splitlines())
+    found = {part[0].strip() for part in lines if len(part) == 2 and part[1].strip() == "VAEntrypointVLD"}
+    return found or set(SURE)
+
+
 def encoding(kind: str, device: str | None) -> None:
     if kind == "qsv" and not device:
         die("encoding qsv needs the render node")
@@ -276,12 +305,13 @@ def encoding(kind: str, device: str | None) -> None:
     config = call("GET", "/System/Configuration/encoding", token=key)
     want: dict = {"HardwareAccelerationType": kind}
     if kind == "qsv":
+        can = decoded(device)
         want |= {
             "VaapiDevice": device,
             "QsvDevice": "",
-            "HardwareDecodingCodecs": QSV_DECODE,
-            "EnableDecodingColorDepth10Hevc": True,
-            "EnableDecodingColorDepth10Vp9": True,
+            "HardwareDecodingCodecs": [codec for codec, profile in DECODES.items() if any(p.startswith(profile) for p in can)],
+            "EnableDecodingColorDepth10Hevc": HEVC_10 in can,
+            "EnableDecodingColorDepth10Vp9": VP9_10 in can,
             "EnableHardwareEncoding": True,
         }
     if all(config.get(k) == v for k, v in want.items()):

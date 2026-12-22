@@ -963,8 +963,8 @@ class App:
         """build_model of a config, or of the saved one. Checked against the
         schema once for each config, which is most of what it costs."""
         config = (self.config() or {}) if config is None else config
-        local = self.home / localpins.FILE
-        key = (repr(config), local.read_text() if local.exists() else None)
+        read = [self.home / name for name in (localpins.FILE, mods.KEPT)]
+        key = (repr(config), *(file.read_text() if file.exists() else None for file in read))
         return self.memo.get("model", key, lambda: build_model(config))
 
     def choices(self) -> dict:
@@ -1941,7 +1941,11 @@ class App:
             return {"ok": True, "hits": mods.search(self.modrinth, model, name, body.get("query"))}
         have = {mod["project"]: mod for mod in model["games"][name].get("mods") or []}
         if action in ("check", "update"):
-            found = mods.newer(self.modrinth, model, name)
+            # A server that its list keeps on an earlier Minecraft moves
+            # when all of the list has a version for the newest.
+            moved, late = mods.ahead(self.modrinth, model, name)
+            found = moved or mods.newer(self.modrinth, model, name)
+            to = model["games"][name]["held"]["version"] if moved else None
             updates = [
                 {
                     "project": e["project"],
@@ -1952,11 +1956,11 @@ class App:
                 for e in found
             ]
             if action == "check" or not found:
-                return {"ok": True, "updates": updates, "view": self.mods_view(name)}
-            costs = mods.asks(model, name, found)
+                return {"ok": True, "updates": updates, "minecraft": to, "late": late, "view": self.mods_view(name)}
+            costs = (mods.moves(model, name) if moved else []) + mods.asks(model, name, found)
             if costs and body.get("yes") is not True:
                 new_ones = [e["title"] for e in found if e.get("players_only") and e["project"] not in have]
-                return {"ok": False, "costs": costs, "title": title, "adding": new_ones}
+                return {"ok": False, "costs": costs, "title": title, "adding": new_ones, "minecraft": to}
             new, out = mods.put(config, model, name, found), {"updated": updates}
         elif action == "server":
             new, gone = mods.set_server(config, model, name, body.get("server"))

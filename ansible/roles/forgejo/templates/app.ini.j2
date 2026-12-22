@@ -56,6 +56,8 @@ LEVEL = Info
 
 [actions]
 ENABLED = true
+; Forgejo's own default is 3h; a longer job was ended there.
+ENDLESS_TASK_TIMEOUT = {{ forgejo_job_timeout }}
 
 [mailer]
 ENABLED = false

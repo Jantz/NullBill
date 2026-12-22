@@ -56,9 +56,12 @@ node inside the container and transcoding speed.
 - Transcoding on the integrated Intel graphics when the probe finds them,
   through their render node (by its `by-path` name, since `renderD`
   numbers follow probe order), with Quick Sync; on the CPU otherwise or when
-  `media.transcode: cpu` is pinned. The RTX 4070 stays with local models:
-  NVENC would need the card's device nodes in a second container and VRAM
-  from the inference budget.
+  `media.transcode: cpu` is pinned. Which codecs Jellyfin decodes there is
+  what the graphics' own driver names (`vainfo`; since 2026-12-22, a fixed
+  list before): AV1 from the 11th generation on, VC-1 and VP8 only where
+  they still do. The RTX 4070 stays with local models: NVENC would need the
+  card's device nodes in a second container and VRAM from the inference
+  budget.
 - Its settings and watch history are backed up nightly with the container;
   bind mounts never are.
 

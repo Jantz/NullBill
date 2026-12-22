@@ -3795,8 +3795,10 @@ function modsAct(button, feedback, name, body, busy, done) {
   return press(button, feedback, busy, async () => {
     let answer = await api("/api/game/mods", {name, ...body});
     if (!answer.ok && answer.costs) {
-      // A mod Modrinth marks as made for players' games: the owner's call.
-      const ok = await confirmDialog({title: `Add ${andList(answer.adding)} to ${answer.title}?`, text: "Before you add:", points: answer.costs, yes: "Add anyway"});
+      // A move to another Minecraft, or a mod Modrinth marks as made for players' games: the owner's call.
+      const ok = await confirmDialog(answer.minecraft
+        ? {title: `Move ${answer.title} to ${answer.minecraft}?`, text: "Before you move it:", points: answer.costs, yes: "Move it"}
+        : {title: `Add ${andList(answer.adding)} to ${answer.title}?`, text: "Before you add:", points: answer.costs, yes: "Add anyway"});
       if (!ok) return "";
       answer = await api("/api/game/mods", {name, ...body, yes: true});
     }
@@ -3836,9 +3838,14 @@ function paintModsRoom(room, v) {
     const forms = make("div", {className: "game-forms mods-forms"});
     add.addEventListener("click", () => forms.replaceChildren(modSearchForm(room, forms)));
     check.addEventListener("click", () => modsAct(check, said, v.name, {action: "check"}, "Asking Modrinth…", (answer) => {
-      if (!answer.updates.length) return "Everything is the newest for this Minecraft.";
-      forms.replaceChildren(modUpdatesForm(room, forms, answer.updates));
-      return "";
+      const now = answer.view.minecraft;
+      const late = answer.late.length ? `${andList(answer.late)} ${answer.late.length === 1 ? "has" : "have"} no version for the newest Minecraft yet.` : "";
+      if (!answer.updates.length) {
+        forms.replaceChildren();
+        return `Everything is the newest for Minecraft ${now}. ${late}`.trim();
+      }
+      forms.replaceChildren(modUpdatesForm(room, forms, answer));
+      return late;
     }));
     const apply = make("button", {type: "button", className: "btn small primary"}, "Apply to the server");
     const pending = make("div", {className: "mods-pending", hidden: true}, make("span", {className: "mods-pending-text"}), apply);
@@ -3851,6 +3858,7 @@ function paintModsRoom(room, v) {
     room.replaceChildren(
       make("h3", {className: "mods-title"}),
       make("div", {className: "mods-head"}, kinds, make("span", {className: "hint mods-what"})),
+      make("p", {className: "hint mods-held", hidden: true}),
       said,
       make("ul", {className: "world-list mods-list"}),
       make("div", {className: "row game-buttons mods-buttons"}, add, check),
@@ -3862,6 +3870,9 @@ function paintModsRoom(room, v) {
   for (const b of room.querySelectorAll(".mods-kinds button")) b.setAttribute("aria-pressed", b.dataset.kind === v.server ? "true" : "false");
   const chosen = v.servers.find((k) => k.id === v.server);
   room.querySelector(".mods-what").textContent = `${chosen.what}${v.release ? ` Minecraft ${v.minecraft}, ${v.release}.` : ""}`;
+  const held = room.querySelector(".mods-held");
+  held.hidden = !v.held;
+  held.textContent = v.held;
   const said = room.querySelector(".mods-said");
   const list = room.querySelector(".mods-list");
   list.hidden = v.server === "vanilla";
@@ -3933,7 +3944,7 @@ function modSearchForm(room, forms) {
   return form;
 }
 
-function modUpdatesForm(room, forms, updates) {
+function modUpdatesForm(room, forms, {updates, minecraft}) {
   const v = modsViews.get(room.dataset.mods);
   const go = make("button", {type: "button", className: "btn small primary"}, updates.length === 1 ? "Take it" : `Take all ${updates.length}`);
   const cancel = make("button", {type: "button", className: "btn small ghost"}, "Not now");
@@ -3941,14 +3952,16 @@ function modUpdatesForm(room, forms, updates) {
   said.setAttribute("role", "status");
   const rows = updates.map((u) => make("li", {}, make("div", {className: "world-name"},
     make("span", {className: "name", textContent: u.title}),
-    make("span", {className: "sub", textContent: u.from ? `${u.from} to ${u.to}` : `${u.to}, which another needs now`}))));
+    make("span", {className: "sub", textContent: !u.from ? `${u.to}, which another needs now` : u.from === u.to ? `${u.to}, the same file` : `${u.from} to ${u.to}`}))));
   cancel.addEventListener("click", () => forms.replaceChildren());
   go.addEventListener("click", () => modsAct(go, said, v.name, {action: "update"}, "Saving…", () => {
     forms.replaceChildren();
     say(room.querySelector(".mods-said"), "ok", `The list has the newer ${updates.length === 1 ? "one" : "ones"}.`);
     return "";
   }));
-  return make("div", {className: "game-form"}, make("p", {className: "help", textContent: "Newer on Modrinth for this server and Minecraft:"}),
+  return make("div", {className: "game-form"}, make("p", {className: "help", textContent: minecraft
+    ? `Every ${v.word} has a version for Minecraft ${minecraft} now. Taking them moves the server from ${v.minecraft} to ${minecraft}:`
+    : "Newer on Modrinth for this server and Minecraft:"}),
     make("ul", {className: "world-list"}, ...rows), make("div", {className: "row"}, go, cancel), said);
 }
 

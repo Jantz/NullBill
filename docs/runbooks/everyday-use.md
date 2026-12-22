@@ -258,11 +258,12 @@ keep it following GitHub.
 ## Workspace
 
 A Debian container for work and for the coding agent, with nothing secret
-on it. It reaches the internet only through the proxy, and only the names
-on its allow-list (Debian, PyPI, npm, GitHub and the others under
-`proxy.allow` in `catalog.yaml`). apt uses it already; for other tools run
-`export http_proxy=http://10.42.2.10:3128 https_proxy=http://10.42.2.10:3128`
-first. It takes SSH as `root` with keys only: paste your public key on the
+on it. git, a C and C++ compiler, Python with pip and venv, Node.js with
+npm, tmux, ripgrep and the like are there; add others with `apt`. It reaches
+the internet only through the proxy, and only the names on its allow-list
+(Debian, PyPI, npm, GitHub and the others under `proxy.allow` in
+`catalog.yaml`); programs find the proxy by themselves (`/etc/environment`).
+It takes SSH as `root` with keys only: paste your public key on the
 page under **Access**, **SSH keys** and press **Run setup**, then
 `ssh root@workspace.nullbill.internal` from your device. Setup keeps those
 keys between two `# nullbill:` lines in `/root/.ssh/authorized_keys`; keys

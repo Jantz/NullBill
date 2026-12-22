@@ -12,7 +12,7 @@
 {% if operator_proxy_url %}
     "HTTPS_PROXY": "{{ operator_proxy_url }}",
     "HTTP_PROXY": "{{ operator_proxy_url }}",
-    "NO_PROXY": "localhost,127.0.0.1,.nullbill.internal,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+    "NO_PROXY": "localhost,127.0.0.1,.{{ operator_domain }},10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
 {% endif %}
     "NULLBILL_HOME": "/etc/nullbill/agent",
     "DISABLE_AUTOUPDATER": "1",

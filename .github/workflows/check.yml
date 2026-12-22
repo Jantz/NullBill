@@ -58,7 +58,7 @@ jobs:
             roles: game_minecraft game_terraria game_factorio
           - name: roles (the rest)
             parts: roles
-            roles: updates console postgres jellyfin vpn router files step_ca egress_proxy agent_ssh
+            roles: updates console postgres jellyfin vpn router files step_ca egress_proxy agent_ssh workspace
     env:
       ROLES: ${{ matrix.roles }}
     steps:

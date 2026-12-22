@@ -149,3 +149,11 @@
   register: nvidia_host_smi
   changed_when: false
   failed_when: nvidia_host_version not in nvidia_host_smi.stdout
+
+- name: Earlier NVIDIA installers go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /var/cache/nullbill
+    downloads_prune_keep: ["NVIDIA-Linux-x86_64-{{ nvidia_host_version }}.run"]

@@ -23,10 +23,11 @@ from test_game_worlds import REPORT, GameHost
 from test_web import built, sign_in, wait
 
 from nullbill import games, mods
+from nullbill import model as model_module
 from nullbill.errors import NullBillError
 from nullbill.model import build_model
 from nullbill.plan import build_plan
-from nullbill.render import strip_notes
+from nullbill.render import render, strip_notes
 
 agent = test_chat.agent
 site = test_web.site
@@ -213,6 +214,110 @@ def test_a_newer_version_replaces_the_file_and_brings_what_it_newly_needs():
     gone = copy.deepcopy(old)
     gone["games"]["minecraft"]["mods"][0] |= {"project": "withdrawn", "id": "AAAAAAAA"}
     assert [e["project"] for e in mods.newer(modrinth, build_model(gone), "minecraft")] == ["fabric-api"]
+
+
+# A new Minecraft before every mod has a version for it.
+
+
+@pytest.fixture
+def newer_minecraft(monkeypatch):
+    """The catalog pins Minecraft 26.4, with a Paper and a Fabric for it."""
+    shipped = model_module._data
+
+    def data(name: str):
+        doc = shipped(name)
+        if name == "catalog.yaml":
+            game = doc["games"]["minecraft"]
+            game |= {"version": "26.4", "url": "https://piston-data.mojang.com/v1/objects/new/server.jar", "sha256": "1" * 64}
+            game["servers"]["paper"] |= {"version": "26.4", "build": 3}
+            game["servers"]["fabric"] |= {"version": "26.4", "loader": "0.21.0"}
+        return doc
+
+    return lambda: monkeypatch.setattr(model_module, "_data", data)
+
+
+def with_versions_for_26_4(*slugs: str):
+    """Modrinth as recorded, where the same files of these projects are now
+    marked as for 26.4 too."""
+    ids = {RECORDED[f"project/{slug}"]["id"] for slug in slugs}
+
+    def ask(path: str, params: dict | None = None) -> object:
+        if params and params.get("game_versions") == ["26.4"]:
+            found = modrinth(path, params | {"game_versions": ["26.3"]})
+            if path.split("/")[1] not in ids | set(slugs):
+                return []
+            return [version | {"game_versions": [*version["game_versions"], "26.4"]} for version in found]
+        return modrinth(path, params)
+
+    return ask
+
+
+def test_a_server_stays_on_the_minecraft_its_mods_are_for(facts, tmp_path, monkeypatch, newer_minecraft):
+    config = with_kind("fabric", "lithium", "chunky")
+    now = build_model(config)
+    assert "held" not in now["games"]["minecraft"] and mods.view(now, "minecraft")["held"] == ""
+    newer_minecraft()
+    # Before any run wrote down what a server runs: what the catalog pinned until then.
+    model = build_model(config)
+    game = model["games"]["minecraft"]
+    assert {key: game[key] for key in mods.OF_A_MINECRAFT} == {key: now["games"]["minecraft"][key] for key in mods.OF_A_MINECRAFT}
+    assert mods.view(model, "minecraft")["held"] == (
+        "Minecraft 26.4 is out. This server stays on 26.3, the one its mods are for. "
+        "Check for updates moves it once every mod has a version for 26.4."
+    )
+    some = copy.deepcopy(config)
+    some["games"]["minecraft"]["mods"][0]["game_versions"].append("26.4")
+    assert "stays on 26.3, the one Chunky and Fabric API are for." in mods.view(build_model(some), "minecraft")["held"]
+    text = render(build_plan(model, facts("large")), "")
+    plan = yaml.safe_load(text)
+    assert plan["games"]["minecraft"]["version"] == "26.3" and "# Minecraft 26.4 is out. This server stays on 26.3" in text
+    assert games.variables(plan, model, "minecraft") == games.variables(plan, now, "minecraft")
+    # A server without mods, and a further one, follow the catalog as before.
+    assert build_model(games_config())["games"]["minecraft"]["version"] == "26.4"
+    more = copy.deepcopy(config)
+    more["games"]["creative"] = {"game": "minecraft", "id": 70}
+    model = build_model(more)
+    assert (model["games"]["minecraft"]["version"], model["games"]["creative"]["version"]) == ("26.3", "26.4")
+    # The owner's own pin is the owner's.
+    pinned = copy.deepcopy(config)
+    pinned["games"]["minecraft"]["version"] = "26.4"
+    assert "held" not in build_model(pinned)["games"]["minecraft"]
+    # What setup wrote down counts, and a server never goes back before it.
+    monkeypatch.setattr(model_module, "LOCAL_HOME", tmp_path)
+    mods.remember(tmp_path, now, "minecraft")
+    mods.remember(tmp_path, now, "terraria")
+    assert list(json.loads((tmp_path / mods.KEPT).read_text())) == ["minecraft"]
+    assert build_model(config)["games"]["minecraft"]["version"] == "26.3"
+    mods.remember(tmp_path, build_model(games_config()), "minecraft")
+    with pytest.raises(NullBillError, match="Lithium .* is not for Minecraft 26.4"):
+        build_plan(build_model(config), facts("large"))
+    # A damaged record is no record.
+    (tmp_path / mods.KEPT).write_text("[1")
+    assert build_model(config)["games"]["minecraft"]["version"] == "26.3"
+
+
+def test_a_held_server_moves_once_every_mod_has_a_version_for_the_newest(newer_minecraft):
+    config = with_kind("fabric", "lithium", "chunky")
+    assert mods.ahead(modrinth, build_model(config), "minecraft") == ([], [])
+    newer_minecraft()
+    model = build_model(config)
+    # Nothing newer for the one it runs, and one of the three is late.
+    assert mods.ahead(with_versions_for_26_4("lithium", "fabric-api"), model, "minecraft") == ([], ["Chunky"])
+    assert mods.newer(with_versions_for_26_4("lithium", "fabric-api"), model, "minecraft") == []
+    # The same files, which their authors marked as fit for it since.
+    found, late = mods.ahead(with_versions_for_26_4("lithium", "chunky", "fabric-api"), model, "minecraft")
+    assert late == [] and [e["project"] for e in found] == ["lithium", "chunky", "fabric-api"] and found[2]["for_others"] is True
+    moved = build_model(mods.put(config, model, "minecraft", found))
+    assert moved["games"]["minecraft"]["version"] == "26.4" and "held" not in moved["games"]["minecraft"]
+    assert mods.problems(moved, "minecraft") == []
+
+    # Modrinth out of reach says nothing of any mod.
+    def away(path, params=None):
+        raise mods.NoAnswer("Modrinth did not answer (timed out)")
+
+    for look in (mods.ahead, mods.newer):
+        with pytest.raises(NullBillError, match="did not answer"):
+            look(away, model, "minecraft")
 
 
 def test_plan_refuses_what_the_server_would_not_start_with(facts):
@@ -492,6 +597,30 @@ def test_the_page_takes_newer_versions_only_when_asked(site):
     assert status == 400 and answer["error"] == "Modrinth did not answer (timed out)" and len(saved(app)["mods"]) == 5
 
 
+def test_the_page_moves_a_held_server_only_with_the_owners_yes(site, newer_minecraft):
+    app, client = site
+    mods_site(app, client)
+    post = lambda **body: client.call("/api/game/mods", {"name": "minecraft", **body})  # noqa: E731
+    post(action="server", server="fabric")
+    post(action="add", project="lithium")
+    newer_minecraft()
+    # The catalog changes with NullBill, which starts the page anew.
+    app.memo.found.clear()
+    app.modrinth = with_versions_for_26_4()
+    answer = post(action="check")[1]
+    assert (answer["updates"], answer["minecraft"], answer["late"]) == ([], None, ["Lithium"])
+    assert answer["view"]["minecraft"] == "26.3" and answer["view"]["held"].startswith("Minecraft 26.4 is out.")
+    app.modrinth = with_versions_for_26_4("lithium")
+    answer = post(action="check")[1]
+    assert [u["title"] for u in answer["updates"]] == ["Lithium"] and answer["minecraft"] == "26.4" and answer["late"] == []
+    answer = post(action="update")[1]
+    assert (answer["ok"], answer["minecraft"], answer["title"]) == (False, "26.4", "Minecraft")
+    assert answer["costs"][0].startswith("The server moves from Minecraft 26.3 to 26.4: everyone who plays needs that version")
+    assert "does not open in 26.3 again" in answer["costs"][1]
+    answer = post(action="update", yes=True)[1]
+    assert answer["ok"] and answer["view"]["minecraft"] == "26.4" and answer["view"]["held"] == ""
+
+
 # The agent.
 
 
@@ -530,7 +659,27 @@ def test_the_agent_reads_searches_and_changes_a_servers_mods_as_a_change(agent, 
     assert kinds(view, "ran")[-1]["title"] == "Add voxy to Minecraft"
     assert [m["project"] for m in config["now"]["games"]["minecraft"]["mods"]] == ["voxy", "fabric-api", "sodium"]
     said = result(call(client, "game_mods", name="minecraft", action="list"))
-    assert "players_only: true" in said
+    assert "players_only: true" in said and "held" not in said
+
+
+def test_the_agent_asks_before_a_held_server_moves(agent, monkeypatch, newer_minecraft):
+    app, client, _ = chosen(agent, "auto")
+    config = {"now": with_kind("fabric", "lithium")}
+    monkeypatch.setattr(app, "config", lambda: copy.deepcopy(config["now"]))
+    monkeypatch.setattr(app, "_save_config", lambda new: config.update(now=new))
+    monkeypatch.setattr(app, "plan", lambda: {})
+    newer_minecraft()
+    app.modrinth = with_versions_for_26_4()
+    assert "held: Minecraft 26.4 is out. This server stays on 26.3" in result(call(client, "game_mods", name="minecraft", action="list"))
+    said = result(call(client, "game_mods", name="minecraft", action="check"))
+    assert "updates: none" in said and "no_version_for_the_newest_minecraft_yet:\n- Lithium" in said
+    app.modrinth = with_versions_for_26_4("lithium")
+    assert "moves_the_server_to_minecraft: '26.4'" in result(call(client, "game_mods", name="minecraft", action="check"))
+    said = result(call(client, "game_mods", name="minecraft", action="update"))
+    assert "needs the owner's yes first: The server moves from Minecraft 26.3 to 26.4" in said and "yes=true" in said
+    view = call(client, "game_mods", name="minecraft", action="update", yes=True)
+    assert kinds(view, "ran")[-1]["title"] == "Update Minecraft's mods and move it to Minecraft 26.4"
+    assert build_model(config["now"])["games"]["minecraft"]["version"] == "26.4"
 
 
 def test_the_agent_asks_in_manual_mode_with_what_comes_along(agent, monkeypatch):

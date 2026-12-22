@@ -1,0 +1,43 @@
+# What the owner and a coding agent expect on a machine they work on, all
+# from Debian, whose security updates install by themselves (the updates
+# role). npm: how most agent CLIs are installed.
+workspace_packages:
+  - build-essential
+  - ca-certificates
+  - cmake
+  - curl
+  - fd-find
+  - file
+  - git
+  - git-lfs
+  - gnupg
+  - htop
+  - jq
+  - less
+  - man-db
+  - nano
+  - nodejs
+  - npm
+  - openssh-client
+  - pipx
+  - pkg-config
+  - python3
+  - python3-pip
+  - python3-venv
+  - ripgrep
+  - rsync
+  - shellcheck
+  - sqlite3
+  - tmux
+  - unzip
+  - vim
+  - xz-utils
+  - zip
+  - zstd
+# The build zone's egress proxy, the only way to the internet, and what is
+# reached without it: NullBill's names and its network. apply sets them.
+workspace_proxy_url: ""
+workspace_no_proxy: ""
+# The browser CA's root, PEM (src/nullbill/browserca.py): Forgejo's name
+# has its certificate. apply sets it; empty adds nothing.
+workspace_browser_root: ""

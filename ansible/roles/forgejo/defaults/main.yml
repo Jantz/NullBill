@@ -1,7 +1,7 @@
 # The binary from Forgejo's release, pinned by checksum. The checksum was
 # taken from a download whose detached signature verified against Forgejo's
-# release key EB114F5E6C0DC2BCDD183550A4B61A2DC5923710. v15 is the LTS
-# line (supported to 2027-07-15).
+# release key EB114F5E6C0DC2BCDD183550A4B61A2DC5923710. The newest stable
+# release, moved daily (docs/adr/0022-latest-stable.md).
 forgejo_version: 17.0.1
 forgejo_sha256: 51a8cdf4a1252e79f4b3855d7a7891af6c6635105420768c460e2f0690385d6f
 forgejo_url: "https://codeberg.org/forgejo/forgejo/releases/download/v{{ forgejo_version }}/forgejo-{{ forgejo_version }}-linux-amd64"
@@ -33,5 +33,11 @@ forgejo_db_password: ""
 # /etc/forgejo/admin-password (root only) and must be changed at first login.
 forgejo_admin_user: nullbill-admin
 forgejo_admin_email: admin@nullbill.internal
+
+# How long an Actions job may run before Forgejo ends it: a little less
+# than the dispatcher gives its clone (ci.MAX_JOB_S, 6 h), so a job that
+# runs too long fails in Forgejo, with its log, before its VM is stopped.
+# The runner image's own limit (ci_runner) comes first of the three.
+forgejo_job_timeout: 5h55m
 
 forgejo_manage_services: true

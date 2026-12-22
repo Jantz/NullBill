@@ -2643,7 +2643,7 @@ class Tools:
         title = model["games"][name]["title"]
         if action == "list":
             view = self.app.mods_view(name)
-            out = {k: view[k] for k in ("name", "title", "minecraft", "server", "release", "applied")}
+            out = {k: view[k] for k in ("name", "title", "minecraft", "held", "server", "release", "applied") if view[k] != ""}
             out["runs_on_the_server"] = {
                 True: "yes",
                 False: "not yet: setup's games stage installs it",
@@ -2660,7 +2660,12 @@ class Tools:
             found = self.app.mods_act(name, body, by="the agent")
             key = "hits" if action == "search" else "updates"
             rows = [{k: v for k, v in row.items() if k != "link" and v not in (None, False, "")} for row in found[key]]
-            return yaml.safe_dump({key: rows} if rows else {key: "none"}, sort_keys=False, width=200, allow_unicode=True)
+            more = {
+                "moves_the_server_to_minecraft": found.get("minecraft"),
+                "no_version_for_the_newest_minecraft_yet": found.get("late"),
+            }
+            out = {key: rows or "none"} | {k: v for k, v in more.items() if v}
+            return yaml.safe_dump(out, sort_keys=False, width=200, allow_unicode=True)
         kind = mods.server(model, name)
         then = "The server gets it with setup's games stage, which restarts it"
         if action == "server":
@@ -2694,17 +2699,20 @@ class Tools:
             lines = [f"{gone_title} leaves the list" for gone_title in gone]
             what = f"Remove {gone[0]} from {title}"
         else:
-            found = mods.newer(self.app.modrinth, model, name)
+            moved, _ = mods.ahead(self.app.modrinth, model, name)
+            found = moved or mods.newer(self.app.modrinth, model, name)
             if not found:
                 return f"every {mods.WORD.get(kind, 'mod')} of {title} is the newest for its Minecraft; nothing to update"
-            costs = mods.asks(model, name, found)
+            costs = (mods.moves(model, name) if moved else []) + mods.asks(model, name, found)
             if costs and not yes:
                 raise NullBillError(
                     f"the update brings what needs the owner's yes first: {' '.join(costs)} "
                     "Ask the owner (ask_owner), then send it with yes=true"
                 )
             lines = [*mods.describe(found), *costs]
-            what = f"Update {title}'s {mods.WORD.get(kind, 'mod')}s"
+            what = f"Update {title}'s {mods.WORD.get(kind, 'mod')}s" + (
+                f" and move it to Minecraft {model['games'][name]['held']['version']}" if moved else ""
+            )
         lines.append(then)
         verdict = gate.change("changes which server or which plugins or mods a Minecraft server runs, from its next setup run on")
         return self.gated({"act": "mods_act", "server": name, "body": body, "lines": lines}, verdict, why, what)

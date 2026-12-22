@@ -5,6 +5,32 @@ ci_runner_version: 13.2.1
 ci_runner_sha256: bb369fe1ecb50fdc983c0b1d993f19b0920df6e5864511892b3cdbf16d858b34
 ci_runner_url: "https://code.forgejo.org/forgejo/runner/releases/download/v{{ ci_runner_version }}/forgejo-runner-{{ ci_runner_version }}-linux-amd64"
 
+# What jobs find installed besides Node.js and git, which Actions
+# themselves need: a compiler, Python with venv and pip, and what scripts
+# usually call. Jobs run without root and cannot add packages themselves.
+ci_runner_packages:
+  - build-essential
+  - cmake
+  - file
+  - git-lfs
+  - gnupg
+  - jq
+  - openssh-client
+  - pkg-config
+  - python3
+  - python3-pip
+  - python3-venv
+  - rsync
+  - shellcheck
+  - unzip
+  - xz-utils
+  - zip
+  - zstd
+# How long a job may run (Forgejo Runner's own default is 3h): the least of
+# the runner's, Forgejo's (forgejo_job_timeout) and the dispatcher's limit,
+# so that the job's log says what ended it.
+ci_runner_job_timeout: 5h50m
+
 # Where a clone fetches its one-time registration at boot.
 ci_runner_dispatcher_url: https://runner-dispatcher.nullbill.internal:8443
 # step-ca's root, PEM: the clone verifies the dispatcher and Forgejo with it.

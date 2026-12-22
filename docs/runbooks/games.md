@@ -69,7 +69,8 @@ the server.
    (`server.properties` for Minecraft, the server's config file for
    Terraria, `server-settings.json` for Factorio).
 4. Press **Save and plan**, then **Run setup**. A changed setting restarts
-   that server, which saves first; players are disconnected for a moment.
+   that server, which saves first. Whoever plays reads in the game's chat
+   that it restarts in 30 seconds, and is disconnected for a moment.
 
 If a setting is refused, the line under the form says which and why;
 nothing is saved until every line is right.
@@ -286,8 +287,8 @@ does not have to exist yet.
    one. What it needs to run comes with it and is marked
    **Needed by** it.
 3. Press **Apply to the server**. This runs setup's part for game servers
-   and restarts the server with the list; anyone playing is disconnected
-   for a moment. Until then the row says **The server does not run this
+   and restarts the server with the list; anyone playing reads in the chat
+   that it restarts in 30 seconds, and is disconnected for a moment. Until then the row says **The server does not run this
    yet**.
 
 - **Remove** takes a plugin or mod off the list, and with it what was
@@ -295,6 +296,12 @@ does not have to exist yet.
   cannot be removed first.
 - **Check for updates** asks Modrinth for newer versions and shows them;
   nothing updates until you press **Take it**. Apply afterwards.
+- **When a new Minecraft comes out**, a server stays on the one it runs
+  until everything in its list has a version for the new one. The row says
+  so and names what it waits for. **Check for updates** offers the move
+  once it is possible and asks first: everyone who plays needs the new
+  version then, and the world does not go back. To move without waiting,
+  remove what it waits for and press **Check for updates** again.
 - Changing between Paper and Fabric, or back to Vanilla, empties the
   list after asking: a plugin is no mod. Things only a plugin or mod put
   into a world may be gone when it is opened without it.

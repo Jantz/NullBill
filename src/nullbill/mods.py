@@ -23,7 +23,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from importlib import resources
+from pathlib import Path
 
+import yaml
+
+from nullbill import pins
 from nullbill.errors import NullBillError
 
 API = "https://api.modrinth.com/v2/"
@@ -54,6 +59,16 @@ CHANNELS = ("release", "beta", "alpha")
 
 Fetch = Callable[[str, dict], object]
 
+# What a game server was last set up with, by its name, in $NULLBILL_HOME.
+KEPT = "minecraft-pins.json"
+# The pins that make one Minecraft: Mojang's file, the Java it needs, and
+# the Paper and the Fabric for it.
+OF_A_MINECRAFT = ("version", "url", "sha256", "java", "servers")
+
+
+class NoAnswer(NullBillError):
+    """Modrinth itself is out of reach, which says nothing of a project."""
+
 
 def fetch(path: str, params: dict | None = None) -> object:
     """One GET of Modrinth's API. NULLBILL_MODRINTH_API points it at a
@@ -67,9 +82,9 @@ def fetch(path: str, params: dict | None = None) -> object:
     except urllib.error.HTTPError as error:
         if error.code == 404:
             raise NullBillError("Modrinth has nothing of that name") from None
-        raise NullBillError(f"Modrinth answered {error.code}; try again in a moment") from None
+        raise NoAnswer(f"Modrinth answered {error.code}; try again in a moment") from None
     except (urllib.error.URLError, TimeoutError, ValueError) as error:
-        raise NullBillError(f"Modrinth did not answer ({str(getattr(error, 'reason', error))[:120]})") from None
+        raise NoAnswer(f"Modrinth did not answer ({str(getattr(error, 'reason', error))[:120]})") from None
 
 
 def takes(model: dict, name: str) -> bool:
@@ -101,6 +116,83 @@ def release(model: dict, name: str) -> str:
     if kind == "fabric":
         return f"loader {game['servers']['fabric']['loader']}"
     return ""
+
+
+# Which Minecraft a server with plugins or mods runs.
+
+
+def remember(home: Path, model: dict, name: str) -> None:
+    """Write down the Minecraft a server was just set up with, for `hold`:
+    the catalog knows only the newest one."""
+    if not takes(model, name):
+        return
+    kept = _remembered(home) | {name: {key: model["games"][name][key] for key in OF_A_MINECRAFT}}
+    tmp = home / f"{KEPT}.tmp"
+    tmp.write_text(json.dumps(kept, indent=1, sort_keys=True) + "\n")
+    tmp.replace(home / KEPT)
+
+
+def _remembered(home: Path | None) -> dict[str, dict]:
+    try:
+        found = json.loads((home / KEPT).read_text()) if home else {}
+    except (OSError, ValueError):
+        found = {}
+    if not isinstance(found, dict):
+        return {}
+    return {name: kept for name, kept in found.items() if isinstance(kept, dict) and set(kept) == set(OF_A_MINECRAFT)}
+
+
+def hold(model: dict, config: dict, home: Path | None) -> dict[str, dict]:
+    """Keep each server whose plugins or mods are not for the catalog's
+    Minecraft on the one it was set up with, as long as they are all for
+    that one: Fabric does not start with a mod for another Minecraft, and
+    one mod without a newer version must not stop setup for everything
+    else. Changes those servers' pins in the model and returns, for each,
+    the Minecraft it waits for and the titles that hold it back.
+
+    A server no run has written down yet can only have run what the catalog
+    pinned before servers were written down (data/minecraft-before.yaml).
+    Never a Minecraft older than the last one: its world would not open."""
+    chosen = config.get("games") or {}
+    kept, out = _remembered(home), {}
+    for name, game in model["games"].items():
+        listed = game.get("mods") or []
+        by_owner = any("version" in (chosen.get(entry) or {}) for entry in (name, "minecraft"))
+        late = [mod["title"] for mod in listed if game["version"] not in mod["game_versions"]]
+        if not late or by_owner:
+            continue
+        was = kept.get(name) or _before()
+        if pins.numbers(str(was["version"])) < pins.numbers(game["version"]) and all(was["version"] in m["game_versions"] for m in listed):
+            out[name] = {"version": game["version"], "by": late}
+            game.update(copy.deepcopy(was))
+    return out
+
+
+def _before() -> dict:
+    return yaml.safe_load(resources.files("nullbill.data").joinpath("minecraft-before.yaml").read_text())
+
+
+def held_note(model: dict, name: str) -> str:
+    """Why a server stays on an earlier Minecraft, or "" for one that
+    does not."""
+    game = model["games"][name]
+    held = game.get("held")
+    if not held:
+        return ""
+    by, word = held["by"], WORD[server(model, name)]
+    if len(by) == len(game["mods"]):
+        some = f"its {word}{'' if len(by) == 1 else 's'}"
+    else:
+        some = _and(by) if len(by) <= 3 else f"{len(by)} of its {word}s"
+    return (
+        f"Minecraft {held['version']} is out. This server stays on {game['version']}, "
+        f"the one {some} {'is' if len(by) == 1 else 'are'} for. "
+        f"Check for updates moves it once every {word} has a version for {held['version']}."
+    )
+
+
+def _and(titles: list[str]) -> str:
+    return " and ".join([", ".join(titles[:-1]), titles[-1]] if len(titles) > 1 else titles)
 
 
 def problems(model: dict, name: str) -> list[str]:
@@ -327,9 +419,8 @@ def asks(model: dict, name: str, entries: list[dict]) -> list[str]:
     if not new:
         return []
     kind, them = server(model, name), "it" if len(new) == 1 else "them"
-    titles = " and ".join([", ".join(new[:-1]), new[-1]] if len(new) > 1 else new)
     out = [
-        f"Modrinth marks {titles} as made for a player's own game, not for a server.",
+        f"Modrinth marks {_and(new)} as made for a player's own game, not for a server.",
         f"Add {them} only when another {WORD[kind]} on this server needs {them} there"
         + (", as VoxyServer needs Voxy." if kind == "fabric" else "."),
     ]
@@ -341,22 +432,59 @@ def asks(model: dict, name: str, entries: list[dict]) -> list[str]:
 def newer(ask: Fetch, model: dict, name: str) -> list[dict]:
     """Entries for every plugin or mod with another version now, and for
     what those need that the list lacks."""
+    return _look(ask, model, name)[0]
+
+
+def ahead(ask: Fetch, model: dict, name: str) -> tuple[list[dict], list[str]]:
+    """For a server that stays on an earlier Minecraft (`hold`): entries
+    that make its whole list one for the newest, or else the titles that
+    have no version for it. Both empty for a server that is not held."""
+    game = model["games"][name]
+    if not game.get("held"):
+        return [], []
+    there = {**model, "games": {**model["games"], name: {**game, "version": game["held"]["version"]}}}
+    found, late = _look(ask, there, name)
+    return ([], late) if late else (found, [])
+
+
+def _look(ask: Fetch, model: dict, name: str) -> tuple[list[dict], list[str]]:
+    """(entries that would change a server's list, the titles that have
+    nothing for its Minecraft)."""
     game = model["games"][name]
     out: list[dict] = []
+    late: list[str] = []
     for mod in game.get("mods") or []:
         if mod["id"] in {e["id"] for e in out}:
             continue
+        fits = game["version"] in mod["game_versions"]
         try:
             # By its id: a project may have been renamed since.
             found = resolve(ask, model, name, mod["id"], replace=True)
+        except NoAnswer:
+            raise
         except NullBillError:
             # Gone from Modrinth, or nothing for this Minecraft: it stays as it is.
+            if not fits:
+                late.append(mod["title"])
             continue
-        if found[0]["sha512"] == mod["sha512"]:
+        # The same file may have been marked as fit for this Minecraft since.
+        if found[0]["sha512"] == mod["sha512"] and fits:
             continue
         found[0] |= {key: mod[key] for key in ("for_others",) if key in mod}
         out += [e for e in found if e["id"] not in {o["id"] for o in out}]
-    return out
+    return out, late
+
+
+def moves(model: dict, name: str) -> list[str]:
+    """What the owner should know before a held server moves to the newest
+    Minecraft."""
+    game, to = model["games"][name], model["games"][name]["held"]["version"]
+    return [
+        f"The server moves from Minecraft {game['version']} to {to}: everyone who plays needs that version, "
+        "and the version for it of each mod that players need too.",
+        f"The world moves along and does not open in {game['version']} again. "
+        "Download it first (Worlds, Download) if you may want it as it is now.",
+    ]
 
 
 # config.yaml, written.
@@ -482,6 +610,7 @@ def view(model: dict, name: str) -> dict:
         "takes": True,
         "title": game["title"],
         "minecraft": game["version"],
+        "held": held_note(model, name),
         "server": kind,
         "release": release(model, name),
         "servers": [{"id": k, "label": LABEL[k], "what": WHAT[k]} for k in KINDS],

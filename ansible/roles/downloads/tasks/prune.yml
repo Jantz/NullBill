@@ -1,0 +1,23 @@
+# Remove what earlier versions left in one directory. Include with
+# tasks_from: prune and downloads_prune_dir and downloads_prune_keep (the
+# names in it that stay), once the new version runs (flush the handlers
+# first): the pins move by themselves, some of them daily, and each version
+# would otherwise stay on the guest's disk. A version some process still
+# runs from (an agent's session that is open) stays until the next run.
+- name: "Earlier versions in {{ downloads_prune_dir }} go"
+  ansible.builtin.shell: |
+    cd "$PRUNE_DIR" 2>/dev/null || exit 0
+    for entry in *; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      printf '%s\n' "$PRUNE_KEEP" | grep -qxF -- "$entry" && continue
+      cat /proc/[0-9]*/maps 2>/dev/null | grep -qF -- " $PRUNE_DIR/$entry" && continue
+      rm -rf -- "./$entry" || exit 1
+      echo "$entry"
+    done
+  args:
+    executable: /bin/sh
+  environment:
+    PRUNE_DIR: "{{ downloads_prune_dir }}"
+    PRUNE_KEEP: "{{ downloads_prune_keep | join('\n') }}"
+  register: downloads_pruned
+  changed_when: downloads_pruned.stdout | length > 0

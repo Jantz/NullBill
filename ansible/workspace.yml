@@ -1,0 +1,8 @@
+# The workspace container: the owner's shell and the coding agents', with
+# the tools both expect and a way out through the egress proxy. apply's
+# agents stage runs it.
+- name: Workspace
+  hosts: all
+  become: false
+  roles:
+    - workspace

@@ -117,7 +117,7 @@ def test_rules_that_cannot_work_are_refused_with_what_to_set(facts):
     assert "power.windows-ci.run: nothing to start or stop: windows-runner only makes clones" in found
     # Nothing inside Windows says whether it is in use.
     assert (
-        "power.windows-dev.stop: auto needs a way to see that Windows desktop is in use, and a VM shows none; "
+        "power.windows-dev.stop: auto would stop Windows desktop on a guess: Windows does not say whether someone is using it; "
         "set power.windows-dev.busy.cpu_pct, or stop: ask"
     ) in found
     with pytest.raises(NullBillError, match="power.inference.idle_minutes: 2 is less than the minimum of 5"):
