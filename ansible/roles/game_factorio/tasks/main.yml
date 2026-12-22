@@ -140,7 +140,7 @@
     mode: "0644"
     content: >-
       {{ {"name": "factorio", "title": "Factorio", "version": game_factorio_version, "port": game_factorio_port | int,
-      "console": "/run/factorio/console", "admins": "/var/lib/factorio/server-adminlist.json",
+      "console": "/run/factorio/console", "say": "", "admins": "/var/lib/factorio/server-adminlist.json",
       "players": {"how": "rcon", "port": game_factorio_rcon_port | int, "password_file": "/etc/factorio/rcon-password",
       "command": "/players online count", "pattern": "players [(]([0-9]+)[)]",
       "names": "/players online", "names_pattern": "^ +(.+) [(]online[)]$"}, "unit": "factorio", "log_skip": "New RCON connection",

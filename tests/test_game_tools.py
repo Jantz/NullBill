@@ -115,6 +115,21 @@ def test_terraria_players_are_the_established_connections_to_its_port(nb_game, m
         nb_game.players(game | {"port": 7778})
 
 
+def test_players_are_told_before_a_restart_and_an_empty_server_waits_for_nobody(nb_game, monkeypatch):
+    counts, typed, slept = [2, 2, 0], [], []
+    monkeypatch.setattr(nb_game, "players", lambda game: counts.pop(0))
+    monkeypatch.setattr(nb_game, "console", lambda game, text: typed.append(text))
+    monkeypatch.setattr(nb_game.time, "sleep", slept.append)
+    # Both leave after the second look, so the half minute ends early.
+    assert nb_game.warn({"title": "Terraria"}, 30) == "told 2 players"
+    assert typed == ["say This server restarts in 30 seconds."] and len(slept) == 2
+    counts[:] = [1, 0]
+    nb_game.warn({"title": "Factorio", "say": ""}, 30)
+    assert typed[-1] == "This server restarts in 30 seconds."
+    counts[:], typed[:] = [0], []
+    assert nb_game.warn({"title": "Terraria"}, 30) == "" and typed == []
+
+
 def rcon_server(password: str, answer: str, seen: list):
     def packet(ident: int, kind: int, body: str) -> bytes:
         data = struct.pack("<ii", ident, kind) + body.encode() + b"\x00\x00"

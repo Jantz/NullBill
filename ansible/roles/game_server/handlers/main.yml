@@ -1,0 +1,11 @@
+# Before a game's own handler restarts its server (this role comes first, so
+# its handler does too): whoever plays reads it in the game's chat and has
+# half a minute to get somewhere safe. An empty server restarts at once.
+- name: Players are told of the restart
+  listen: [Restart factorio, Restart minecraft, Restart terraria]
+  when: game_server_manage_services | bool
+  ansible.builtin.command: nb-game warn 30
+  register: game_server_warned
+  changed_when: game_server_warned.stdout | length > 0
+  # A server that is not running yet, or does not answer, has nobody to tell.
+  failed_when: false

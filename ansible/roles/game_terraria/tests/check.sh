@@ -65,10 +65,14 @@ sleep 2
 [ "$(/etc/nullbill/busy.d/game)" = "1 player in Terraria" ] || fail "the guest is in use while a player is connected"
 nb-game metrics
 grep -qx 'nb_game_players{game="terraria"} 1' /var/lib/prometheus/node-exporter/nullbill-game.prom || fail "nb_game_players 1"
+# What the roles run before they restart a server.
+[ "$(nb-game warn 1)" = "told 1 player" ] || fail "a player is told of a restart"
+game_says terraria '<Server> This server restarts in 1 seconds' 15 || fail "the players read it in the game's chat"
 wait "$player"
 sleep 1
 [ "$(nb-game players)" = 0 ] || fail "nobody connected once the player left"
 [ -z "$(/etc/nullbill/busy.d/game)" ] || fail "the guest is idle once the player left"
+[ -z "$(timeout 5 nb-game warn 60)" ] || fail "an empty server restarts without a wait"
 nb-game metrics
 grep -qx 'nb_game_up{game="terraria"} 1' /var/lib/prometheus/node-exporter/nullbill-game.prom || fail "nb_game_up 1"
 grep -qx 'nb_game_players{game="terraria"} 0' /var/lib/prometheus/node-exporter/nullbill-game.prom || fail "nb_game_players 0"
