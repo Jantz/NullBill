@@ -29,6 +29,17 @@ in_ct runuser -u nbagent -- /usr/local/bin/claude --version | grep -q "(Claude C
 [ "$(in_ct stat -c %a /var/lib/nullbill-agent)" = 700 ] || fail "the agent's home is private"
 in_ct nullbill status >/tmp/status.log || { cat /tmp/status.log; fail "nullbill status before the first setup run"; }
 grep -q "^ok   the host answers$" /tmp/status.log || { cat /tmp/status.log; fail "nullbill status reaches the host"; }
+# The nightly versions: a vendor's signature is checked with what this
+# container has, gpg and gpgv without gpg-agent.
+in_ct sh -c '! command -v gpg-agent' >/dev/null || fail "the check below needs a container without gpg-agent"
+in_ct /opt/nullbill/venv/bin/python3 -c '
+from pathlib import Path
+from nullbill import vendors
+at = Path("/opt/nullbill/tests/fixtures/signed")
+key, data = (at / "key.asc").read_bytes(), (at / "Release").read_bytes()
+assert vendors.verified(key, data, (at / "Release.asc").read_bytes())[0] == data
+assert vendors.verified(key, (at / "InRelease").read_bytes())[0] == data
+' || fail "a signed version can be checked"
 echo "ok   the page answers; the controller has its tools, a private home, and SSH to the host"
 
 # What apply adds when it closes the LAN: the host under its mgmt address.

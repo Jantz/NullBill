@@ -142,18 +142,27 @@ def plain(what: str, value: object, pattern: str = pins.VERSION) -> str:
     return value
 
 
+def _last_line(said: bytes) -> str:
+    lines = said.decode(errors="replace").strip().splitlines()
+    return lines[-1].strip()[:200] if lines else ""
+
+
 def verified(keys: bytes, data: bytes, signature: bytes | None = None) -> tuple[bytes, list[str]]:
     """What a valid signature by one of these keys covers, and the primary
     keys that made one: data with its detached signature, or clear-signed
     data alone (an apt InRelease)."""
     with tempfile.TemporaryDirectory() as home:
         ring = f"{home}/trusted.kbx"
-        subprocess.run(
-            ["gpg", "--homedir", home, "--batch", "--quiet", "--no-default-keyring", "--keyring", ring, "--import"],
+        # Public keys need no gpg-agent, which the controller does not have:
+        # without --no-autostart gpg reads the keys and then fails over it.
+        done = subprocess.run(
+            ["gpg", "--homedir", home, "--batch", "--quiet", "--no-autostart", "--no-default-keyring", "--keyring", ring, "--import"],
             input=keys,
-            check=True,
+            check=False,
             capture_output=True,
         )
+        if done.returncode != 0:
+            raise SystemExit(f"gpg could not read the pinned key: {_last_line(done.stderr) or f'exit {done.returncode}'}")
         (Path(home) / "data").write_bytes(data)
         files = [f"{home}/data"]
         if signature is not None:
@@ -168,7 +177,7 @@ def verified(keys: bytes, data: bytes, signature: bytes | None = None) -> tuple[
     # VALIDSIG ends with the primary key's fingerprint; a subkey signs.
     found = re.findall(rb"^\[GNUPG:\] VALIDSIG .* ([0-9A-F]{40})$", done.stdout, re.M)
     if done.returncode != 0 or not found:
-        raise SystemExit("no valid signature by the pinned key")
+        raise SystemExit(f"no valid signature by the pinned key: {_last_line(done.stderr) or f'gpgv ended with {done.returncode}'}")
     return (data if signature is not None else out), [f.decode() for f in found]
 
 
@@ -536,7 +545,7 @@ def offered(
         except Same:
             return
         except (Exception, SystemExit) as error:  # one vendor's bad day leaves the other pins moving
-            unread[name] = f"{type(error).__name__}: {error}"
+            unread[name] = str(error) if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
             return
         finally:
             PINNED.reset(pinned)

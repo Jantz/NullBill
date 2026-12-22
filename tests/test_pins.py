@@ -47,6 +47,27 @@ def tool():
     return module
 
 
+SIGNED = ROOT / "tests/fixtures/signed"
+
+
+def test_a_signature_is_checked_without_gpg_agent(tmp_path, monkeypatch):
+    """setup-controller installs gpg and gpgv alone. tools/install-check runs
+    this in the real container; here gpg-agent is only out of reach."""
+    key, release = (SIGNED / "key.asc").read_bytes(), (SIGNED / "Release").read_bytes()
+    detached, clear = (SIGNED / "Release.asc").read_bytes(), (SIGNED / "InRelease").read_bytes()
+    asked = []
+    real = subprocess.run
+    monkeypatch.setattr(vendors.subprocess, "run", lambda argv, **kw: asked.append(argv) or real(argv, **kw))
+    covered, by = vendors.verified(key, release, detached)
+    assert covered == release and len(by) == 1 and re.fullmatch("[0-9A-F]{40}", by[0])
+    assert vendors.verified(key, clear) == (release, by)
+    assert all("--no-autostart" in argv for argv in asked if argv[0] == "gpg")
+    with pytest.raises(SystemExit, match="no valid signature by the pinned key: .*BAD signature"):
+        vendors.verified(key, release + b"x", detached)
+    with pytest.raises(SystemExit, match="gpg could not read the pinned key: "):
+        vendors.verified(b"not a key", release, detached)
+
+
 def test_every_pin_is_read_from_the_file_that_holds_it_and_has_a_source():
     table = pins.table()
     now = pins.current(pins.checkout(ROOT))
@@ -163,7 +184,7 @@ def test_a_new_minecraft_waits_for_its_paper_and_fabric_and_then_for_the_owner(m
     unread, waits = {}, {}
     assert set(vendors.offered(three, False, unread, now, waits)) == {"paper"} and unread == {}
     assert asked == [("paper", newer), ("fabric", newer), ("paper", stays), ("fabric", stays)]
-    assert waits == {"minecraft": f"{newer} waits for paper (SystemExit: paper: nothing for Minecraft {newer} yet)"}
+    assert waits == {"minecraft": f"{newer} waits for paper (paper: nothing for Minecraft {newer} yet)"}
     # With both there all three move: Paper numbers its builds anew for each
     # Minecraft, and Fabric's loader may be the same one.
     monkeypatch.setitem(vendors.FOLLOW_MINECRAFT, "paper", follows("paper", {newer: 7}))
