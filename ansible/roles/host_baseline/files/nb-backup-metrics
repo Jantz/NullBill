@@ -37,6 +37,7 @@ STATE = STATE_DIR / "backups-seen.json"
 RESTORE = STATE_DIR / "restore-test.json"
 # PVE keeps the storage's token secret (.pw) and encryption key (.enc) here.
 PRIV = Path(os.environ.get("NB_PRIV_DIR", "/etc/pve/priv/storage"))
+PVE = Path(os.environ.get("NB_PVE_DIR", "/etc/pve"))
 RESTORE_FILE = "etc/hostname"
 RESTORE_MAX = 256
 RESTORE_TIMEOUT_S = 600
@@ -71,10 +72,24 @@ def job_guests() -> list[int] | None:
 
 
 def names() -> dict[int, str]:
-    try:
-        return {int(r["vmid"]): r.get("name", "") for r in pvesh("/cluster/resources", "--type", "vm") or []}
-    except Unavailable:
-        return {}
+    """Each guest's name from its own settings file. PVE's list of guests
+    has names only while pvestatd reports them: with that service ended, a
+    sound backup failed its restore test for want of the name to expect."""
+    found = {}
+    for kind, key in (("lxc", "hostname"), ("qemu-server", "name")):
+        for path in sorted((PVE / kind).glob("*.conf")):
+            if not path.stem.isdigit():
+                continue
+            try:
+                lines = path.read_text().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                if line.startswith("["):
+                    break  # a snapshot's settings, from when it was made
+                if line.startswith(f"{key}: "):
+                    found[int(path.stem)] = line.split(": ", 1)[1].strip()
+    return found
 
 
 def newest(entries: list[dict]) -> dict[int, int]:

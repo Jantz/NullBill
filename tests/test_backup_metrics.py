@@ -25,6 +25,14 @@ cat "$f"
 """
 
 
+# The guests' settings files. A snapshot's section keeps the name from when
+# it was made, and a note may look like a setting.
+GUESTS = {
+    "qemu-server/2010.conf": "#name%3A a note\nmemory: 512\nname: router\n\n[before]\nname: old-router\n",
+    "lxc/2017.conf": "arch: amd64\nhostname: forgejo\n\n[before]\nhostname: old-forgejo\n",
+}
+
+
 def sha12(text):
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
@@ -36,6 +44,10 @@ def run(tmp_path, answers):
         old.unlink()
     for path, value in answers.items():
         (fake / (path.replace("/", "_") + ".json")).write_text(json.dumps(value))
+    pve = tmp_path / "pve"
+    for path, text in GUESTS.items():
+        (pve / path).parent.mkdir(parents=True, exist_ok=True)
+        (pve / path).write_text(text)
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     (bindir / "pvesh").write_text(FAKE_PVESH)
@@ -45,6 +57,7 @@ def run(tmp_path, answers):
         "NB_FAKE": str(fake),
         "NB_TEXTFILE_DIR": str(tmp_path / "textfile"),
         "NB_STATE_DIR": str(tmp_path / "state"),
+        "NB_PVE_DIR": str(pve),
     }
     out = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, check=True).stdout
     prom = tmp_path / "textfile/nullbill-backups.prom"
@@ -57,7 +70,6 @@ def samples(text):
 
 JOB = {"id": backups.JOB, "vmid": "2010,2017", "storage": backups.STORAGE}
 CONTENT = f"/nodes/localhost/storage/{backups.STORAGE}/content"
-NAMES = [{"vmid": 2010, "name": "router"}, {"vmid": 2017, "name": "forgejo"}]
 
 
 def test_newest_encrypted_backup_per_guest(tmp_path):
@@ -68,7 +80,7 @@ def test_newest_encrypted_backup_per_guest(tmp_path):
         {"vmid": 2010, "ctime": 5000},
         {"vmid": 2099, "ctime": 4000, "encrypted": "aa:bb"},
     ]
-    out, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries, "/cluster/resources": NAMES})
+    out, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries})
     got = samples(text)
     assert got["nb_backup_status_ok"] == "1"
     assert got['nb_backup_last_success_timestamp_seconds{vmid="2010",guest="router"}'] == "3000"
@@ -79,7 +91,7 @@ def test_newest_encrypted_backup_per_guest(tmp_path):
     since = int(got['nb_backup_last_success_timestamp_seconds{vmid="2017",guest="forgejo"}'])
     assert since > 1_700_000_000
     (tmp_path / "state/backups-seen.json").write_text(json.dumps({"2010": 1, "2017": 42}))
-    _, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries, "/cluster/resources": NAMES})
+    _, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries})
     assert samples(text)['nb_backup_last_success_timestamp_seconds{vmid="2017",guest="forgejo"}'] == "42"
 
 
@@ -89,7 +101,7 @@ def test_backups_pbs_found_damaged_are_counted(tmp_path):
         {"vmid": 2017, "ctime": 2000, "encrypted": "aa:bb", "verification": {"state": "ok"}},
         {"vmid": 2010, "ctime": 3000, "encrypted": "aa:bb"},
     ]
-    _, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries, "/cluster/resources": NAMES})
+    _, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries})
     got = samples(text)
     assert got['nb_backup_corrupt{vmid="2017",guest="forgejo"}'] == "1"
     assert got['nb_backup_corrupt{vmid="2010",guest="router"}'] == "0"
@@ -130,7 +142,7 @@ def restoring(tmp_path, monkeypatch, entries, **more):
     (bindir / "proxmox-backup-client").write_text(FAKE_CLIENT)
     (bindir / "proxmox-backup-client").chmod(0o755)
     monkeypatch.setenv("NB_PRIV_DIR", str(priv))
-    answers = {"/cluster/backup": [JOB], CONTENT: entries, "/cluster/resources": NAMES, f"/storage/{backups.STORAGE}": PBS, **more}
+    answers = {"/cluster/backup": [JOB], CONTENT: entries, f"/storage/{backups.STORAGE}": PBS, **more}
     out, text = run(tmp_path, answers)
     log = tmp_path / "fake/restores"
     return out, samples(text), log.read_text().splitlines() if log.exists() else []
@@ -201,7 +213,7 @@ def test_unreachable_storage_reports_status_and_no_ages(tmp_path):
 
 
 def test_no_job_writes_nothing_and_removes_an_old_file(tmp_path):
-    run(tmp_path, {"/cluster/backup": [JOB], CONTENT: [], "/cluster/resources": NAMES})
+    run(tmp_path, {"/cluster/backup": [JOB], CONTENT: []})
     out, text = run(tmp_path, {"/cluster/backup": [{"id": "someone-else"}]})
     assert text is None and out.strip() == "no nightly job"
 
