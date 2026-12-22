@@ -413,7 +413,7 @@ services:
     # The model lives in the GPU's VRAM (gpus.<pci>.consumers budgets it);
     # memory holds the server, the Vulkan driver's host buffers, the part
     # of the model llama.cpp keeps on the CPU, and the recurrent state it
-    # saves for each context checkpoint (150 MiB each for bonsai-2-27b).
+    # saves for each context checkpoint (150 MiB each for the Bonsai 27B models).
     # With llama.cpp's default of 32 checkpoints and its prompt cache, the
     # kernel killed llama-server mid-conversation; the inference role allows
     # 2 checkpoints and no prompt cache, which keeps it well inside this.
@@ -603,11 +603,33 @@ models:
     reasoning: "on"
     sampling: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repeat_penalty: 1.0}
   # Qwen3.8-27B in ternary weights (Prism ML), in llama.cpp's own Q2_0
-  # packing, which stock llama.cpp runs from b11556: a 27B model in 7.1 GiB,
-  # close to the full model in Prism ML's benchmarks, which is well ahead
-  # of Qwen3.5-9B in Qwen's. It thinks by default; its card advises medium
-  # effort, since the default thinks far longer and loops on some prompts.
-  # 64k of context in a q8_0 cache fits it in 10 GiB of a card.
+  # packing, which stock llama.cpp runs from b11556: a 27B model in 7.1 GiB.
+  # 2.5 is the release trained for tools and code, where 2 lost most
+  # against the full model (its card: 90% of the full model's score on
+  # agentic coding, up from 63%). It thinks by default; its card advises
+  # medium effort for shorter answers. 64k of context in a q8_0 cache fits
+  # it in 10 GiB of a card. The file with a draft head (-mtp) needs Prism
+  # ML's own llama.cpp to draft, and nobody has measured it on Vulkan.
+  bonsai-2.5-27b:
+    url: https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-Q2_0.gguf
+    sha256: 84496171ca79d4d33fb45612a2afd8303ec494baf916281023b7dc9cb3b3b9fa
+    size_mib: 7318
+    vram_mib: 10240
+    context: 65536
+    cache_type: q8_0
+    reasoning: auto
+    reasoning_effort: medium
+    sampling: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.0}
+  qwen3.8-27b:
+    url: https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q4_K_M.gguf
+    sha256: 1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529
+    size_mib: 15797
+    vram_mib: 20480
+    context: 32768
+    reasoning: "on"
+    sampling: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.0}
+  # The models these two took over from, for an owner who named one in
+  # config.yaml: with the same vram_mib, plan takes the later name.
   bonsai-2-27b:
     url: https://huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf/resolve/839bd57023c1558945afea70a74fa83c054f35f9/Ternary-Bonsai-2-27B-Q2_0.gguf
     sha256: 4f99aed01b8a877e153f9aa6569a4440fe17c59701cc0953e36d7f460549e70e

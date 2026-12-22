@@ -9,7 +9,7 @@ with one key. Why it is built this way: [ADR 0008](../adr/0008-local-models.md).
 |---|---|
 | Model gateway (LiteLLM) | `https://model-gateway.nullbill.internal:4000/v1` from the workspace, `https://10.42.4.21:4000/v1` from your devices (guest 2021) |
 | Model server (llama.cpp) | guest 2020, `10.42.4.20` port 8080, reached only by the gateway |
-| Model | the page's **Services** page, **Local AI model** card; for a 12 GB card, `bonsai-2-27b` |
+| Model | the page's **Services** page, **Local AI model** card; for a 12 GB card, `bonsai-2.5-27b` |
 | Key | the same card, **Show key** (or **Copy**) |
 
 ## 1. Turn it on
