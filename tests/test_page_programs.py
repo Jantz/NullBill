@@ -133,4 +133,7 @@ def test_the_alerts_page_asks_for_the_week(site):  # noqa: F811
     assert client.call("/api/alerts/fired")[1] == {"state": "no answer", "rows": []}
     # The page's list of programs comes with its version.
     rows = by_name(client.call("/api/state")[1]["version"]["programs"])
-    assert rows["grafana"]["version"] == localpins.checkout()["grafana"] and "jellyfin" not in rows
+    # A moved pin that is not committed yet, as the daily job tests it, waits
+    # for a setup run: what comes is the checkout's either way.
+    grafana = rows["grafana"]
+    assert (grafana["next"] or grafana["version"]) == localpins.checkout()["grafana"] and "jellyfin" not in rows
