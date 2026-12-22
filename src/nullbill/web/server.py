@@ -310,6 +310,9 @@ FORESEEN_FROM = (
 )
 # The runs that end with the checks, or are the checks.
 CHECKED = ("apply", "remove-guests", "verify", "night-check")
+# Whether each machine answers: not the certificate probes or monitoring's
+# own programs, which Prometheus counts as targets too.
+MACHINES = 'up{job=~"node|host"}'
 # Answers worth the gzip: text of more than a packet or so.
 GZIP_FROM = 1400
 GZIP_KINDS = ("text/", "application/json", "application/manifest+json", "image/svg+xml")
@@ -752,11 +755,13 @@ class App:
                     "severity": a["labels"].get("severity", ""),
                     "summary": a.get("annotations", {}).get("summary", ""),
                     "instance": a["labels"].get("instance", ""),
+                    # Something that happened, over or not: news, nothing to settle.
+                    "event": a["labels"].get("event") == "yes",
                 }
                 for a in self.fetch(api + "alerts")["data"]["alerts"]
                 if a.get("state") == "firing" and a["labels"].get("alertname") != "Watchdog"
             ]
-            up = [(r["metric"].get("instance", "?"), r["value"][1]) for r in query("up")]
+            up = [(r["metric"].get("instance", "?"), r["value"][1]) for r in query(MACHINES)]
             # Off on purpose is not down (nb-power's metrics, from the host).
             on_demand = bool(plan.get("power"))
             off = {r["metric"].get("guest", "?") for r in query('nb_power_guest_off{job="host"} == 1')} if on_demand else set()

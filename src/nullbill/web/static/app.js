@@ -2056,6 +2056,10 @@ function alertText(a) {
   return {what: (named ? what : sentence(what)).replace(/\.$/, ""), todo: todo.map(sentence).join(" ")};
 }
 
+// Urgent, to settle when it suits, or news of what happened.
+function alertKind(a) { return a.event ? "info" : a.severity === "page" ? "bad" : "warn"; }
+const ALERT_WORDS = {bad: "Urgent", warn: "When you can", info: "News"};
+
 // What is firing, from monitoring.
 function renderFiring() {
   const s = lastStatus;
@@ -2073,10 +2077,10 @@ function renderFiring() {
     const ask = signed ? make("button", {type: "button", className: "btn small", textContent: "Ask the agent"}) : null;
     if (ask) ask.addEventListener("click", () => askAgent(`The alert ${a.name} fires${a.summary ? `: ${a.summary.replace(/[.\s]+$/, "")}` : ""}. What does it mean, and what should I do?`));
     return make("tr", {},
-      make("td", {className: "hide-phone"}, status(a.severity === "page" ? "bad" : "warn", a.severity === "page" ? "Urgent" : "When you can")),
+      make("td", {className: "hide-phone"}, status(alertKind(a), ALERT_WORDS[alertKind(a)])),
       make("td", {}, make("div", {className: "name", textContent: alertText(a).what}),
         alertText(a).todo ? make("div", {className: "sub alert-todo", textContent: alertText(a).todo}) : null,
-        make("div", {className: "sub"}, make("span", {className: "only-phone-inline", textContent: a.severity === "page" ? "Urgent · " : "When you can · "}), make("code", {textContent: a.name}))),
+        make("div", {className: "sub"}, make("span", {className: "only-phone-inline", textContent: `${ALERT_WORDS[alertKind(a)]} · `}), make("code", {textContent: a.name}))),
       make("td", {className: "actions"}, ask));
   }));
 }
@@ -2098,9 +2102,9 @@ async function loadFired() {
   show("fired-empty", rows.length === 0);
   $("fired-empty").textContent = got.rows.length ? "Nothing else fired." : "Nothing fired.";
   $("fired-rows").replaceChildren(...rows.map((r) => make("tr", {},
-    make("td", {}, make("span", {className: "fired-name"}, make("span", {className: `dot ${r.severity === "page" ? "bad" : "warn"}`, ariaHidden: "true"}),
+    make("td", {}, make("span", {className: "fired-name"}, make("span", {className: `dot ${alertKind(r)}`, ariaHidden: "true"}),
       make("span", {}, make("span", {className: "name", textContent: alertTitle(r.name)}), r.instance ? make("span", {className: "meta", textContent: ` ${r.instance}`}) : null,
-        make("span", {className: "sr-only", textContent: r.severity === "page" ? ", urgent" : ""})))),
+        make("span", {className: "sr-only", textContent: `, ${ALERT_WORDS[alertKind(r)].toLowerCase()}`})))),
     make("td", {textContent: r.ended === null ? "Firing now" : clock(r.began)}),
     make("td", {className: "num", textContent: String(r.times)}),
     make("td", {className: "num", textContent: roughly(r.total_s)}))));
@@ -2858,8 +2862,8 @@ function paintStates() {
   const failed = !running && st.last_jobs.apply && st.last_jobs.apply.state === "failed" && !st.last_jobs.apply.stopped;
   setNav("activity", failed ? "!" : "", "bad", failed ? "the last setup run failed" : "");
   setCount($("tab-activity-badge"), failed ? "!" : "", "bad", failed ? "the last setup run failed" : "");
-  const firing = lastStatus && lastStatus.monitoring === "ok" ? lastStatus.alerts.length : 0;
-  const paging = firing && lastStatus.alerts.some((a) => a.severity === "page");
+  const firing = lastStatus && lastStatus.monitoring === "ok" ? lastStatus.alerts.filter((a) => !a.event).length : 0;
+  const paging = firing && lastStatus.alerts.some((a) => alertKind(a) === "bad");
   setNav("alerts", firing ? String(firing) : "", paging ? "bad" : "warn", firing ? `${firing} firing` : "");
   const moreCount = (firing ? 1 : 0) + (st.lan.state === "closing" ? 1 : 0);
   setCount($("tab-more-badge"), moreCount ? String(moreCount) : "", "warn", moreCount ? "something under More needs you" : "");
@@ -3326,7 +3330,7 @@ function attentionItems() {
     // An alert about backups or updates leads to the page that settles it.
     const where = (a) => (a.name.startsWith("Backup") ? link("Backups", "#backups")
       : UPDATE_ALERTS.has(a.name) ? link("Updates", "#updates") : link("Alerts", "#alerts"));
-    for (const a of s.alerts) add(a.severity === "page" ? "bad" : "warn", alertText(a).what, alertText(a).todo || "", [where(a)]);
+    for (const a of s.alerts) add(alertKind(a), alertText(a).what, alertText(a).todo || "", [where(a)]);
     // What an alert already tells of gets no second row.
     const firing = new Set(s.alerts.map((a) => a.name));
     if (s.down.length && !firing.has("TargetDown")) add("bad", `${s.down.length} system${s.down.length > 1 ? "s do" : " does"} not answer`, s.down.join(", "),
@@ -3405,7 +3409,7 @@ function overallNow(att) {
   if (s.monitoring !== "ok") return {kind: "", title: "Built", sub: "Monitoring is not part of the plan, so nothing here says how the systems are.", actions: [], rows: notes};
   const c = state.checks;
   const off = (s.off || []).length;
-  const sub = [`All ${s.targets} systems answer${off ? `, ${off} off until needed` : ""}`, "no alerts",
+  const sub = [`All ${s.targets} systems answer${off ? `, ${off} off until needed` : ""}`, s.alerts.length ? "" : "no alerts",
     c && !c.counts.FAIL && !c.counts.DEGRADED ? `checks passed ${ago(c.at)}` : ""].filter(Boolean).join(" · ");
   return {kind: "good", title: "All clear", sub, actions: [], rows: notes};
 }
@@ -3458,7 +3462,8 @@ function renderOverview() {
       const off = s.off || [];
       cell("Systems", `${s.targets - s.down.length} of ${s.targets} up`, s.down.length ? "bad" : "good",
         s.down.length ? `Down: ${s.down.join(", ")}` : off.length ? `Off until needed: ${off.join(", ")}` : "", "#services");
-      cell("Alerts", s.alerts.length ? `${s.alerts.length} firing` : "None firing", s.alerts.length ? (s.alerts.some((a) => a.severity === "page") ? "bad" : "warn") : "good", "", "#alerts");
+      cell("Alerts", s.alerts.length ? `${s.alerts.length} firing` : "None firing",
+        ["bad", "warn", "info"].find((kind) => s.alerts.some((a) => alertKind(a) === kind)) || "good", "", "#alerts");
       cell("Security updates", s.security_waiting.length ? `${s.security_waiting.length} waiting` : "Up to date", s.security_waiting.length ? "warn" : "good",
         s.security_waiting.length ? s.security_waiting.join(", ") : "Installed nightly", "#updates");
     } else {

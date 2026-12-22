@@ -1423,6 +1423,11 @@ def test_status_reads_prometheus_on_the_monitoring_guest(site):
                     "labels": {"alertname": "RebootRequired", "severity": "warn", "instance": "pve"},
                     "annotations": {"summary": "pve needs a reboot"},
                 },
+                {
+                    "state": "firing",
+                    "labels": {"alertname": "WayInRepaired", "severity": "warn", "event": "yes"},
+                    "annotations": {"summary": "it was repaired"},
+                },
                 {"state": "pending", "labels": {"alertname": "DiskAlmostFull", "severity": "page"}},
                 {
                     "state": "firing",
@@ -1433,7 +1438,10 @@ def test_status_reads_prometheus_on_the_monitoring_guest(site):
             return {"data": {"alerts": alerts}}
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
         results = {
-            "up": [{"metric": {"instance": "forgejo:9100"}, "value": [0, "0"]}, {"metric": {"instance": "pbs:9100"}, "value": [0, "1"]}],
+            web.MACHINES: [
+                {"metric": {"instance": "forgejo:9100"}, "value": [0, "0"]},
+                {"metric": {"instance": "pbs:9100"}, "value": [0, "1"]},
+            ],
             "node_reboot_required == 1": [{"metric": {"instance": "pve:9100"}, "value": [0, "1"]}],
         }
         return {"data": {"result": results.get(query, [])}}
@@ -1445,9 +1453,10 @@ def test_status_reads_prometheus_on_the_monitoring_guest(site):
     assert status == 200 and data == {
         "monitoring": "ok",
         "alerts": [
-            {"name": "TargetDown", "severity": "page", "summary": "forgejo is down", "instance": ""},
+            {"name": "TargetDown", "severity": "page", "summary": "forgejo is down", "instance": "", "event": False},
             # The machine it names, so the page keeps the name's spelling.
-            {"name": "RebootRequired", "severity": "warn", "summary": "pve needs a reboot", "instance": "pve"},
+            {"name": "RebootRequired", "severity": "warn", "summary": "pve needs a reboot", "instance": "pve", "event": False},
+            {"name": "WayInRepaired", "severity": "warn", "summary": "it was repaired", "instance": "", "event": True},
         ],
         "targets": 2,
         "down": ["forgejo:9100"],
@@ -2671,7 +2680,7 @@ def test_a_guest_that_is_off_on_demand_is_not_down_and_an_idle_one_asks(site):
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
         up = [{"metric": {"instance": n}, "value": [0, v]} for n, v in (("jellyfin", "0"), ("forgejo", "0"), ("workspace", "1"))]
         results = {
-            "up": up,
+            web.MACHINES: up,
             'nb_power_guest_off{job="host"} == 1': [{"metric": {"guest": "jellyfin", "group": "media"}, "value": [0, "1"]}],
             'nb_power_group_idle_seconds{job="host"} and on (group) (nb_power_group_asks{job="host"} == 1)': [
                 {"metric": {"group": "agents", "title": "Workspace"}, "value": [0, "7260"]}

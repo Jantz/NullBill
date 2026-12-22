@@ -59,8 +59,8 @@ TEXT = {
         "what": "A Debian container for your work and for coding agents, with no secrets on it.",
         "needs": [],
         "on": (
-            "Setup makes the container. It takes SSH keys only: add yours under Access, SSH keys, "
-            "and each setup run puts them on it. The Services page has the address, under Workspace."
+            "Setup makes the container, with git, Python, Node.js, a compiler and tmux in it. It takes SSH keys only: "
+            "add yours under Access, SSH keys, and each setup run puts them on it. The Services page has the address, under Workspace."
         ),
         "off": (
             "Deletes the workspace with everything in it: checked-out repositories, files and installed tools. "

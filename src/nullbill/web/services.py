@@ -256,7 +256,6 @@ def _entries(plan: dict, guests: dict, by_name: bool, forgejo_user: str | None, 
             }
         )
     if ip("workspace"):
-        proxy = ip("egress-proxy")
         out.append(
             {
                 "name": "workspace",
@@ -267,15 +266,9 @@ def _entries(plan: dict, guests: dict, by_name: bool, forgejo_user: str | None, 
                     add_key,
                     step("Connect from your device:", code=f"ssh root@{at('workspace')}"),
                     step(f"Without a key: {shell}", code=f"pct enter {vmid('workspace')}"),
-                    *(
-                        [
-                            step(
-                                "apt already goes through the server's internet proxy. For other tools, set it first:",
-                                code=f"export http_proxy=http://{proxy}:3128 https_proxy=http://{proxy}:3128",
-                            )
-                        ]
-                        if proxy
-                        else []
+                    step(
+                        "git, Python, Node.js, a compiler and tmux are there. The internet is open to them "
+                        "for Debian, PyPI, npm, GitHub and the like, through the server's proxy."
                     ),
                 ],
                 "watch": "workspace",
