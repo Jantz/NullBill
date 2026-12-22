@@ -14,6 +14,7 @@ shows it again.
 import copy
 import difflib
 import functools
+import gzip
 import hashlib
 import hmac
 import http.server
@@ -31,6 +32,7 @@ import socketserver
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -80,11 +82,12 @@ from nullbill.model import POWER_DEFAULTS, build_model, use_local_pins
 from nullbill.plan import build_plan, guest_storage, planned_services
 from nullbill.probe import ssh_run
 from nullbill.render import strip_notes
-from nullbill.secretfile import Codec, Secrets, Sops
+from nullbill.secretfile import Codec, Secrets
 from nullbill.tailnet import TAG, render_tailnet
 from nullbill.tailscale import MissingScope, Tailnet, TailscaleError
-from nullbill.web import backupview, chat, demand, gameroom, progress, workloads
+from nullbill.web import backupview, chat, demand, gameroom, progress, usage, workloads
 from nullbill.web import review as reviewing
+from nullbill.web.kept import KeptSops, Memo, parse
 from nullbill.web.services import PASSWORDS, services, shares
 
 SESSION_S = 12 * 3600
@@ -277,13 +280,31 @@ STAMPED = (
     "web/update-check.json",
     "web/last-update.json",
     NIGHTLY,
+    localpins.FILE,
     "web/agent-powers.json",
     "web/alerts-heard.json",
     "web/remote-agents.json",
     backupview.KEY_SAVED,
 )
+# What App.foresee works from under NULLBILL_HOME, besides the review.
+FORESEEN_FROM = (
+    applied.RECORD,
+    "secrets.sops.yaml",
+    FULL_NEXT,
+    "lan.json",
+    "plan.yaml",
+    GUESTS,
+    DISKS_FILE,
+    localpins.FILE,
+    "releases.json",
+    "probe/latest/facts.json",
+    "browser-ca/ca.crt",
+)
 # The runs that end with the checks, or are the checks.
 CHECKED = ("apply", "remove-guests", "verify")
+# Answers worth the gzip: text of more than a packet or so.
+GZIP_FROM = 1400
+GZIP_KINDS = ("text/", "application/json", "application/manifest+json", "image/svg+xml")
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
     "X-Content-Type-Options": "nosniff",
@@ -291,6 +312,21 @@ SECURITY_HEADERS = {
     "Strict-Transport-Security": "max-age=31536000",
     "Cache-Control": "no-store",
 }
+
+
+@functools.cache
+def static_file(name: str) -> bytes:
+    """One of the page's own files, as it was when this server first sent
+    it: an update moves the checkout under a running server, whose page must
+    stay the one this server can answer."""
+    return resources.files("nullbill.web").joinpath("static", name).read_bytes()
+
+
+@functools.lru_cache(maxsize=32)
+def packed(body: bytes) -> bytes:
+    """A page file gzipped, once: the script alone is 350 KB, which a phone
+    on mobile data waits for."""
+    return gzip.compress(body, 9, mtime=0)
 
 
 @functools.cache
@@ -302,17 +338,22 @@ def shell() -> str:
     its script cannot read this server's answers, so it reloads itself."""
     digest = hashlib.sha256()
     for name, _ in STATIC.values():
-        digest.update(resources.files("nullbill.web").joinpath("static", name).read_bytes())
+        digest.update(static_file(name))
     return digest.hexdigest()[:16]
 
 
 def _write_private(path: Path, text: str) -> None:
+    """The file whole or as it was, readable by root alone. Two requests may
+    write the same one at once, so each writes a file of its own first."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    tmp.replace(path)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def post(url: str, body: str = "", headers: dict | None = None) -> None:
@@ -474,8 +515,10 @@ class App:
     password_checks: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(PASSWORD_CHECKS))
     jobs: dict[str, Job] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
-    # The secrets file, opened afresh for each use so apply's writes show.
-    codec: Callable[[Path], Codec] = Sops
+    # Answers kept until what they were made from changes (web/kept.py).
+    memo: Memo = field(default_factory=Memo, repr=False)
+    # The secrets file, looked at for each use so apply's writes show. None: sops.
+    codec: Callable[[Path], Codec] | None = None
     send: Callable[..., None] = post
     fetch: Callable[[str], dict] = fetch_json
     github: Callable[[str, str], dict] = github_json
@@ -517,6 +560,8 @@ class App:
     began: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
+        if self.codec is None:
+            self.codec = functools.partial(KeptSops, memo=self.memo)
         self.chat = chat.Chat(self)
         self.tools = chat.Tools(self)
 
@@ -649,9 +694,8 @@ class App:
 
     # Status, from Prometheus on the monitoring guest.
     def status(self) -> dict:
-        path = self.home / "plan.yaml"
-        plan = yaml.safe_load(path.read_text()) if path.exists() else None
-        monitoring = ((plan or {}).get("guests") or {}).get("monitoring")
+        plan = self.saved_plan()
+        monitoring = (plan.get("guests") or {}).get("monitoring")
         if not monitoring:
             return {"monitoring": "not planned"}
         api = f"http://{monitoring['ip']}:9090/api/v1/"
@@ -675,7 +719,7 @@ class App:
             ]
             up = [(r["metric"].get("instance", "?"), r["value"][1]) for r in query("up")]
             # Off on purpose is not down (nb-power's metrics, from the host).
-            on_demand = bool((plan or {}).get("power"))
+            on_demand = bool(plan.get("power"))
             off = {r["metric"].get("guest", "?") for r in query('nb_power_guest_off{job="host"} == 1')} if on_demand else set()
             asks = (
                 query('nb_power_group_idle_seconds{job="host"} and on (group) (nb_power_group_asks{job="host"} == 1)') if on_demand else []
@@ -697,6 +741,7 @@ class App:
                 ),
                 "security_waiting": instances('sum by (instance) (apt_upgrades_pending{origin=~".*-security.*"}) > 0'),
                 "reboot_waiting": instances("node_reboot_required == 1"),
+                "usage": usage.read(query),
             }
         except (OSError, ValueError, KeyError) as exc:
             return {"monitoring": "unreachable", "at": time.time(), "error": str(exc)[:200]}
@@ -887,8 +932,15 @@ class App:
 
     # Config and plan.
     def config(self) -> dict | None:
-        path = self.home / "config.yaml"
-        return yaml.safe_load(path.read_text()) if path.exists() else None
+        return self.memo.file(self.home / "config.yaml")
+
+    def model(self, config: dict | None = None) -> dict:
+        """build_model of a config, or of the saved one. Checked against the
+        schema once for each config, which is most of what it costs."""
+        config = (self.config() or {}) if config is None else config
+        local = self.home / localpins.FILE
+        key = (repr(config), local.read_text() if local.exists() else None)
+        return self.memo.get("model", key, lambda: build_model(config))
 
     def choices(self) -> dict:
         config = self.config() or {}
@@ -1070,8 +1122,7 @@ class App:
 
     def files(self) -> dict | None:
         """Where the owner finds the kept disks' shares, once a plan has them."""
-        path = self.home / "plan.yaml"
-        plan = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+        plan = self.saved_plan()
         ip = (plan.get("guests") or {}).get("files", {}).get("ip")
         if not ip:
             return None
@@ -1079,8 +1130,7 @@ class App:
         return {"ip": ip, "shares": shares(plan), "user": legacy.SHARE_USER, "password_set": has_password}
 
     def services(self) -> dict:
-        path = self.home / "plan.yaml"
-        plan = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+        plan = self.saved_plan()
         data = Secrets(self.codec(self.home)).data
         # The owner's own Forgejo user, once setup made it with a password.
         forgejo_user = data.get("forgejo_owner_user") if data.get("forgejo_owner_password") else None
@@ -1098,7 +1148,7 @@ class App:
             person["ssh_keys"] = keys
         else:
             person.pop("ssh_keys", None)
-        build_model(config)
+        self.model(config)
         _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
         return keys
 
@@ -1119,7 +1169,7 @@ class App:
         now = time.monotonic()
         if seen is None or now - seen[0] > PATH_CACHE_S:
             try:
-                found = direct.find(self.saved_plan(), build_model(config), target, self.host_run)
+                found = direct.find(self.saved_plan(), self.model(config), target, self.host_run)
             except (NullBillError, KeyError):
                 found = None
             if found is not None:
@@ -1147,7 +1197,7 @@ class App:
             tailnet["port_mapping"] = False
         if not tailnet:
             del config["tailnet"]
-        build_model(config)
+        self.model(config)
         _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
         return asked
 
@@ -1157,7 +1207,7 @@ class App:
         plan = plan or self.plan()
         config = self.config()
         try:
-            model = build_model(config) if config else None
+            model = self.model(config) if config else None
         except NullBillError:
             model = None
         built = self.built_plan()
@@ -1167,7 +1217,7 @@ class App:
             model,
             self.facts(),
             self.saved_plan() if plan["text"] else None,
-            yaml.safe_load(built) if built else None,
+            parse(built) if built else None,
             backupview.key_view(secret, self._key_record()),
         )
 
@@ -1181,7 +1231,7 @@ class App:
     def backups_live(self) -> dict:
         """The host's last reading of the backups, from Prometheus."""
         built = self.built_plan()
-        plan = yaml.safe_load(built) if built else None
+        plan = parse(built) if built else None
         monitoring = ((plan or {}).get("guests") or {}).get("monitoring")
         if not monitoring:
             return {"state": "none", "at": time.time()}
@@ -1222,8 +1272,7 @@ class App:
     def gateway(self) -> dict | None:
         """Where the model gateway answers and which model it serves, once a
         plan has local models."""
-        path = self.home / "plan.yaml"
-        plan = (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+        plan = self.saved_plan()
         guest = (plan.get("guests") or {}).get(llm.GATEWAY, {})
         model = (plan.get("inference") or {}).get("model")
         if not guest.get("ip") or not model:
@@ -1235,8 +1284,7 @@ class App:
     # On demand (nullbill/power.py): what the host's nb-power says is on,
     # and the owner's Start, Stop and Keep on.
     def saved_plan(self) -> dict:
-        path = self.home / "plan.yaml"
-        return (yaml.safe_load(path.read_text()) or {}) if path.exists() else {}
+        return self.memo.file(self.home / "plan.yaml") or {}
 
     def on_demand(self, fresh: bool = False) -> dict | None:
         """What runs on demand and what each is doing; None when nothing
@@ -1319,8 +1367,7 @@ class App:
             names, gone = [str(n) for n in waiting.get("guests", [])], set(waiting.get("gone", []))
         except (ValueError, AttributeError):
             return []
-        plan = self.home / "plan.yaml"
-        planned = (yaml.safe_load(plan.read_text()) or {}).get("guests") or {} if plan.is_file() else {}
+        planned = self.saved_plan().get("guests") or {}
         return [n for n in names if not (n in gone and n in planned)]
 
     def planned_guests(self) -> set[str] | None:
@@ -1329,7 +1376,7 @@ class App:
         if config is None or facts is None:
             return None
         try:
-            return set(planned_services(build_model(config), facts))
+            return set(planned_services(self.model(config), facts))
         except NullBillError:
             return None
 
@@ -1353,12 +1400,11 @@ class App:
         guests run now: those of the last finished OpenTofu apply that no
         run has found on it yet (release.unknown). Read from what the page
         has; the server is not asked."""
-        config, plan = self.config(), self.home / "plan.yaml"
-        if config is None or not plan.is_file():
+        config, planned = self.config(), self.saved_plan()
+        if config is None or not planned:
             return []
         try:
-            model = build_model(config)
-            planned = yaml.safe_load(plan.read_text()) or {"guests": {}}
+            model = self.model(config)
             # A server built by a version that kept no list of its guests has them all the same.
             return release.unknown(self.home, planned, model, built_guests(self.home, planned))
         except (NullBillError, ValueError, KeyError, TypeError):
@@ -1378,7 +1424,7 @@ class App:
         if config is None:
             config = self.config() or {"intent": {"workloads": DEFAULT_WORKLOADS}}
         try:
-            model = build_model(config)
+            model = self.model(config)
         except NullBillError as exc:
             return problems({"items": [], "power": [], "memory": None, "errors": exc.messages, "adds": None, "removes": None}, None)
         out = workloads.options(model, self.facts(), self.existing_guests(), self.home)
@@ -1393,7 +1439,7 @@ class App:
         if not names:
             return {}
         try:
-            model = build_model(self.config() or {})
+            model = self.model()
         except NullBillError:
             return {}
         return {name: workloads.loss(name, model) for name in names}
@@ -1425,7 +1471,7 @@ class App:
             return self._save_config(config)
         # The file first: a server the firewall opens to without its file
         # would stop the next setup run, a file without that does nothing.
-        build_model(config)
+        self.model(config)
         with self.lock:
             if any(job.state() == "running" for job in self.jobs.values()):
                 raise NullBillError(
@@ -1519,7 +1565,7 @@ class App:
     def _save_config(self, config: dict) -> None:
         """Write config.yaml, once it passes the schema, and before that
         what is on the server now, where no setup run has recorded it."""
-        build_model(config)
+        self.model(config)
         existing = self.existing_guests()
         if existing is not None and not (self.home / GUESTS).exists():
             _write_private(self.home / GUESTS, json.dumps({"guests": sorted(existing)}, indent=2) + "\n")
@@ -1533,13 +1579,13 @@ class App:
         """The choices config.yaml adds to the catalog's: further game
         servers and the workloads of the owner's own services."""
         try:
-            return workloads.added(build_model(config))
+            return workloads.added(self.model(config))
         except NullBillError:
             return []
 
     def own_service(self, name: str) -> dict:
         """One such service's setup script, for the page to show."""
-        model = build_model(self.config() or {})
+        model = self.model()
         if name not in custom.names(model):
             raise NullBillError("no service of your own has that name")
         return {
@@ -1558,9 +1604,9 @@ class App:
         config = self.config()
         if config is None:
             raise NullBillError("nothing is chosen yet; the owner saves their choices under Setup, What to run, first")
-        model = build_model(config)
+        model = self.model(config)
         new = custom.define(config, model, name, want)
-        new_model = build_model(new)
+        new_model = self.model(new)
         facts = self.facts()
         if facts is not None and name in new["intent"]["workloads"]:
             build_plan(new_model, facts)
@@ -1591,7 +1637,7 @@ class App:
         """Keep what service_change made: the script first, so config.yaml
         never names a service whose script is the one before. The plan
         follows at once, as after saved choices."""
-        build_model(config)
+        self.model(config)
         if script is not None:
             path = custom.script(self.home, name)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1605,7 +1651,7 @@ class App:
         no guest on the server: deleting a guest is setup's, after it asks
         the owner. save False only says whether it may."""
         config = self.config() or {}
-        model = build_model(config)
+        model = self.model(config)
         new = custom.forget(config, model, name)
         workload = model["services"][name]["workload"]
         title = custom.title(model, name)
@@ -1641,13 +1687,13 @@ class App:
         config = self.config()
         if config is None:
             raise NullBillError("nothing is chosen yet; save your choices under Setup, What to run, first")
-        new, name = games.add(config, build_model(config), str(game), title)
+        new, name = games.add(config, self.model(config), str(game), title)
         if on:
             ticked = new.setdefault("intent", {}).setdefault("workloads", list(DEFAULT_WORKLOADS))
             ticked.append(name)
         if form:
             self._games_config(new, {name: form}, facts=self.facts())
-        model = build_model(new)
+        model = self.model(new)
         out = {"name": name, "title": model["games"][name]["title"], "lines": games.describe(model, name, on)}
         if not save:
             facts = self.facts()
@@ -1664,7 +1710,7 @@ class App:
         in it, is setup's, after it asks the owner. save False only says
         whether it may."""
         config = self.config() or {}
-        model = build_model(config)
+        model = self.model(config)
         new = games.forget(config, model, name)
         title = model["games"][name]["title"]
         if name in config.get("intent", {}).get("workloads", []):
@@ -1684,7 +1730,7 @@ class App:
     def _game_guest(self, name: str) -> tuple[dict, dict, str]:
         """(model, plan, where the host is) for a game server that a setup
         run has made."""
-        model, plan = build_model(self.config() or {}), self.saved_plan()
+        model, plan = self.model(), self.saved_plan()
         target = self.host_target() if self.built() else None
         if name not in model["games"] or name not in (plan.get("guests") or {}) or name not in (plan.get("games") or {}):
             raise NullBillError(f"no game server {name[:40]!r} is planned; Setup, What to run, lists them")
@@ -1762,7 +1808,7 @@ class App:
     # Modrinth and writes config.yaml; the server's guest gets the files
     # with the next run of setup's games stage.
     def mods_view(self, name: str) -> dict:
-        model = build_model(self.config() or {})
+        model = self.model()
         if name not in model["games"]:
             raise NullBillError(f"no game server {name[:40]!r} is planned; Setup, What to run, lists them")
         view = mods.view(model, name)
@@ -1790,7 +1836,7 @@ class App:
         config = self.config()
         if config is None:
             raise NullBillError("nothing is chosen yet; save your choices under Setup, What to run, first")
-        model = build_model(config)
+        model = self.model(config)
         if name not in model["games"] or not mods.takes(model, name):
             raise NullBillError("only a Minecraft server takes plugins or mods")
         action, title = body.get("action"), model["games"][name]["title"]
@@ -2052,7 +2098,7 @@ class App:
             # A size that takes the plan past the server's memory is refused
             # here, with what fits; a tick that does is saved and planned.
             try:
-                before, after = build_model(self.config() or {}), build_model(config)
+                before, after = self.model(), self.model(config)
             except NullBillError:
                 return config
             sizing.raise_problems(
@@ -2126,21 +2172,38 @@ class App:
             config.pop("gpus", None)
 
     def plan(self) -> dict:
+        """The plan of the saved choices, or what is wrong with them, and
+        plan.yaml written when it says something else."""
         facts = self.home / "probe" / "latest" / "facts.json"
         config = self.config()
         if config is None or not facts.is_file():
             return {"text": None, "errors": [], "advice": [], "summary": None, "tailnet_policy": None}
-        model = None
+        probed, model = facts.read_bytes(), None
         try:
-            model = build_model(config)
-            text = plan_text(model, facts.read_bytes())
+            model = self.model(config)
         except NullBillError as exc:
-            other = "Change your choices under Setup, What to run, so this no longer applies, and press Save and plan."
-            return problems({"text": None, "errors": exc.messages, "summary": None, "tailnet_policy": None}, other, model)
-        _write_private(self.home / "plan.yaml", text)
-        loaded = yaml.safe_load(text)
+            view = self.plan_problems(exc, None)
+        else:
+            view = self.memo.get("plan", (repr(model), probed), lambda: self.planned_view(model, probed))
+        if view["text"] is not None:
+            path = self.home / "plan.yaml"
+            if not path.exists() or path.read_text() != view["text"]:
+                _write_private(path, view["text"])
+        return view
+
+    def planned_view(self, model: dict, probed: bytes) -> dict:
+        try:
+            text = plan_text(model, probed)
+        except NullBillError as exc:
+            return self.plan_problems(exc, model)
+        loaded = parse(text)
         policy = render_tailnet(loaded, model)["policy.json"]
         return {"text": text, "errors": [], "advice": [], "summary": plan_summary(loaded), "tailnet_policy": policy}
+
+    @staticmethod
+    def plan_problems(exc: NullBillError, model: dict | None) -> dict:
+        other = "Change your choices under Setup, What to run, so this no longer applies, and press Save and plan."
+        return problems({"text": None, "errors": exc.messages, "summary": None, "tailnet_policy": None}, other, model)
 
     # People besides the owner (nullbill/people.py): who they are and which
     # services each may open. A change goes to Tailscale first, whose own
@@ -2151,7 +2214,7 @@ class App:
     def planned(self, config: dict) -> tuple[dict, dict | None, list[str]]:
         """A config's model and plan, or no plan and why: nothing probed yet
         (no reasons), or the plan's problems."""
-        model = build_model(config)
+        model = self.model(config)
         facts = self.home / "probe" / "latest" / "facts.json"
         if not facts.is_file():
             return model, None, []
@@ -2227,7 +2290,7 @@ class App:
             if config is None:
                 raise NullBillError("save your choices under Setup, What to run, first; that names you as the owner")
             _, _, before = self.planned(config)
-            candidate = change(config, build_model(config))
+            candidate = change(config, self.model(config))
             model, plan, problems = self.planned(candidate)
             new = [m for m in problems if m not in before]
             if new:
@@ -2301,12 +2364,10 @@ class App:
     # The LAN. Its addresses come from the plan, so nothing is known before one.
     def network(self) -> tuple[str | None, str | None]:
         """(the NullBill network, the vpn guest's address)."""
-        path = self.home / "plan.yaml"
-        config = self.config()
-        if config is None or not path.exists():
+        config, plan = self.config(), self.saved_plan()
+        if config is None or not plan:
             return None, None
-        plan = yaml.safe_load(path.read_text()) or {}
-        return build_model(config)["network"]["base"], plan.get("guests", {}).get("vpn", {}).get("ip")
+        return self.model(config)["network"]["base"], plan.get("guests", {}).get("vpn", {}).get("ip")
 
     def refused(self, client: str) -> bool:
         """Once the LAN is closed, the page answers only inside the NullBill
@@ -2317,9 +2378,7 @@ class App:
         return base is not None and not lan.inside(client, base)
 
     def guest_ip(self, name: str) -> str | None:
-        plan = self.home / "plan.yaml"
-        loaded = (yaml.safe_load(plan.read_text()) or {}) if plan.exists() else {}
-        return ((loaded.get("guests") or {}).get(name) or {}).get("ip")
+        return ((self.saved_plan().get("guests") or {}).get(name) or {}).get("ip")
 
     def agent(self, authorization: str | None, client: str) -> str | None:
         """Which agent a request is from: "operator" for the runtime agent's
@@ -2390,10 +2449,8 @@ class App:
     def host_target(self) -> str | None:
         """Where the page reaches the host over SSH, as apply does."""
         configured = ((self.config() or {}).get("target") or {}).get("ssh")
-        path = self.home / "plan.yaml"
-        if not configured or not path.exists():
-            return None
-        return reach_target(self.home, configured, yaml.safe_load(path.read_text()) or {})
+        plan = self.saved_plan()
+        return reach_target(self.home, configured, plan) if configured and plan else None
 
     def set_agent_powers(self, body: dict) -> None:
         """On: the agent's key gets root on the host. Off: the host's flag and
@@ -2588,7 +2645,7 @@ class App:
         path = self.home / "plan.yaml"
         if not (self.home / "tofu").is_dir() or not path.exists():
             return False
-        guests = (yaml.safe_load(path.read_text()) or {}).get("guests") or {}
+        guests = (parse(path.read_text()) or {}).get("guests") or {}
         return any(g.get("kind") == "vm-pool" and g.get("zone") != "windows" for g in guests.values())
 
     def updates_due(self, now: float) -> bool:
@@ -2666,7 +2723,7 @@ class App:
         `asks`: a step this server's owner is asked about."""
         found = pins.steps(version.reader(self.repo, head), version.reader(self.repo, newest))
         text = self.built_plan()
-        asked = {s["name"] for s in pins.asks(found, yaml.safe_load(text) if text else None)}
+        asked = {s["name"] for s in pins.asks(found, parse(text) if text else None)}
         return [{k: s[k] for k in ("name", "title", "from", "to")} | {"asks": s["name"] in asked} for s in found]
 
     def nightly_step(self, now: float) -> Job | None:
@@ -3167,7 +3224,7 @@ class App:
             why("key", "A Tailscale auth key waits to be used.")
         upgrading = self.release_waiting()
         if upgrading and built is not None:
-            n, debian = len(upgrading), build_model(self.config() or {})["images"]["release"]["version"]
+            n, debian = len(upgrading), self.model()["images"]["release"]["version"]
             why(
                 "release",
                 f"{n} guest{' was' if n == 1 else 's were'} built on the Debian before. This run moves "
@@ -3195,9 +3252,9 @@ class App:
         }
         if not text:
             return out
-        now = yaml.safe_load(text)
+        now = parse(text)
         was_text = self.built_plan()
-        was = yaml.safe_load(was_text) if was_text else None
+        was = parse(was_text) if was_text else None
         existing = self.existing_guests()
         if existing is None and built is not None and was is None:
             existing, out["known"] = set(now.get("guests") or {}), False
@@ -3215,7 +3272,7 @@ class App:
         config, facts = self.config(), self.facts()
         if config is None or facts is None:
             return None
-        model = build_model(config)
+        model = self.model(config)
         plan = build_plan(model, facts)
         lan_host = split_target(((config.get("target") or {}).get("ssh")) or "")[1] or None
         data = Secrets(self.codec(self.home)).data
@@ -3236,7 +3293,7 @@ class App:
         deleted. Worked out from the controller's own record of the last
         runs; the server is asked nothing. None where it cannot be said."""
         # The hour too: a CI image comes due for its weekly bake by the clock.
-        key = (review, int(time.time() // 3600), *self._seen(applied.RECORD, "secrets.sops.yaml", FULL_NEXT, "lan.json", "plan.yaml"))
+        key = (review, int(time.time() // 3600), *self._seen(*FORESEEN_FROM))
         if self.foreseen is None or self.foreseen[0] != key:
             found = None
             try:
@@ -3257,7 +3314,7 @@ class App:
     def update_effect(self, head: str, newest: str) -> dict | None:
         """What the waiting update changes for the host and each guest, read
         from the files the two commits hold. None where git cannot say."""
-        key = (head, newest, *self._seen(applied.RECORD, "plan.yaml", "config.yaml"))
+        key = (head, newest, *self._seen(applied.RECORD, "plan.yaml", "config.yaml", localpins.FILE))
         if self.update_seen is None or self.update_seen[0] != key:
             found = None
             try:
@@ -3471,9 +3528,15 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: object) -> None:
             pass
 
-        def send(self, code: int, body: bytes, kind: str, headers: dict | None = None) -> None:
+        def send(self, code: int, body: bytes, kind: str, headers: dict | None = None, page_file: bool = False) -> None:
+            fixed = SECURITY_HEADERS | {SHELL_HEADER: shell(), "Content-Type": kind}
+            if len(body) > GZIP_FROM and kind.startswith(GZIP_KINDS):
+                fixed["Vary"] = "Accept-Encoding"
+                if "gzip" in (self.headers.get("Accept-Encoding") or ""):
+                    body = packed(body) if page_file else gzip.compress(body, 5)
+                    fixed["Content-Encoding"] = "gzip"
+            fixed["Content-Length"] = str(len(body))
             self.send_response(code)
-            fixed = SECURITY_HEADERS | {SHELL_HEADER: shell(), "Content-Type": kind, "Content-Length": str(len(body))}
             for name, value in (fixed | (headers or {})).items():
                 self.send_header(name, value)
             self.end_headers()
@@ -3504,12 +3567,15 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
             path, _, query = self.path.partition("?")
             if path in STATIC:
                 name, kind = STATIC[path]
-                body = resources.files("nullbill.web").joinpath("static", name).read_bytes()
+                body = static_file(name)
                 if path == "/":
                     body = body.replace(SHELL_META, SHELL_META.replace(b'""', f'"{shell()}"'.encode()))
                     for versioned in VERSIONED:
                         body = body.replace(f'"/{versioned}"'.encode(), f'"/{versioned}?v={shell()}"'.encode())
-                return self.send(200, body, kind if kind.startswith("image/") and kind != "image/svg+xml" else f"{kind}; charset=utf-8")
+                kind = kind if kind.startswith("image/") and kind != "image/svg+xml" else f"{kind}; charset=utf-8"
+                # Named with this server's digest, a file never changes: a browser asks for it once.
+                kept = {"Cache-Control": "private, max-age=31536000, immutable"} if name in VERSIONED and query == f"v={shell()}" else {}
+                return self.send(200, body, kind, kept, page_file=True)
             # Public: a certificate, which a phone downloads to install.
             if path == ROOT_CERT:
                 crt = app.browser_root()

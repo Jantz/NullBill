@@ -154,9 +154,9 @@ Choose it under **Setup**, **What to run**, **When they run**;
 
 ## Give a server more cores, memory or disk
 
-Under **Setup**, **What to run**, each ticked row has **Size** beside
-**Details**: open it and give each of the row's guests its processor cores,
-its memory and its disk in GiB. **Core servers**, below the list, has the
+Under **Setup**, **What to run**, open a ticked row: under **Size**, give each
+of its guests its processor cores, its memory and its disk in GiB, beside
+what the guest holds of them now. **Core servers**, below the list, has the
 same for NullBill's own guests (router, VPN, Forgejo and the rest). An
 empty field is the least the guest takes, which NullBill gives it, and is
 not written down; a CI pool's size is that of each job's VM. The memory

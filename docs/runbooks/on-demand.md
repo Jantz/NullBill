@@ -138,7 +138,7 @@ for a VM where that is acceptable.
 
 | You see | Do |
 |---|---|
-| **No status** on a service that runs on demand, or "the server does not say what is on" | Run setup: the host gets `nb-power` and its rules with the first run after you chose something on demand. |
+| **Not known** on a service that runs on demand, or "the server does not say what is on" | Run setup: the host gets `nb-power` and its rules with the first run after you chose something on demand. |
 | A workload never stops by itself | Its row on **Services** says why it is in use. A phone with the Jellyfin app open, a mounted share or a forgotten SSH session all count. |
 | "needs N MiB and does not fit, even with everything else on demand stopped" | The host's rules are older than your choices: run setup. If it stays, let more run on demand. |
 | Setup stops with "setup has to start ... to configure it" | Stop one of the workloads it names on the **Services** page and run setup again. |

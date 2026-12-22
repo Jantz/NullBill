@@ -26,7 +26,7 @@ from conftest import direct_answers, portmap_state, tailscale_peer  # noqa: E402
 from fixturedata import fixture_config, games_config, torrents_config  # noqa: E402
 
 from nullbill import backups, direct, power  # noqa: E402
-from nullbill.web import backupview, demand  # noqa: E402
+from nullbill.web import backupview, demand, usage  # noqa: E402
 from nullbill.web import server as web  # noqa: E402
 
 PASSWORD = "correct horse battery"
@@ -104,6 +104,34 @@ class Server:
         for name, expr in backupview.QUERIES.items():
             if expr == query:
                 return {"data": {"result": saved[name] if guests else []}}
+        busy = self.state == "degraded"
+        gib, held = 1 << 30, {n: g.get("memory_mib", 1024) << 20 for n, g in plan.get("guests", {}).items()}
+        name = "node_memory_MemTotal_bytes", "node_memory_MemAvailable_bytes", "node_filesystem_size_bytes", "node_filesystem_avail_bytes"
+        used = {
+            "cpu": [row(0.62 if busy else 0.09, job="host")],
+            "cpu_peak": [row(0.97 if busy else 0.71, job="host")],
+            "memory_peak": [row(0.95 if busy else 0.74, instance="pve")],
+            "memory": [
+                row(31.2 * gib, __name__=name[0], job="host", instance="pve"),
+                row((2.4 if busy else 11.8) * gib, __name__=name[1], job="host", instance="pve"),
+                *(row(size, __name__=name[0], job="node", instance=n) for n, size in held.items()),
+                *(
+                    row(size * (0.25 + 0.6 * (i % 5) / 5), __name__=name[1], job="node", instance=n)
+                    for i, (n, size) in enumerate(held.items())
+                ),
+            ],
+            "disk": [
+                *(row(g.get("disk_gib", 8) * gib, __name__=name[2], instance=n) for n, g in plan.get("guests", {}).items()),
+                *(row(g.get("disk_gib", 8) * gib * 0.7, __name__=name[3], instance=n) for n, g in plan.get("guests", {}).items()),
+            ],
+            "storage": [
+                row(394 * gib, storage="local-lvm", kind="size"),
+                row((361 if busy else 148) * gib, storage="local-lvm", kind="used"),
+            ],
+        }
+        for key, expr in usage.QUERIES.items():
+            if expr == query:
+                return {"data": {"result": used[key]}}
         off = [n for g in self.groups() if g["state"] == "off" for n in (m["name"] for m in g["guests"])]
         down = ["forgejo"] if self.state == "degraded" else []
         answers = {
@@ -258,6 +286,9 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8443)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="nb-page-demo-") as folder:
+        # The page's files as they are now, so an edit shows with a reload.
+        web.static_file = web.static_file.__wrapped__
+        web.shell = web.shell.__wrapped__
         app = build(Path(folder), args.state)
         tools = web.serve_tools(app)
         site, _ = web.make_server(app, ("127.0.0.1", args.port), *web.ensure_certificate(app.home))

@@ -59,7 +59,7 @@ the server.
 
 **You need:** the game ticked under **Setup**, **What to run**.
 
-1. In the game's row, open **Settings**.
+1. Open the game's row; its settings are under **Settings**.
 2. Change what you want. The fields are the settings most people change,
    in the game's own words: game mode, difficulty, players at once, world
    size and seed, a password. **Memory** is the container's; give it more
@@ -161,9 +161,8 @@ you once per server in Manual mode and not at all in Auto, and never
 agrees to an EULA for you.
 
 **To remove one:** untick it, **Save and plan**, **Run setup** (which asks
-before it deletes the server and its world), then **Remove** under the
-row's **Details**. The first server of a game is
-only ever turned off.
+before it deletes the server and its world), then open its row and press
+**Remove**. The first server of a game is only ever turned off.
 
 In `config.yaml` a further server is an entry under `games` with the game
 it is one of and an address from 64 to 127 or 192 to 253 that nothing else
