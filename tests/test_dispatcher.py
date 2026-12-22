@@ -176,3 +176,31 @@ def test_after_a_restart_stopped_clones_go_and_running_ones_finish(clock):
     dispatcher(pve, forgejo).step()
     assert pve.calls == [("destroy", 6000)]
     assert forgejo.deleted == [1]
+
+
+def test_an_idle_dispatcher_looks_at_the_clones_once_a_minute(clock):
+    pve, forgejo = Pve({}), Forgejo()
+    looks = []
+    clones = pve.clones
+    pve.clones = lambda: looks.append(clock[0]) or clones()
+    d = dispatcher(pve, forgejo)
+    for _ in range(24):  # two minutes of steps
+        d.step()
+        clock[0] += 5
+    assert looks == [1000.0, 1060.0]
+    # A job is seen at the next step, and its clone followed at every one.
+    forgejo.jobs = [job(1)]
+    d.step()
+    assert pve.calls == [("clone", 6000)]
+    forgejo.jobs = []
+    d.take(next(iter(d.handoffs)), CLONE)
+    pve.vms[6000]["status"] = "stopped"
+    clock[0] += 5
+    d.step()
+    assert ("destroy", 6000) in pve.calls
+    # One more look finds nothing left; then it is idle again.
+    looks.clear()
+    for _ in range(3):
+        clock[0] += 5
+        d.step()
+    assert len(looks) <= 1

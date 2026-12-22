@@ -10,8 +10,13 @@ labels come from `$NULLBILL_HOME/plan.yaml`: `template_vmid` and
 Actions is on in new repositories. Add `.forgejo/workflows/<name>.yml`
 with `runs-on: linux`; the **Services** page's **Linux CI** entry has an
 example to copy. Jobs run directly
-on the clone as the user `runner`, with git and Node.js installed. Network
-access beyond Forgejo goes through the egress proxy's allow-list.
+on the clone as the user `runner`, without root, so a job cannot install
+packages: the image holds git, git-lfs, Node.js, Python with pip and venv,
+a compiler with cmake, and jq, rsync, zip, shellcheck and the like (the
+list is `ci_runner_packages` in `ansible/roles/ci_runner/defaults/main.yml`).
+Network access beyond Forgejo goes through the egress proxy's allow-list.
+
+A job may run for 5 hours and 50 minutes; its log then says it was ended.
 
 ## See what it is doing
 

@@ -52,11 +52,21 @@ Alternatives considered:
 
 - A job starts after a clone boots (tens of seconds) instead of at once.
 - Clones are as many as the plan sizes for (`count`). Further jobs wait.
-- The golden image changes only when apply re-bakes it. Job-time tool
-  installs come through the proxy's allow-list.
+- The golden image changes only when apply re-bakes it. It carries what
+  jobs usually call (`ci_runner_packages`), since they run without root;
+  other tools a job fetches come through the proxy's allow-list.
 - The dispatcher's container holds a Forgejo admin token (scope
   `write:admin`). It sits outside `build`, takes no job code, and its only
   port is the handoff.
 - `verify` proves the token's grants and the dispatcher's handoff on a
   deployed host. The dispatcher's container check runs a real job through
   a real Forgejo with a stand-in PVE API. Real clones need a PVE host.
+
+Amended 2026-12-22: three limits end a job that runs too long, each a
+little later than the one before, so that the job's own log says so first:
+the runner's (5 h 50 min, `ci_runner_job_timeout`), Forgejo's
+(`ENDLESS_TASK_TIMEOUT`, 5 h 55 min) and the dispatcher's (6 h, when the
+clone is stopped). Forgejo's and the runner's defaults, both 3 h, had ended
+jobs the dispatcher would have let run. With no job waiting and no clone
+about, the dispatcher asks Forgejo for jobs every few seconds as before, and
+Proxmox and Forgejo's list of runners once a minute.

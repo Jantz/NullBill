@@ -51,6 +51,10 @@ NONCE_BYTES = 16
 CLONE_TIMEOUT_S = 300
 # A clone must fetch its job this soon after it was started.
 BOOT_GRACE_S = 300
+# With no job waiting and no clone about, look at the clones and the
+# registrations this often only: each look is a request that Proxmox and
+# Forgejo log, and one of all three every few seconds adds up.
+IDLE_LOOK_S = 60
 # Ports below this only root may bind (Debian's ip_unprivileged_port_start).
 PRIVILEGED_BELOW = 1024
 
@@ -163,6 +167,8 @@ class Dispatcher:
         self.lock = threading.Lock()
         self.handoffs: dict[str, dict] = {}  # nonce -> what the clone fetches, once
         self.clones: dict[int, dict] = {}  # vmid -> {handle, nonce, runner_id, started, fetched}
+        self.looked: float | None = None  # when the clones were last looked at
+        self.about = True  # whether any clone was there then
 
     def take(self, nonce: str, client: tuple[str, int]) -> dict | None:
         """The registration for a nonce, once, to its clone's root only: from
@@ -181,15 +187,20 @@ class Dispatcher:
             return handoff["payload"]
 
     def step(self) -> None:
+        waiting = [(pool, self.forgejo.waiting(pool["labels"])) for pool in self.conf["pools"]]
+        now = time.monotonic()
+        if not any(jobs for _, jobs in waiting) and not self.about and self.looked is not None and now - self.looked < IDLE_LOOK_S:
+            return
         live = self.pve.clones()
         self.reap(live)
-        for pool in self.conf["pools"]:
-            self.dispatch(pool, live)
+        for pool, jobs in waiting:
+            self.dispatch(pool, jobs, live)
+        self.looked, self.about = now, bool(live or self.clones)
 
-    def dispatch(self, pool: dict, live: dict[int, dict]) -> None:
+    def dispatch(self, pool: dict, jobs: list[dict], live: dict[int, dict]) -> None:
         first, last = pool["vmids"]
         busy = {c["handle"] for c in self.clones.values()}
-        for job in self.forgejo.waiting(pool["labels"]):
+        for job in jobs:
             if job["handle"] in busy:
                 continue
             free = [v for v in range(first, last + 1) if v not in live and v not in self.clones]

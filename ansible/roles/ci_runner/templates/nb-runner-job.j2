@@ -39,4 +39,4 @@ runuser -u runner -- env HOME=/home/runner \
 {% if ci_runner_proxy_url %}
   https_proxy={{ ci_runner_proxy_url }} http_proxy={{ ci_runner_proxy_url }} no_proxy={{ ci_runner_no_proxy }} \
 {% endif %}
-  /usr/local/bin/forgejo-runner one-job "${args[@]}"
+  /usr/local/bin/forgejo-runner --config /etc/forgejo-runner.yaml one-job "${args[@]}"

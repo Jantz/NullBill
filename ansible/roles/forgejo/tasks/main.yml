@@ -100,6 +100,7 @@
     src: "/opt/forgejo/{{ forgejo_version }}/forgejo"
     dest: /usr/local/bin/forgejo
     state: link
+  register: forgejo_on_path
   notify: Restart forgejo
 
 - name: Command line wrapper and the owner's user
@@ -176,6 +177,15 @@
   ansible.builtin.command: nginx -t
   changed_when: false
 
+# A new version changes the database's tables, which the one before must
+# not be using meanwhile.
+- name: The Forgejo before stops before the database is upgraded
+  ansible.builtin.systemd_service:
+    name: forgejo
+    state: stopped
+    daemon_reload: true
+  when: forgejo_on_path.changed and forgejo_manage_services | bool
+
 # Creates or upgrades the schema; a no-op when it is current.
 - name: Database schema
   ansible.builtin.command: /usr/local/sbin/nb-forgejo migrate
@@ -204,3 +214,14 @@
     daemon_reload: true
   loop: [forgejo, nginx]
   when: forgejo_manage_services | bool
+
+- name: Forgejo restarts if anything above changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Earlier Forgejos go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/forgejo
+    downloads_prune_keep: ["{{ forgejo_version }}"]
