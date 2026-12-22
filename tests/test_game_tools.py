@@ -3,6 +3,7 @@ stand-ins on localhost: nb-game's three ways to count players, its console
 and metrics, nb-properties, nb-factorio-mods and nb-tls-tunnel's reading of
 a TLS handshake. The role checks run them against the real servers."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import io
@@ -38,8 +39,12 @@ def nb_game(monkeypatch, tmp_path):
     return module
 
 
+@contextlib.contextmanager
 def serve(answer):
-    """A TCP server on localhost that hands each connection to answer."""
+    """A TCP server on localhost that hands each connection to answer. Its
+    thread has ended before its socket is closed: one still on its way into
+    accept() took the next test's connections once that test's server got
+    the same file descriptor, and test_web failed now and then for it."""
     server = socket.create_server(("127.0.0.1", 0))
 
     def loop():
@@ -54,8 +59,12 @@ def serve(answer):
                 except (OSError, EOFError):
                     pass
 
-    threading.Thread(target=loop, daemon=True).start()
-    return server
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    with server:
+        yield server
+        server.shutdown(socket.SHUT_RDWR)
+        thread.join(10)
 
 
 def test_minecraft_players_come_from_the_server_list_ping(nb_game):
