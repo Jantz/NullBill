@@ -397,6 +397,18 @@ stopped at ordinary things:
   morning message says what.
 - One message, delivered at 08:00: what was done and what failed, and what
   waits when it is new or a week old. `UpdatesWaiting` stays on the page.
+- The first ten nights on a real server moved no signed version: without
+  `gpg-agent`, which nothing else needs, Debian 13's `gpg --import` reads
+  the key and then fails. It runs with `--no-autostart` now, and
+  `tools/check-install` checks a signature in the container setup makes.
+- Nobody was told, since a vendor that could not be read was a line in the
+  job's log. It is on the page the next morning, and in the message after
+  three nights in a row and then each week (`nightly/unread.json`).
+- pve-firewall ended some minutes after the host's update, past the look
+  that follows it, and stayed down until the next night. `nb-host-health`
+  looks after Proxmox's services all day: it starts an enabled one that has
+  ended at its second look, never while the night is at work, and
+  `PveServiceDown` tells when that did not help.
 - On GitHub, `tools/pins bump --tested` finds the pin whose version fails
   the tests and leaves out that one, and a failed job of `check.yml` starts
   the job once more without the pins that job is about

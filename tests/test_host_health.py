@@ -1,6 +1,7 @@
-"""host_baseline's nb-host-health against stand-ins for pvesh, lvs, lsblk
-and smartctl."""
+"""host_baseline's nb-host-health against stand-ins for pvesh, lvs, lsblk,
+smartctl and systemctl."""
 
+import ast
 import json
 import os
 import re
@@ -17,6 +18,7 @@ SCRIPT = Path(__file__).parents[1] / "ansible/roles/host_baseline/files/nb-host-
 FAKE = """#!/bin/sh
 echo "${0##*/} $*" >>"$NB_FAKE/calls"
 f="$NB_FAKE/${0##*/}"
+[ "${0##*/} $1" = "systemctl start" ] && [ -f "$f-started" ] && cp "$f-started" "$f"
 [ "${0##*/}" = smartctl ] && { for last; do :; done; f="$f-${last##*/}"; }
 [ -f "$f" ] || exit 1
 cat "$f"
@@ -53,7 +55,7 @@ def host(tmp_path):
     fake, bindir = tmp_path / "fake", tmp_path / "bin"
     fake.mkdir()
     bindir.mkdir()
-    for name in ("pvesh", "lvs", "lsblk", "smartctl"):
+    for name in ("pvesh", "lvs", "lsblk", "smartctl", "systemctl"):
         (bindir / name).write_text(FAKE)
         (bindir / name).chmod(0o755)
 
@@ -74,18 +76,41 @@ def host(tmp_path):
                 "NB_FAKE": str(fake),
                 "NB_TEXTFILE_DIR": str(tmp_path / "textfile"),
                 "NB_STATE_DIR": str(tmp_path / "state"),
+                "NB_NIGHTLY_MARK": str(tmp_path / "nullbill-nightly"),
+                "NB_SETTLE_S": "0",
             }
             return subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
 
-        def metrics(self):
-            text = (tmp_path / "textfile/nullbill-health.prom").read_text()
+        def metrics(self, name="nullbill-health.prom"):
+            text = (tmp_path / "textfile" / name).read_text()
             return dict(re.findall(r"^(nb_\w+\{[^}]*\}) (\S+)$", text, re.M))
+
+        def daemons(self, name="systemctl", **states):
+            """What systemctl show says; "started" beside it is what it says
+            once one of them was started."""
+            units = {"pvestatd": "active", "pve-firewall": "active", "proxmox-firewall": None, "pve-ha-lrm": "disabled"} | states
+            blocks = []
+            for unit, state in units.items():
+                kept = {None: "", "disabled": "disabled"}.get(state, "enabled")
+                active = "inactive" if state in (None, "disabled") else state
+                blocks.append(f"Id={unit}.service\nActiveState={active}\nUnitFileState={kept}\n")
+            (fake / name).write_text("\n".join(blocks))
+
+        def nightly(self, age=0):
+            mark = tmp_path / "nullbill-nightly"
+            mark.touch()
+            os.utime(mark, (mark.stat().st_mtime - age,) * 2)
+
+        def up(self):
+            found = self.metrics("nullbill-services.prom")
+            return {k.split('"')[1]: v for k, v in found.items() if k.startswith("nb_pve_service_up")}
 
         def an_hour_passes(self):
             state = tmp_path / "state/disk-health.json"
             state.write_text(json.dumps(json.loads(state.read_text()) | {"at": 0}))
 
     h = Host()
+    h.daemons()
     h.says("pvesh", STORAGES)
     h.says("lvs", POOLS)
     h.says("lsblk", {"blockdevices": [{"name": n, "type": "disk"} for n in ("zram0", "nvme0n1", "sda")] + [{"name": "sr0", "type": "rom"}]})
@@ -152,3 +177,69 @@ def test_what_does_not_answer_is_left_out_and_no_storage_list_keeps_the_last(hos
     host.silent("pvesh")
     done = host.run()
     assert done.returncode == 1 and "pvesh" in done.stderr and host.metrics() == before
+
+
+FIREWALL = {"pve-firewall": "failed"}
+
+
+def starts(host):
+    return [c for c in host.calls("systemctl") if c.startswith("systemctl start")]
+
+
+def test_a_service_that_ended_is_started_at_the_second_look(host):
+    host.run()
+    # One that is off on purpose, or not there, is no metric.
+    assert host.up() == {"pvestatd": "1", "pve-firewall": "1"}
+    host.daemons(**FIREWALL)
+    host.daemons("systemctl-started")
+    # An update in Proxmox stops and starts it: the first look only counts.
+    host.run()
+    assert starts(host) == [] and host.up()["pve-firewall"] == "0"
+    done = host.run()
+    assert "pve-firewall had ended; started it again" in done.stdout
+    assert starts(host) == ["systemctl start pve-firewall.service"] and host.up()["pve-firewall"] == "1"
+    assert host.metrics("nullbill-services.prom")['nb_pve_service_starts_total{service="pve-firewall"}'] == "1"
+    # It runs, so the next time counts from the first look again.
+    host.daemons(**FIREWALL)
+    host.run()
+    assert len(starts(host)) == 1
+
+
+def test_a_service_that_does_not_start_stays_down_and_is_not_counted_as_started(host):
+    host.daemons(**FIREWALL)
+    host.run()
+    done = host.run()
+    assert "pve-firewall had ended; it does not start" in done.stdout
+    found = host.metrics("nullbill-services.prom")
+    assert host.up()["pve-firewall"] == "0" and found['nb_pve_service_starts_total{service="pve-firewall"}'] == "0"
+    # It is tried again at every look, and told of by PveServiceDown.
+    host.run()
+    assert len(starts(host)) == 2
+
+
+def test_nothing_is_started_while_the_nightly_update_is_at_work(host):
+    host.daemons(**FIREWALL)
+    host.nightly()
+    host.run()
+    host.run()
+    assert starts(host) == [] and host.up()["pve-firewall"] == "0"
+    # A mark a killed night left behind counts for four hours.
+    host.nightly(age=5 * 3600)
+    host.run()
+    assert len(starts(host)) == 1
+
+
+def test_services_are_said_when_proxmox_answers_nothing(host):
+    """pvesh needs pve-cluster and pvedaemon themselves."""
+    host.silent("pvesh")
+    host.daemons(**{"pve-cluster": "failed"})
+    assert host.run().returncode == 1
+    assert host.up()["pve-cluster"] == "0"
+
+
+def test_both_scripts_look_after_the_same_services():
+    def daemons(path):
+        tree = ast.parse((Path(__file__).parents[1] / path).read_text())
+        return next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "DAEMONS")
+
+    assert daemons("src/nullbill/data/nb-host-update") == daemons("ansible/roles/host_baseline/files/nb-host-health")

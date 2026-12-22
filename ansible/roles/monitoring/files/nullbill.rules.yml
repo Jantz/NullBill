@@ -61,7 +61,7 @@ groups:
         for: 10m
         labels: {severity: warn, phone: "no"}
         annotations:
-          summary: "alerts do not reach your phone; check that the server reaches the internet, and that the ntfy topic under Setup is the one you subscribed to"
+          summary: "alerts do not reach your phone; check that the server reaches the internet, and that the ntfy topic under Alerts, Delivery, is the one you subscribed to"
       # The server's own filesystems. Read-only ones cannot fill up. A disk
       # kept from a previous OS (on the host under /mnt/nb-legacy, in the
       # files guest under /srv/share, where a copy of one sits too) holds
@@ -125,6 +125,19 @@ groups:
         labels: {severity: warn}
         annotations:
           summary: "the SSD {{ $labels.model }} ({{ $labels.disk }}) has used {{ $value | humanizePercentage }} of its rated life; plan to replace it"
+      # nb-host-health starts one that ended again at its second look; it
+      # is down here only when that did not help.
+      - alert: PveServiceDown
+        expr: nb_pve_service_up{job="host"} == 0
+        for: 12m
+        labels: {severity: page}
+        annotations:
+          summary: "Proxmox's {{ $labels.service }} has ended and does not start again{{ if eq $labels.service \"pve-firewall\" }}, so nothing keeps the guests apart{{ end }}; ask the agent to look, or see journalctl -u {{ $labels.service }} on the host"
+      - alert: PveServiceKeepsEnding
+        expr: increase(nb_pve_service_starts_total{job="host"}[1d]) > 2.5
+        labels: {severity: warn}
+        annotations:
+          summary: "Proxmox's {{ $labels.service }} ended {{ $value | printf \"%.0f\" }} times within a day and was started again each time; ask the agent why it ends"
       - alert: HostHealthStale
         expr: time() - node_textfile_mtime_seconds{job="host",file=~".*nullbill-health\\.prom"} > 3600
         for: 30m

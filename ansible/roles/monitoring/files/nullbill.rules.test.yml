@@ -527,7 +527,18 @@ tests:
         values: "0.93x200"
       - series: 'node_textfile_mtime_seconds{job="host",instance="pve",file="/var/lib/prometheus/node-exporter/nullbill-health.prom"}'
         values: "0x200"
+      # Down for good; and one started again three times.
+      - series: 'nb_pve_service_up{job="host",instance="pve",service="pve-firewall"}'
+        values: "1x20 0x180"
+      - series: 'nb_pve_service_up{job="host",instance="pve",service="pvestatd"}'
+        values: "1x20 0x9 1x170"
+      - series: 'nb_pve_service_starts_total{job="host",instance="pve",service="pvestatd"}'
+        values: "0x20 1x20 2x20 3x140"
+      - series: 'nb_pve_service_starts_total{job="host",instance="pve",service="pvedaemon"}'
+        values: "0x100 1x100"
       # A guest saying the same of itself is not heard.
+      - series: 'nb_pve_service_up{job="node",instance="minecraft",service="pve-firewall"}'
+        values: "0x200"
       - series: 'nb_pve_disk_healthy{job="node",instance="minecraft",disk="sda",model="Example"}'
         values: "0x200"
       - series: 'nb_backup_corrupt{job="host",instance="pve",vmid="2017",guest="forgejo"}'
@@ -569,6 +580,22 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warn, job: host, instance: pve, disk: nvme0n1, model: Example SSD}
             exp_annotations: {summary: "the SSD Example SSD (nvme0n1) has used 93% of its rated life; plan to replace it"}
+      - eval_time: 30m
+        alertname: PveServiceDown
+        exp_alerts: []
+      - eval_time: 34m
+        alertname: PveServiceDown
+        exp_alerts:
+          - exp_labels: {severity: page, job: host, instance: pve, service: pve-firewall}
+            exp_annotations: {summary: "Proxmox's pve-firewall has ended and does not start again, so nothing keeps the guests apart; ask the agent to look, or see journalctl -u pve-firewall on the host"}
+      - eval_time: 60m
+        alertname: PveServiceKeepsEnding
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: PveServiceKeepsEnding
+        exp_alerts:
+          - exp_labels: {severity: warn, job: host, instance: pve, service: pvestatd}
+            exp_annotations: {summary: "Proxmox's pvestatd ended 3 times within a day and was started again each time; ask the agent why it ends"}
       - eval_time: 80m
         alertname: HostHealthStale
         exp_alerts: []
@@ -616,7 +643,7 @@ tests:
         alertname: AlertsNotDelivered
         exp_alerts:
           - exp_labels: {severity: warn, phone: "no"}
-            exp_annotations: {summary: "alerts do not reach your phone; check that the server reaches the internet, and that the ntfy topic under Setup is the one you subscribed to"}
+            exp_annotations: {summary: "alerts do not reach your phone; check that the server reaches the internet, and that the ntfy topic under Alerts, Delivery, is the one you subscribed to"}
       - eval_time: 16m
         alertname: RouterFault
         exp_alerts:
