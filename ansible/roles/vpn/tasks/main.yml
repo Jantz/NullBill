@@ -25,6 +25,8 @@
 - name: Tailscale at the pinned version
   ansible.builtin.apt:
     name: "tailscale={{ vpn_tailscale_version }}"
+    # A night's update taken back installs the earlier version again.
+    allow_downgrade: true
     update_cache: true
 
 # Userspace networking: the container needs no tun device, and every

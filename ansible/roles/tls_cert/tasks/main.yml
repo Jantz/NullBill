@@ -12,6 +12,8 @@
 - name: step-cli
   ansible.builtin.apt:
     name: "step-cli={{ tls_cert_step_cli_version }}"
+    # A night's update taken back installs the earlier version again.
+    allow_downgrade: true
     update_cache: true
 
 - name: Certificate directory
