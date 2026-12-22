@@ -41,3 +41,31 @@ grep -q -- "--advertise-routes=10.42.1.0/24,10.42.2.0/24" /tmp/login.log || fail
 grep -q "NOTAREALKEY" /tmp/login.log && fail "the auth key reached the log"
 test ! -e /run/nullbill-tailscale-key || fail "the key file was left behind"
 pass "a login uses the key from a root-only file, removes it either way, and never logs it"
+
+# What the host's nb-lifeline (host_baseline) asks this guest every two
+# minutes, asked of the real tailscaled: pct runs its commands here.
+mkdir -p /tmp/host
+cat >/tmp/host/pct <<'SH'
+#!/bin/sh
+case $1 in
+  status) echo "status: running" ;;
+  config) echo "hostname: vpn" ;;
+  exec) shift 3 && exec "$@" ;;
+esac
+SH
+chmod +x /tmp/host/pct
+python3 -m http.server --bind 127.0.0.1 8443 >/dev/null 2>&1 &
+sleep 1
+seen=$(PATH=/tmp/host:$PATH python3 - <<'PY'
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+
+loader = SourceFileLoader("nb_lifeline", "/ansible/roles/host_baseline/files/nb-lifeline")
+nb = module_from_spec(spec_from_loader("nb_lifeline", loader))
+loader.exec_module(nb)
+vpn = nb.look_vpn({"vpn": {"vmid": 2011, "routes": ["10.42.1.0/24"], "reaches": {"page": ["127.0.0.1", 8443], "proxmox": ["127.0.0.1", 8006]}}})
+print(vpn["running"], vpn["backend"], vpn["online"], *vpn["reaches"], vpn["locked"])
+PY
+)
+test "$seen" = "True NeedsLogin False page False" || fail "the host reads this guest: $seen"
+pass "the host sees that Tailscale is signed out, and what this guest reaches"
