@@ -1754,7 +1754,9 @@ class Tools:
                 "updates_waiting_for_a_setup_run": [c["subject"] for c in version["server"]["changes"]],
             }
             | ({"the_update_and_its_setup_run_would": foreseen(version["effect"])} if version.get("effect") else {}),
-            "home_network": st["lan"]["state"],
+            "home_network": st["lan"]["state"] + (", but open for now" if st["lan"]["opened"] else ""),
+            # The host's own watch (lifeline.py), which repairs by itself.
+            "tailscale_as_the_host_sees_it": {k: v for k, v in (self.app.way_in() or {}).items() if k != "events" and v not in (None, [])},
             "tailscale": {"oauth_client": st["tailscale_client"], "auth_key_waiting": st["tailscale_key"]},
             # Access, Tailscale, Path: measured now, not remembered from a setup run.
             "path_to_the_server": self.path_view(),

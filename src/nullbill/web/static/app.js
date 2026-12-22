@@ -688,6 +688,7 @@ function showAccessTab(tab) {
   if (phone.matches) $(`tab-${chosen}`).scrollIntoView({block: "nearest", inline: "nearest"});
   if (chosen === "people") loadPeople(false).catch((error) => say("people-result", "error", error.message));
   if (chosen === "tailscale") loadPath().catch(() => {});
+  if (chosen === "lan") loadWayIn().catch(() => {});
 }
 
 function showPlatform(name) {
@@ -2600,7 +2601,59 @@ function lanLeftText() {
   return left > 90 ? `within ${Math.ceil(left / 60)} minutes` : left > 0 ? "within a minute" : "now";
 }
 
+// How long Tailscale may be down before the server opens at home by itself.
+const FALLBACKS = [[30, "After 30 minutes"], [60, "After 1 hour"], [180, "After 3 hours"], [0, "Never"]];
+let wayIn = null;
+function lanShown() { return currentView === "access" && !$("sec-lan").hidden; }
+async function loadWayIn() {
+  if (!state || !built()) return;
+  wayIn = (await api("/api/way-in")).way_in;
+  renderWayIn();
+}
+function renderWayIn() {
+  const w = wayIn;
+  const down = w && w.state === "ok" && w.up === false && w.watching;
+  show("way-in-row", Boolean(w) && !(w.state === "ok" && w.up === null));
+  if (w) {
+    const lines = [w.state === "not set up" ? status("", "Not watched yet", "the next setup run adds that")
+      : w.state !== "ok" ? status("warn", "Not known", "the server did not answer")
+      : w.up ? status("good", "Up", w.at ? `looked ${ago(w.at)}` : "")
+      : !w.watching ? status("", "Not up yet")
+      : status("bad", w.down_s < 90 ? "Down since a moment ago" : `Down for ${w.down_s < 7200 ? count(Math.round(w.down_s / 60), "minute") : `${Math.round(w.down_s / 3600)} hours`}`, w.at ? `looked ${ago(w.at)}` : "")];
+    if (down) {
+      if (w.cause) lines.push(make("p", {className: "sub", textContent: sentence(w.cause)}));
+      for (const did of w.tried) lines.push(make("p", {className: "sub", textContent: `Tried: ${did}`}));
+      if (w.held) lines.push(make("p", {className: "sub", textContent: `Waits: ${w.held}`}));
+    } else for (const fault of w.faults || []) lines.push(make("p", {className: "sub", textContent: `On the router: ${fault}`}));
+    $("way-in").replaceChildren(...lines);
+  }
+  const events = (w && w.events) || [];
+  show("way-in-events", events.length > 0);
+  $("way-in-list").replaceChildren(...events.slice().reverse().map((e) => make("li", {}, make("span", {className: "muted", textContent: `${clock(e.at)}  `}), sentence(e.text))));
+}
+function renderFallback(lan) {
+  show("fallback", lan.state !== "open");
+  const now = lan.fallback_minutes;
+  const known = FALLBACKS.some(([m]) => m === now) ? FALLBACKS : [[now, `After ${now} minutes`], ...FALLBACKS];
+  $("fallback-minutes").replaceChildren(...known.map(([m, text]) => make("option", {value: String(m), textContent: text})));
+  $("fallback-minutes").value = String(now);
+}
+
 function renderLan(lan) {
+  if (document.activeElement !== $("fallback-minutes")) renderFallback(lan);
+  renderWayIn();
+  if (lan.opened) {
+    // Closed as the owner set it, and open for now.
+    const tailscale = lan.opened.why === "tailscale";
+    $("lan-state").replaceChildren(status("warn", "Open for now", `since ${clock(lan.opened.since)}`));
+    $("lan-status").textContent = tailscale ? "Tailscale is down, so this page and Proxmox's web page answer on your home network. Both close by themselves once Tailscale is back."
+      : "Opened by hand at the server. This page and Proxmox's web page answer on your home network until it closes them again.";
+    $("lan-open").querySelector("span").textContent = "Keep it open";
+    show("lan-close", false);
+    show("lan-keep", false);
+    show("lan-open", true);
+    return;
+  }
   const [kind, word, text] = LAN[lan.state];
   const left = lanLeft();
   const over = left === 0;
@@ -2612,6 +2665,7 @@ function renderLan(lan) {
   $("lan-minutes").textContent = lan.minutes;
   show("lan-close", lan.state === "open");
   show("lan-keep", lan.state === "closing");
+  $("lan-open").querySelector("span").textContent = "Reopen to the home network";
   show("lan-open", lan.state !== "open");
 }
 
@@ -3256,6 +3310,8 @@ function attentionItems() {
     add("warn", pending > 1 ? `The agent waits for your OK on ${pending} requests` : "The agent waits for your OK",
       card ? card.querySelector(".card-title").textContent : "", [b]);
   }
+  if (state.lan.opened) add("warn", state.lan.opened.why === "tailscale" ? "Tailscale is down on the server" : "Opened to the home network by hand",
+    "This page and Proxmox are open on your home network for now.", [link("Access", "#access/lan")]);
   const apply = state.last_jobs.apply;
   if (apply && apply.state === "failed" && !apply.stopped && !runningAction()) {
     const e = apply.error;
@@ -3409,8 +3465,9 @@ function renderOverview() {
     const [bKind, bWord, bSub] = backupsWord(st.backups);
     cell("Backups", bWord, bKind, bSub, "#backups");
     const lan = st.lan.state;
-    cell("Home network", lan === "closed" ? "Closed" : lan === "closing" ? "Closing" : "Open", lan === "closed" ? "good" : "warn",
-      lan === "closed" ? "Proxmox only over Tailscale" : "Proxmox answers on your LAN", "#access/lan");
+    const openNow = Boolean(st.lan.opened);
+    cell("Home network", openNow ? "Open for now" : lan === "closed" ? "Closed" : lan === "closing" ? "Closing" : "Open", lan === "closed" && !openNow ? "good" : "warn",
+      openNow ? (st.lan.opened.why === "tailscale" ? "Tailscale is down" : "Opened at the server") : lan === "closed" ? "Proxmox only over Tailscale" : "Proxmox answers on your LAN", "#access/lan");
     // The checks of the last run that got as far as them: a setup run ends
     // with them. What they found then, with when; nothing checks in between.
     const c = st.checks;
@@ -4597,7 +4654,10 @@ async function demandAct(button, feedback, body) {
         acting(false);
         const ok = await confirmDialog({
           title: `Stop ${andList(g.stop.map((o) => o.title))} to start ${g.title}?`,
-          text: `While ${g.title} runs, the ${g.card} is its own. ${andList(g.stop.map((o) => o.title))} uses it now; it shuts down cleanly and starts again by itself when ${g.title} stops.`,
+          // The desktop gives the card back when it stops, and its users start
+          // again by themselves; the other way round nothing brings it back.
+          text: g.name && g.name !== "desktop" ? `${g.title} needs the ${g.card}, which ${andList(g.stop.map((o) => o.title))} uses now. Stopping shuts down cleanly; nothing is deleted.`
+            : `While ${g.title} runs, the ${g.card} is its own. ${andList(g.stop.map((o) => o.title))} uses it now; it shuts down cleanly and starts again by itself when ${g.title} stops.`,
           points: g.stop.map((o) => `${o.title}: ${o.busy.length ? `in use (${o.busy.join("; ")})` : "not in use"}`),
           yes: `Stop ${g.stop.length > 1 ? "them" : "it"} and start ${g.title}`,
           danger: g.stop.some((o) => o.busy.length),
@@ -4660,6 +4720,7 @@ async function refreshStatus() {
   paintStates();
   if (currentView === "services" && !$("confirm").open) loadDemand().catch(() => {});
   if (pathShown()) loadPath().catch(() => {});
+  if (lanShown()) loadWayIn().catch(() => {});
   if (currentView === "backups") loadBackups().catch(() => {});
   if (currentView === "alerts") loadFired().catch(() => {});
   if (state && lastStatus.stamp && lastStatus.stamp !== state.stamp) refreshSoon();
@@ -6526,6 +6587,18 @@ document.addEventListener("DOMContentLoaded", () => {
     } catch (error) {
       $("port-mapping").checked = state.port_mapping;
       say("port-mapping-result", "error", error.message);
+    }
+  });
+  $("fallback-minutes").addEventListener("change", async () => {
+    const asked = Number($("fallback-minutes").value);
+    say("fallback-result", "busy", "Saving…");
+    try {
+      state.lan = (await api("/api/home-fallback", {minutes: asked})).lan;
+      say("fallback-result", "ok", asked ? "Saved. The next setup run puts it in place." : "Saved. After the next setup run it stays closed; at the server's own keyboard, nb-open-lan opens it.");
+      refresh();
+    } catch (error) {
+      renderFallback(state.lan);
+      say("fallback-result", "error", error.message);
     }
   });
   $("auto-fix").addEventListener("change", async () => {

@@ -259,6 +259,8 @@ def ssh_pipe(target: str, command: str) -> subprocess.Popen:
 # The path devices take to the server (nullbill/direct.py) is read on the
 # host while Access, Tailscale is open, at most this often.
 PATH_CACHE_S = 10
+# What the page takes of nb-lifeline's answer (App.way_in).
+WAY_IN = ("at", "up", "watching", "down_s", "cause", "held", "tried", "home", "events")
 # A close of the home network that ran out is asked of the host this often
 # until the host answers.
 LAN_ASK_S = 30
@@ -560,6 +562,7 @@ class App:
     power_seen: tuple[float, dict | None] | None = None
     power_acting: dict[str, str] = field(default_factory=dict)
     path_seen: tuple[float, dict | None] | None = None
+    way_in_seen: tuple[float, dict] | None = None
     lan_asked: float = 0.0
     # What each finished run's checks came to, read from its log once.
     checked: dict = field(default_factory=dict, repr=False)
@@ -1196,6 +1199,51 @@ class App:
             with self.lock:
                 self.path_seen = seen
         return seen[1] | {"live": True} if seen[1] else None
+
+    def way_in(self) -> dict | None:
+        """What the host's watch over the way in saw last (lifeline.py), read
+        on the host at most every PATH_CACHE_S while the page shows it. None
+        before a setup run built it, or without Tailscale."""
+        target = self.host_target() if self.built() else None
+        if target is None or "vpn" not in (self.saved_plan().get("guests") or {}):
+            return None
+        now = time.monotonic()
+        with self.lock:
+            seen = self.way_in_seen
+        if seen is None or now - seen[0] > PATH_CACHE_S:
+            rc, out, _ = self.host_run(target, f"{lifeline.COMMAND} status --json")
+            try:
+                told = json.loads(out) if rc == 0 else None
+                found = {"state": "ok", "faults": (told["router"] or {}).get("faults", [])} | {k: told[k] for k in WAY_IN}
+            except (ValueError, KeyError, TypeError):
+                # 127: a server set up before the host had it.
+                found = {"state": "not set up" if rc == 127 else "no answer"}
+            seen = (now, found)
+            with self.lock:
+                self.way_in_seen = seen
+        return seen[1]
+
+    def home_fallback(self) -> int:
+        """Minutes Tailscale may be down before the page and Proxmox open at
+        home by themselves; 0 is never."""
+        return int(self.model(self.config() or {})["tailnet"]["home_fallback_minutes"])
+
+    @edits
+    def save_home_fallback(self, body: dict) -> int:
+        """The owner's choice; the next setup run tells the host."""
+        asked = body.get("minutes")
+        if type(asked) is not int or not 0 <= asked <= 1440:
+            raise NullBillError("choose a time of at most a day, or never")
+        config = self.config()
+        if config is None:
+            raise NullBillError("save your choices under Setup, What to run, first")
+        config.setdefault("tailnet", {}).pop("home_fallback_minutes", None)
+        if asked != int(self.model(config)["tailnet"]["home_fallback_minutes"]):
+            config["tailnet"]["home_fallback_minutes"] = asked
+        if not config["tailnet"]:
+            del config["tailnet"]
+        self._write_config(config)
+        return asked
 
     def port_mapping(self) -> bool:
         """Whether the router asks the home router for Tailscale's port (direct.py)."""
@@ -3101,6 +3149,9 @@ class App:
             # Seconds until the host opens the LAN again; 0 once that time has come.
             "left_s": max(0, round(found["deadline"] - time.time())) if closing else None,
             "lapsed": found.get("lapsed") if found["state"] == lan.OPEN else None,
+            # Closed, and open for now all the same: Tailscale is down, or by hand.
+            "opened": lan.opened_at_home(self.home_mark) if found["state"] == lan.CLOSED else None,
+            "fallback_minutes": self.home_fallback(),
         }
 
     def built(self) -> bool:
@@ -3663,6 +3714,8 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 return self.json(401, {"error": "sign in first"})
             if path == "/api/status":
                 return self.json(200, app.status() | {"stamp": app.stamp()})
+            if path == "/api/way-in":
+                return self.json(200, {"way_in": app.way_in()})
             if path == "/api/path":
                 return self.json(200, {"direct": app.path()})
             if path == "/api/on-demand":
@@ -3939,6 +3992,8 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 if self.path == "/api/torrents/forget-vpn":
                     app.forget_torrents_vpn()
                     return self.json(200, {"ok": True})
+                if self.path == "/api/home-fallback":
+                    return self.json(200, {"ok": True, "minutes": app.save_home_fallback(body), "lan": app.lan_view(self.client())})
                 if self.path == "/api/port-mapping":
                     return self.json(200, {"ok": True, "port_mapping": app.save_port_mapping(body)})
                 if self.path == "/api/password-reveal":

@@ -590,6 +590,7 @@ input:not([type=checkbox]):not([type=radio])[readonly] { background: var(--bg-su
 .people-table th:nth-child(2) { min-width: 240px; }
 #sec-people .note .btn { margin-left: auto; flex: none; }
 #people-error details { margin-top: 4px; }
+#way-in p.sub { margin-top: 2px; font-size: 13px; color: var(--text-2); max-width: 64ch; }
 #people-error .btn { align-self: center; }
 @container main (max-width: 640px) {
   #people-error { flex-wrap: wrap; }

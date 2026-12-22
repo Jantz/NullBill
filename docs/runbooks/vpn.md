@@ -237,8 +237,10 @@ restarts what hangs, and tells your phone after 15 minutes. After 30
 minutes it opens the page and Proxmox on your home network and sends you
 both addresses; your browser warns about the certificate there, go on past
 it. Both close again by themselves ten minutes after Tailscale is back.
-`tailnet: {home_fallback_minutes: 0}` in `config.yaml` turns the opening
-off, another number moves it.
+**Access**, **Home network** says how the way in is and what the server did
+for it, and **When Tailscale is down** there sets the time, or **Never**
+(`tailnet.home_fallback_minutes` in `config.yaml`); the next setup run puts
+it in place.
 
 To open it at once, sign in as root at the host's own keyboard and run:
 

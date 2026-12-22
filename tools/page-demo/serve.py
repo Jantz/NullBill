@@ -26,7 +26,7 @@ import yaml  # noqa: E402
 from conftest import direct_answers, portmap_state, tailscale_peer  # noqa: E402
 from fixturedata import fixture_config, games_config, torrents_config  # noqa: E402
 
-from nullbill import backups, direct, localpins, pins, power  # noqa: E402
+from nullbill import backups, direct, lan, lifeline, localpins, pins, power  # noqa: E402
 from nullbill.web import backupview, chat, demand, usage  # noqa: E402
 from nullbill.web import server as web  # noqa: E402
 
@@ -178,6 +178,19 @@ class Server:
             out.append({**g, "state": "on" if on else "off", "guests": guests} | used)
         return out
 
+    def way_in(self) -> dict:
+        """nb-lifeline's answer: up, or down for 40 minutes and open at home."""
+        now = int(time.time())
+        found = {"at": now - 50, "up": True, "watching": True, "down_s": 0, "cause": None, "held": None, "tried": [], "home": None}
+        found |= {"router": {"running": True, "answers": True, "faults": []}, "vpn": {}, "page": {}}
+        found["events"] = [{"at": now - 90000, "text": "the way in is back after 6 minutes"}]
+        if self.state == "degraded":
+            tried = ["restarted Tailscale", "restarted the router's network"]
+            found |= {"up": False, "down_s": 2400, "cause": "the vpn guest cannot connect to Tailscale", "tried": tried}
+            found["home"] = {"since": now - 600, "why": "tailscale", "proxmox": "192.0.2.10"}
+            found["events"].append({"at": now - 600, "text": "NullBill: open on your home network for now"})
+        return found
+
     def host(self, target: str, command: str) -> tuple[int, str, str]:
         if self.state == "unreachable":
             return 255, "", "ssh: connect to host 192.0.2.10 port 22: No route to host"
@@ -194,6 +207,8 @@ class Server:
             if len(words) > 2 and words[1] in ("start", "stop"):
                 self.on[words[2]] = words[1] == "start"
             return 0, json.dumps({"ok": True}), ""
+        if command == f"{lifeline.COMMAND} status --json":
+            return 0, json.dumps(self.way_in()), ""
         peers = [
             tailscale_peer("phone", cur_addr="198.51.100.23:41641"),
             tailscale_peer("laptop", cur_addr="192.168.1.20:41641"),
@@ -304,6 +319,9 @@ def prepare(app: web.App, home: Path, state: str) -> None:
         config["intent"]["workloads"] = [w for w in config["intent"]["workloads"] if w != "terraria"]
         write_config(home, config)
     if state == "degraded":
+        lan.write(home, state=lan.CLOSED)
+        app.home_mark = home / "home-open"
+        app.home_mark.write_text(json.dumps({"since": time.time() - 600, "until": time.time() + 86400, "why": "tailscale"}))
         demo(home, checks=[*CHECKS, ["FAIL", "forgejo answers on its ports", "nothing answers on 443"]])
         run(app, "verify")
 

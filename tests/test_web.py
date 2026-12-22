@@ -1558,7 +1558,15 @@ def test_closing_the_lan_needs_the_page_over_tailscale_and_then_shuts_the_lan_ou
     vpn = {"address": "10.42.6.11"}
     monkeypatch.setattr(app, "network", lambda: ("10.42.0.0/16", vpn["address"]))
     state = client.call("/api/state")[1]["lan"]
-    assert state == {"state": "open", "via_vpn": False, "minutes": 15, "left_s": None, "lapsed": None}
+    assert state == {
+        "state": "open",
+        "via_vpn": False,
+        "minutes": 15,
+        "left_s": None,
+        "lapsed": None,
+        "opened": None,
+        "fallback_minutes": 30,
+    }
     status, job = client.call("/api/jobs", {"action": "close-lan"})
     assert status == 200 and job["args"] == ["apply", "--close-lan"]
     assert wait(client, job["id"])["state"] == "done"

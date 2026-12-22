@@ -797,7 +797,7 @@
       </section>
 
       <section class="tabpanel" id="sec-lan" role="tabpanel" aria-labelledby="tab-lan" hidden>
-        <dl class="props compact"><div><dt>Status</dt><dd id="lan-state"></dd></div></dl>
+        <dl class="props compact"><div><dt>Status</dt><dd id="lan-state"></dd></div><div id="way-in-row" hidden><dt>Tailscale</dt><dd id="way-in"></dd></div></dl>
         <p class="help" id="lan-status"></p>
         <div class="row">
           <button type="button" class="btn primary" data-action="close-lan" id="lan-close"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span>Close to the home network</span></button>
@@ -805,6 +805,17 @@
           <button type="button" class="btn" data-action="open-lan" id="lan-open"><svg class="icon" aria-hidden="true"><use href="#i-unlock"/></svg><span>Reopen to the home network</span></button>
           <p class="feedback" id="lan-result" role="status"></p>
         </div>
+        <div class="settings" id="fallback" hidden>
+          <div class="setting">
+            <div class="setting-text"><h2 id="h-fallback">When Tailscale is down</h2>
+              <p>The server repairs it by itself and tells your phone. If that takes longer than this, the page and Proxmox's web page open on your home network, and close again once Tailscale is back.</p></div>
+            <div class="setting-control">
+              <label class="field narrow"><span class="label">Open at home</span><select id="fallback-minutes" aria-describedby="fallback-result"></select></label>
+              <p class="feedback" id="fallback-result" role="status"></p>
+            </div>
+          </div>
+        </div>
+        <details class="disclosure" id="way-in-events" hidden><summary>What the server did for the way in</summary><ul class="facts" id="way-in-list"></ul></details>
         <details class="disclosure"><summary>How closing works</summary><p class="help">Once this page opens over Tailscale, close Proxmox's web UI and SSH to your home network. Then press <b>Keep it closed</b> here, over Tailscale, within <span id="lan-minutes">15</span> minutes, or the server opens it again by itself, so a mistake cannot lock you out.</p></details>
       </section>
 
