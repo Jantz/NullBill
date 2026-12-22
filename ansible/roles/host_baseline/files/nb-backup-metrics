@@ -8,7 +8,8 @@ of its newest encrypted backup on the PBS storage. A guest with none yet
 counts from when this script first saw it in the job, so one that never gets
 a backup alerts like one whose backups stopped. Without the job (nowhere to
 keep backups in the plan) it writes nothing. When PVE or PBS cannot be
-asked, nb_backup_status_ok is 0 and no ages are written.
+asked, nb_backup_status_ok is 0 and no ages are written. PBS reads its
+backups again each week; those it found damaged are counted per guest.
 
 The restore test: once for each night's backups, one container's newest
 backup is opened with the host's key and its /etc/hostname read back and
@@ -84,6 +85,16 @@ def newest(entries: list[dict]) -> dict[int, int]:
         vmid, ctime = int(e["vmid"]), int(e["ctime"])
         best[vmid] = max(best.get(vmid, 0), ctime)
     return best
+
+
+def corrupt(entries: list[dict]) -> dict[int, int]:
+    """How many of each guest's backups PBS found damaged when it last read
+    them back (its verify job)."""
+    out: dict[int, int] = {}
+    for e in entries:
+        if "vmid" in e and (e.get("verification") or {}).get("state") == "failed":
+            out[int(e["vmid"])] = out.get(int(e["vmid"]), 0) + 1
+    return out
 
 
 def seen(vmids: list[int], now: int) -> dict[int, int]:
@@ -211,6 +222,7 @@ def render(
     guest: dict[int, str],
     restore: dict | None = None,
     room: dict | None = None,
+    damaged: dict[int, int] | None = None,
 ) -> str:
     lines = [
         "# HELP nb_backup_status_ok 1 when PVE listed the nightly job and the PBS storage's backups.",
@@ -227,6 +239,11 @@ def render(
             when = last.get(vmid, since[vmid])
             lines.append(f'nb_backup_last_success_timestamp_seconds{{vmid="{vmid}",guest="{label(guest.get(vmid, ""))}"}} {when}')
             lines.append(f'nb_backup_exists{{vmid="{vmid}",guest="{label(guest.get(vmid, ""))}"}} {int(vmid in last)}')
+        lines += [
+            "# HELP nb_backup_corrupt Backups of a guest that PBS found damaged when it read them back.",
+            "# TYPE nb_backup_corrupt gauge",
+            *(f'nb_backup_corrupt{{vmid="{v}",guest="{label(guest.get(v, ""))}"}} {(damaged or {}).get(v, 0)}' for v in vmids),
+        ]
     if ok and restore:
         who = f'vmid="{restore["vmid"]}",guest="{label(restore["guest"])}"'
         lines += [
@@ -278,7 +295,7 @@ def main() -> None:
         return
     last, guest = newest(entries), names()
     restore = restore_test(entries, vmids, guest, now)
-    write(render(True, vmids, last, seen(vmids, now), guest, restore, store()))
+    write(render(True, vmids, last, seen(vmids, now), guest, restore, store(), corrupt(entries)))
     said = f"{len(vmids)} guests, {len([v for v in vmids if v in last])} with a backup"
     if restore:
         said += f"; restore test of {restore['guest'] or restore['vmid']} " + (

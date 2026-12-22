@@ -3,12 +3,12 @@ plan allows pass and everything else is refused.
 
 Checks are built from the plan, so a service added by YAML is verified the
 same way as the catalog's. They run over SSH as `pct exec` in one container
-per zone; backups.py adds backup age and a restore test, llm.py the local
-model through the model gateway, media.py Jellyfin, torrents.py the
-download client and its VPN, games.py each game server, custom.py each
-service of the owner's own. A check that cannot run reports SKIP, never
-PASS: so does every check of a guest that runs on demand and is off
-(power.py), which verify never starts.
+per zone; backups.py adds backup age and a restore test, monitor.py
+monitoring itself, llm.py the local model through the model gateway,
+media.py Jellyfin, torrents.py the download client and its VPN, games.py
+each game server, custom.py each service of the owner's own. A check that
+cannot run reports SKIP, never PASS: so does every check of a guest that
+runs on demand and is off (power.py), which verify never starts.
 
 People are not probed from inside: every person arrives as the vpn guest.
 What holds each of them to their own services is the tailnet policy, so
@@ -40,6 +40,7 @@ from nullbill import (
     legacy,
     llm,
     media,
+    monitor,
     names,
     power,
     torrents,
@@ -351,6 +352,7 @@ def run_verify(
             *[Result("SKIP", f"LAN is refused the PVE host tcp/{port}", reason) for port in HOST_PORTS],
             *backups.skipped(plan, reason),
             *agent.skipped(plan, reason),
+            *monitor.skipped(plan, reason),
             *forge.skipped(plan, reason),
             *ci.skipped(plan, reason),
             *llm.skipped(plan, reason),
@@ -420,6 +422,7 @@ def run_verify(
     if "operator" in bare["guests"]:
         add(_agent_root(target, run, hostroot.public_key(home) if home else None))
     add(*agent.check(plan, target, run, off=off))
+    add(*monitor.check(plan, target, run, off))
     add(*unless_off(lambda r: forge.check(plan, target, r), forge.skipped))
     add(*unless_off(lambda r: ci.check(plan, target, r), ci.skipped))
     add(*unless_off(lambda r: llm.check(plan, target, r), llm.skipped))

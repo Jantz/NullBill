@@ -70,7 +70,16 @@ and at the end of a setup run):
   daily.
 
 Your phone hears about a guest without a fresh backup, a restore test that
-fails for two hours, and room over 90% full.
+fails for two hours, a backup the server finds damaged, and room over 90%
+full. The backup server reads every backup back in full within a week of
+making it and then once a month, and marks one it cannot read whole. The
+next night writes a sound one, so a damaged backup matters mostly for what
+it says about the disk it lies on.
+
+The same goes for the disks themselves: your phone hears when a disk
+reports that it is failing, finds new sectors it cannot read, or has used
+up 90% of an SSD's rated life, and when the storage that holds the guests
+is over 90% full.
 
 ## What is and is not backed up
 

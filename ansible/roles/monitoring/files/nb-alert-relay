@@ -3,22 +3,46 @@
 
 Alertmanager posts each group of alerts here (127.0.0.1 only). The always
 firing Watchdog pings Healthchecks.io, which alerts the owner when the pings
-stop: power cut, lost uplink, dead monitoring. Every other alert, firing or
-resolved, goes to the owner's ntfy topic. Both leave through the egress
-proxy (https_proxy in the unit's environment). Answers 502 when a send
-fails, so Alertmanager tries again.
+stop: power cut, lost uplink, dead monitoring. Every other alert goes to the
+owner's ntfy topic, one message for a group however many guests it names.
+Both leave through the egress proxy (https_proxy in the unit's environment).
+Answers 502 when a send fails, so Alertmanager tries again.
+
+What was told is kept in the state directory: Alertmanager sends a whole
+group again whenever one alert joins or leaves it, and after a send that
+failed, and the owner hears only what is new. An alert that goes on is told
+again after REPEAT_S for its severity. An alert with the label phone="no"
+is on the page alone, and one with event="yes" (something that happened,
+not a state) is not said to have ended.
 
 Usage: nb-alert-relay CONFIG, where CONFIG is JSON with listen (host:port),
-ntfy_url (https://ntfy.sh/<topic>, empty to stay silent) and
-healthchecks_url (a ping URL, empty for none).
+ntfy_url (https://ntfy.sh/<topic>, empty to stay silent), healthchecks_url
+(a ping URL, empty for none) and page_url (what a tap opens, empty for
+nothing).
 """
 
+import hashlib
 import json
+import os
+import re
 import sys
+import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 PRIORITY = {"page": "high", "warn": "default"}
+DAY_S = 86400
+# How long an alert that goes on is not told again. Alertmanager itself
+# repeats every 12 hours (alertmanager.yml), so these are a little under a
+# multiple of that.
+REPEAT_S = {"page": DAY_S // 2 - 900}
+REPEAT_OTHER_S = 3 * DAY_S - 900
+# What an alert leaves behind, and when that is forgotten.
+FORGET_S = 14 * DAY_S
+# ntfy makes an attachment of a longer message.
+LONGEST = 3500
 
 
 def send(url: str, body: bytes = b"", headers: dict | None = None) -> None:
@@ -27,27 +51,107 @@ def send(url: str, body: bytes = b"", headers: dict | None = None) -> None:
         response.read()
 
 
-def notification(alert: dict) -> tuple[bytes, dict]:
-    labels, annotations = alert.get("labels", {}), alert.get("annotations", {})
-    name = labels.get("alertname", "alert")
-    text = annotations.get("summary") or name
-    if alert.get("status") == "resolved":
-        return f"Resolved: {text}".encode(), {"Title": f"NullBill: {name} resolved", "Priority": "low", "Tags": "white_check_mark"}
-    priority = PRIORITY.get(labels.get("severity", ""), "low")
-    return text.encode(), {"Title": f"NullBill: {name}", "Priority": priority, "Tags": "warning"}
+def words(name: str) -> str:
+    """An alert's name as words: BackupTooOld is "Backup too old"."""
+    parts = re.findall(r"[A-Z]+(?![a-z])|[A-Z][a-z]+|[a-z]+|\d+", name)
+    return " ".join([p if i == 0 or (p.isupper() and len(p) > 1) else p.lower() for i, p in enumerate(parts)]) or name
 
 
-def relay(config: dict, payload: dict) -> None:
+def key(alert: dict) -> str:
+    """The same for an alert however often it is posted."""
+    return alert.get("fingerprint") or hashlib.sha256(json.dumps(alert.get("labels", {}), sort_keys=True).encode()).hexdigest()[:16]
+
+
+class Told:
+    """When each firing alert was last told, kept over a restart where the
+    unit gives a state directory."""
+
+    def __init__(self, path: Path | None, clock=time.time) -> None:
+        self.path, self.clock = path, clock
+        self.lock = threading.Lock()
+        try:
+            self.at: dict[str, float] = {k: float(v) for k, v in json.loads(path.read_text()).items()} if path else {}
+        except (OSError, ValueError, AttributeError, TypeError):
+            self.at = {}
+
+    def news(self, alert: dict) -> bool:
+        labels = alert.get("labels", {})
+        if labels.get("phone") == "no":
+            return False
+        last = self.at.get(key(alert))
+        if alert.get("status") == "resolved":
+            return last is not None and labels.get("event") != "yes"
+        return last is None or self.clock() - last >= REPEAT_S.get(labels.get("severity", ""), REPEAT_OTHER_S)
+
+    def note(self, alerts: list[dict]) -> None:
+        now = self.clock()
+        for alert in alerts:
+            if alert.get("status") == "resolved":
+                self.at.pop(key(alert), None)
+            else:
+                self.at[key(alert)] = now
+        self.at = {k: at for k, at in self.at.items() if now - at < FORGET_S}
+        if self.path:
+            new = self.path.with_suffix(".new")
+            new.write_text(json.dumps(self.at) + "\n")
+            os.replace(new, self.path)
+
+
+def parts(alert: dict) -> tuple[str, str]:
+    """What happened and what to do about it, as the page splits a summary:
+    at its first semicolon. A machine's name keeps its spelling."""
+    labels = alert.get("labels", {})
+    what, _, todo = (alert.get("annotations", {}).get("summary") or labels.get("alertname", "alert")).partition("; ")
+    names = tuple(labels[k] for k in ("instance", "guest", "host") if labels.get(k))
+    return what if names and what.startswith(names) else what[:1].upper() + what[1:], todo[:1].upper() + todo[1:]
+
+
+def text(alerts: list[dict]) -> str:
+    """One alert as a line and what to do; several as a list of what
+    happened, with what to do once."""
+    whats, todos = (list(dict.fromkeys(filter(None, side))) for side in zip(*map(parts, alerts), strict=True))
+    if len(whats) == 1:
+        return "\n".join(whats + todos)[:LONGEST]
+    out = ""
+    for i, what in enumerate(whats):
+        if len(out) + len(what) > LONGEST - 800:
+            out += f"- and {len(whats) - i} more, on the page under Alerts\n"
+            break
+        out += f"- {what}\n"
+    return (out + "\n".join(todos[:1])).rstrip("\n")
+
+
+def notification(alerts: list[dict], page: str = "") -> tuple[bytes, dict]:
+    """One message for alerts of one name that all fire, or all ended."""
+    labels = alerts[0].get("labels", {})
+    name = words(labels.get("alertname", "alert"))
+    tap = {"Click": page} if page else {}
+    if alerts[0].get("status") == "resolved":
+        ended = "\n".join(dict.fromkeys(f"Resolved: {parts(a)[0]}" for a in alerts))[:LONGEST]
+        return ended.encode(), {"Title": f"NullBill: {name}, resolved", "Priority": "low", "Tags": "white_check_mark"} | tap
+    severities = {a.get("labels", {}).get("severity", "") for a in alerts}
+    priority = next((PRIORITY[s] for s in PRIORITY if s in severities), "low")
+    return text(alerts).encode(), {"Title": f"NullBill: {name}", "Priority": priority, "Tags": "warning"} | tap
+
+
+def relay(config: dict, payload: dict, told: Told) -> None:
+    groups: dict[tuple[str, str], list[dict]] = {}
     for alert in payload.get("alerts", []):
-        if alert.get("labels", {}).get("alertname") == "Watchdog":
-            if config.get("healthchecks_url") and alert.get("status") == "firing":
+        name, status = alert.get("labels", {}).get("alertname", "alert"), alert.get("status", "firing")
+        if name == "Watchdog":
+            if config.get("healthchecks_url") and status == "firing":
                 send(config["healthchecks_url"])
         elif config.get("ntfy_url"):
-            body, headers = notification(alert)
-            send(config["ntfy_url"], body, headers)
+            groups.setdefault((name, status), []).append(alert)
+    with told.lock:
+        for alerts in groups.values():
+            new = [a for a in alerts if told.news(a)]
+            if new:
+                send(config["ntfy_url"], *notification(new, config.get("page_url", "")))
+                told.note(new)
 
 
-def handler(config: dict) -> type[BaseHTTPRequestHandler]:
+def handler(config: dict, told: Told) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             if self.path != "/alertmanager":
@@ -55,7 +159,7 @@ def handler(config: dict) -> type[BaseHTTPRequestHandler]:
                 return
             try:
                 payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-                relay(config, payload)
+                relay(config, payload, told)
             except (OSError, ValueError) as exc:
                 self.log_message("relay failed: %s", exc)
                 self.send_error(502)
@@ -70,7 +174,9 @@ def main() -> None:
     with open(sys.argv[1]) as f:
         config = json.load(f)
     host, port = config.get("listen", "127.0.0.1:9097").rsplit(":", 1)
-    ThreadingHTTPServer((host, int(port)), handler(config)).serve_forever()
+    state = os.environ.get("STATE_DIRECTORY")
+    told = Told(Path(state) / "told.json" if state else None)
+    ThreadingHTTPServer((host, int(port)), handler(config, told)).serve_forever()
 
 
 if __name__ == "__main__":

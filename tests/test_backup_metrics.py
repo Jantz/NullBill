@@ -83,6 +83,18 @@ def test_newest_encrypted_backup_per_guest(tmp_path):
     assert samples(text)['nb_backup_last_success_timestamp_seconds{vmid="2017",guest="forgejo"}'] == "42"
 
 
+def test_backups_pbs_found_damaged_are_counted(tmp_path):
+    entries = [
+        {"vmid": 2017, "ctime": 1000, "encrypted": "aa:bb", "verification": {"state": "failed"}},
+        {"vmid": 2017, "ctime": 2000, "encrypted": "aa:bb", "verification": {"state": "ok"}},
+        {"vmid": 2010, "ctime": 3000, "encrypted": "aa:bb"},
+    ]
+    _, text = run(tmp_path, {"/cluster/backup": [JOB], CONTENT: entries, "/cluster/resources": NAMES})
+    got = samples(text)
+    assert got['nb_backup_corrupt{vmid="2017",guest="forgejo"}'] == "1"
+    assert got['nb_backup_corrupt{vmid="2010",guest="router"}'] == "0"
+
+
 FAKE_CLIENT = """#!/bin/sh
 # restore --repository REPO SNAPSHOT root.pxar DEST --pattern etc/hostname --keyfile KEY
 echo "$*" >>"$NB_FAKE/restores"

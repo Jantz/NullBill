@@ -115,6 +115,7 @@ def datastore_disk(config: str) -> tuple[str, str, int] | None:
 # host_baseline's hourly textfile metrics for the BackupTooOld alert.
 METRICS = "/usr/local/sbin/nb-backup-metrics"
 
+DAMAGED = "PBS found no backup damaged when it read them back"
 LIST = f"pvesh get /nodes/localhost/storage/{STORAGE}/content --content backup --output-format json"
 
 
@@ -164,7 +165,23 @@ def skipped(plan: dict, reason: str) -> list[Result]:
     if not enabled(plan):
         return []
     names = [f"{name} has an encrypted backup under {MAX_AGE_H} h old" for name in guests(plan)]
-    return [Result("SKIP", n, reason) for n in names + ["restore test"]]
+    return [Result("SKIP", n, reason) for n in names + [DAMAGED, "restore test"]]
+
+
+def damaged(plan: dict, entries: list[dict]) -> Result:
+    """What PBS' weekly verify job marked as damaged. DEGRADED, not FAIL:
+    the next backup writes a sound one, and a damaged one stays in the list
+    until pruning takes it, so a setup run is not at fault for it."""
+    names = {guest["vmid"]: name for name, guest in guests(plan).items()}
+    bad: dict[str, int] = {}
+    for e in entries:
+        if (e.get("verification") or {}).get("state") == "failed":
+            who = names.get(int(e.get("vmid", -1)), str(e.get("vmid")))
+            bad[who] = bad.get(who, 0) + 1
+    if not bad:
+        return Result("PASS", DAMAGED)
+    said = ", ".join(f"{n} of {who}'s" for who, n in sorted(bad.items()))
+    return Result("DEGRADED", DAMAGED, f"{said}; the disk that holds them may be failing")
 
 
 def check(plan: dict, target: str, run: Runner, now: Clock) -> list[Result]:
@@ -192,6 +209,7 @@ def check(plan: dict, target: str, run: Runner, now: Clock) -> list[Result]:
             results.append(Result("PASS", label))
             if guest["kind"] == "lxc" and (newest_ct is None or latest["ctime"] > newest_ct[1]["ctime"]):
                 newest_ct = (name, latest)
+    results.append(damaged(plan, entries))
     if newest_ct is None:
         results.append(Result("SKIP", "restore test", "no fresh encrypted container backup to restore from"))
         return results

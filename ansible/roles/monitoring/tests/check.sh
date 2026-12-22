@@ -28,6 +28,7 @@ json.dump({
     "monitoring_ntfy_url": "http://127.0.0.1:8099/nullbill-topic",
     "monitoring_healthchecks_url": "http://127.0.0.1:8099/ping/check",
     "monitoring_watchdog_interval": "1m",
+    "monitoring_page_url": "https://nullbill.nullbill.internal:8443/#alerts",
     # Nothing answers there; the scrape still names the instance.
     "monitoring_node_targets": ["nothing-here.nullbill.internal:9100"],
 }, open(sys.argv[1], "w"))
@@ -49,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-        keep = {k: self.headers[k] for k in ("Title", "Priority", "Tags") if k in self.headers}
+        keep = {k: self.headers[k] for k in ("Title", "Priority", "Tags", "Click") if k in self.headers}
         with open("/tmp/received.jsonl", "a") as f:
             f.write(json.dumps({"path": self.path, "headers": keep, "body": body}) + "\n")
         self.send_response(200)
@@ -70,10 +71,11 @@ setpriv --reuid=prometheus --regid=prometheus --init-groups prometheus \
 # shellcheck disable=SC2086 # ARGS is a flag list, as in the unit
 setpriv --reuid=prometheus --regid=prometheus --init-groups prometheus-alertmanager \
   --config.file=/etc/prometheus/alertmanager.yml --storage.path=/tmp/am $ARGS >/tmp/alertmanager.log 2>&1 &
-# As the unit does: a copy of the configuration only the relay can read.
-install -d -m 0700 -o nobody /tmp/creds
+# As the unit does: a copy of the configuration only the relay can read,
+# and a directory of its own for what it told.
+install -d -m 0700 -o nobody /tmp/creds /tmp/relay-state
 install -m 0400 -o nobody /etc/nullbill/alert-relay.json /tmp/creds/config
-setpriv --reuid=nobody --regid=nogroup --clear-groups /usr/local/bin/nb-alert-relay /tmp/creds/config >/tmp/relay.log 2>&1 &
+STATE_DIRECTORY=/tmp/relay-state setpriv --reuid=nobody --regid=nogroup --clear-groups /usr/local/bin/nb-alert-relay /tmp/creds/config >/tmp/relay.log 2>&1 &
 setpriv --reuid=loki --regid=nogroup --init-groups loki -config.file=/etc/loki/config.yml >/tmp/loki.log 2>&1 &
 nginx
 setpriv --reuid=grafana --regid=grafana --init-groups grafana server --homepath=/usr/share/grafana \
@@ -113,9 +115,11 @@ python3 - <<'PY' || fail "the ntfy message carries title, priority and summary"
 import json
 sent = [json.loads(line) for line in open("/tmp/received.jsonl")]
 msg = next(m for m in sent if m["path"] == "/nullbill-topic")
-assert msg["headers"] == {"Title": "NullBill: SecurityUpdatesPending", "Priority": "high", "Tags": "warning"}, msg
+page = "https://nullbill.nullbill.internal:8443/#alerts"
+assert msg["headers"] == {"Title": "NullBill: Security updates pending", "Priority": "high", "Tags": "warning", "Click": page}, msg
 assert msg["body"] == "forgejo:9100 has had security updates waiting", msg
 PY
+grep -q '^{"' /tmp/relay-state/told.json || fail "the relay keeps what it told"
 if curl -fsS -m 3 "http://$(hostname -i | cut -d' ' -f1):9093/-/ready" >/dev/null 2>&1; then fail "alertmanager answers on the guest address"; fi
 pass "a paging alert reaches the owner's ntfy topic with high priority; alertmanager is local"
 
@@ -179,6 +183,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "${grafana[@]:0:2}" -u "admin:$sto
 [ "$code" = 401 ] || fail "default admin password still works ($code)"
 if curl -fsS -m 3 "http://$guest:3001/api/health" >/dev/null 2>&1; then fail "grafana answers on the guest address without TLS"; fi
 pass "grafana answers over HTTPS with the browser CA's certificate, provisions both data sources and refuses the default password"
+
+# Monitoring watches itself: what a rule reads is kept, the rest is not.
+prom() { curl -fsS -G http://127.0.0.1:9090/api/v1/query --data-urlencode "query=$1"; }
+for _ in $(seq 60); do
+  grep -q '"1"\]' <<<"$(prom 'sum(up{job="monitoring"}) == bool 4')" && break
+  sleep 1
+done
+grep -q '"1"\]' <<<"$(prom 'sum(up{job="monitoring"}) == bool 4')" ||
+  { prom 'up{job="monitoring"}'; fail "prometheus scrapes itself, alertmanager, loki and grafana"; }
+grep -q '"integration":"webhook"' <<<"$(prom 'alertmanager_notifications_failed_total{job="monitoring",integration="webhook"}')" ||
+  fail "the count of alerts that could not be sent"
+grep -q '"result":\[\]' <<<"$(prom 'go_goroutines{job="monitoring"}')" || fail "metrics no rule reads are kept"
+bad=$(curl -fsS http://127.0.0.1:9090/api/v1/rules | python3 -c 'import json, sys
+print([r["name"] for g in json.load(sys.stdin)["data"]["groups"] for r in g["rules"] if r["health"] == "err"])')
+[ "$bad" = "[]" ] || fail "rules that do not evaluate: $bad"
+pass "prometheus watches alertmanager, loki, grafana and itself, and evaluates every rule"
 
 # Certificate probes: Loki's gate has a step-ca certificate, Grafana the
 # browser CA's (as Forgejo's name does); blackbox must verify both.

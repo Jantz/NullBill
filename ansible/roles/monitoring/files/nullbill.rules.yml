@@ -2,12 +2,18 @@
 # can show; failed logins come from Loki's ruler.
 #
 # What only the host writes (nb_power_*, nb_backup_*, nb_legacy_*, nb_ci_*,
-# nb_pve_*, its backup metrics file) is read from job="host" alone: a
+# nb_pve_*, nb_updates_*, nb_lifeline_*, its backup metrics file) is read from job="host" alone: a
 # guest's node_exporter exports whatever its textfile directory holds, so
 # a guest could otherwise say it is off on purpose or that every backup is
 # fresh. The node job drops those names too (prometheus.yml). A label a
 # guest sets (a game, a mount point) reaches the owner's phone and the page
 # cut to letters, digits and a few signs, and short.
+#
+# severity: page is told at once and again every 12 hours, warn every three
+# days (nb-alert-relay). phone: "no" stays on the page: something else tells
+# the owner, or it could not reach the phone anyway. event: "yes" is
+# something that happened, whose end is no news. A summary says what
+# happened, a semicolon, and what to do.
 groups:
   - name: nullbill
     rules:
@@ -19,22 +25,43 @@ groups:
         annotations:
           summary: "NullBill monitoring is alive"
       # After a power cut the host starts by itself (guests follow in boot
-      # order); say so, since Healthchecks.io only reports the outage.
+      # order); say so, since Healthchecks.io only reports the outage. Not
+      # the nightly's own restart for a new kernel (nullbill/nightly.py),
+      # which its morning message tells of.
       - alert: HostStarted
-        expr: time() - node_boot_time_seconds{job="host"} < 1800
-        labels: {severity: warn}
+        expr: >-
+          time() - node_boot_time_seconds{job="host"} < 1800
+          unless on(instance) (node_boot_time_seconds{job="host"} - nb_pve_restart_planned_timestamp_seconds{job="host"} > 0) < 900
+        labels: {severity: warn, event: "yes"}
         annotations:
           summary: "The PVE host started {{ $value | humanizeDuration }} ago, after a power cut or a reboot; nothing to do unless a service stays down"
       # Not a guest that runs on demand and is off (the host's nb-power
       # says which, docs/adr/0013-on-demand.md): that one is down on purpose.
       - alert: TargetDown
         expr: >-
-          up == 0
+          up{job!="monitoring"} == 0
           unless on(instance) label_replace(nb_power_guest_off{job="host"} == 1, "instance", "$1", "guest", "(.+)")
         for: 5m
         labels: {severity: page}
         annotations:
           summary: "{{ $labels.instance }} does not answer monitoring ({{ $labels.job }}); if it stays so, look at it in Proxmox, or ask the agent"
+      # Prometheus, Alertmanager, Loki and Grafana, each named by its
+      # instance. Without Loki no failed login is told; that Prometheus or
+      # Alertmanager is down only Healthchecks.io can tell.
+      - alert: MonitoringPartDown
+        expr: up{job="monitoring"} == 0
+        for: 10m
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $labels.instance }} on the monitoring guest does not answer; ask the agent to look at its unit there, or restart the guest in Proxmox"
+      # Alertmanager gave up on a send, more than once. The message comes
+      # with the next one that passes; until then only the page has it.
+      - alert: AlertsNotDelivered
+        expr: sum(increase(alertmanager_notifications_failed_total{job="monitoring"}[30m])) > 2
+        for: 10m
+        labels: {severity: warn, phone: "no"}
+        annotations:
+          summary: "alerts do not reach your phone; check that the server reaches the internet, and that the ntfy topic under Setup is the one you subscribed to"
       # The server's own filesystems. Read-only ones cannot fill up. A disk
       # kept from a previous OS (on the host under /mnt/nb-legacy, in the
       # files guest under /srv/share, where a copy of one sits too) holds
@@ -59,6 +86,51 @@ groups:
         labels: {severity: warn}
         annotations:
           summary: "the share {{ $labels.mountpoint | reReplaceAll \"[^A-Za-z0-9/._-]+\" \"\" | reReplaceAll \"^(.{0,60}).*$\" \"$1\" }} has under 1 GiB left; nothing more can be saved to it until you delete or move files, and the server itself is not affected"
+      # What guests' disks are made of (nb-host-health on the host). LVM
+      # without thin provisioning is left out: it hands out whole volumes,
+      # so a full one is given away and nothing on it runs out.
+      - alert: StorageAlmostFull
+        expr: >-
+          nb_pve_storage_bytes{job="host",kind="used",type!="lvm"}
+          / ignoring(kind) nb_pve_storage_bytes{job="host",kind="size",type!="lvm"} > 0.9
+        for: 15m
+        labels: {severity: page}
+        annotations:
+          summary: "the storage {{ $labels.storage }}, which holds the guests' disks, is {{ $value | humanizePercentage }} full, and every guest on it stops when it is full; delete what you no longer need inside a guest or old snapshots in Proxmox, or ask the agent what fills it"
+      - alert: StorageMetadataAlmostFull
+        expr: nb_pve_thin_metadata_ratio{job="host"} > 0.8
+        for: 15m
+        labels: {severity: page}
+        annotations:
+          summary: "the thin pool {{ $labels.pool }} has used {{ $value | humanizePercentage }} of its metadata, and its guests stop when that is full; delete old snapshots in Proxmox, or ask the agent to enlarge it (lvextend --poolmetadatasize)"
+      - alert: DiskFailing
+        expr: nb_pve_disk_healthy{job="host"} == 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "the disk {{ $labels.model }} ({{ $labels.disk }}) says that it is failing; see that the backups are fresh and on another disk, and replace it"
+      # Growth within a week, not the count: an old disk can carry a few
+      # for years.
+      - alert: DiskUnreadableSectors
+        expr: >-
+          nb_pve_disk_unreadable_sectors{job="host"}
+          - min_over_time(nb_pve_disk_unreadable_sectors{job="host"}[7d]) > 0
+        for: 5m
+        labels: {severity: warn}
+        annotations:
+          summary: "the disk {{ $labels.model }} ({{ $labels.disk }}) has {{ $value }} more sectors it cannot read than a week ago; it may be starting to fail, so keep a copy of what matters on another disk"
+      - alert: DiskWornOut
+        expr: nb_pve_disk_worn_ratio{job="host"} >= 0.9
+        for: 1h
+        labels: {severity: warn}
+        annotations:
+          summary: "the SSD {{ $labels.model }} ({{ $labels.disk }}) has used {{ $value | humanizePercentage }} of its rated life; plan to replace it"
+      - alert: HostHealthStale
+        expr: time() - node_textfile_mtime_seconds{job="host",file=~".*nullbill-health\\.prom"} > 3600
+        for: 30m
+        labels: {severity: warn}
+        annotations:
+          summary: "the PVE host has not said for {{ $value | humanizeDuration }} how full its storages are (nb-host-health.timer); the storage and disk alerts see nothing until it does, so ask the agent to look"
       # The plan counts containers at part of their limit (catalog.yaml,
       # host.container_share_pct); when they all fill up at once the host
       # runs short and starts swapping.
@@ -150,7 +222,8 @@ groups:
       - alert: UpdatesWaiting
         expr: nb_updates_waiting{job="host"} == 1
         for: 1h
-        labels: {severity: warn}
+        # The nightly's own morning message tells of it, once and then weekly.
+        labels: {severity: warn, phone: "no"}
         annotations:
           summary: >-
             {{ $labels.title }} {{ $labels.step }} {{ if eq $labels.why "failed" }}failed here and was rolled back; open
@@ -189,6 +262,14 @@ groups:
         labels: {severity: page}
         annotations:
           summary: "a file could not be read back from {{ $labels.guest }}'s newest backup; the page's Backups page says why, and the backups may be unusable until it passes"
+      # PBS reads every backup back within a week, then once a month, and
+      # marks what it cannot make good (pbs_verify).
+      - alert: BackupCorrupt
+        expr: nb_backup_corrupt{job="host"} > 0
+        for: 1h
+        labels: {severity: page}
+        annotations:
+          summary: "{{ $value }} of {{ $labels.guest }}'s backups cannot be read whole any more; the next nightly backup writes a sound one, but the disk that holds them may be failing"
       # Backups stop when the datastore is full; pruning frees room daily.
       - alert: BackupStoreAlmostFull
         expr: nb_backup_store_bytes{job="host",kind="used"} / ignoring(kind) nb_backup_store_bytes{job="host",kind="size"} > 0.9
@@ -202,6 +283,28 @@ groups:
         labels: {severity: page}
         annotations:
           summary: "{{ $labels.instance }} has not refreshed its backup metrics for three hours (nb-backup-metrics.timer); the backup alerts see nothing until it does, so ask the agent to look"
+  # The way in from outside: the host's nb-lifeline (ansible/roles/
+  # host_baseline) watches it and repairs it. That it is down the host
+  # tells by itself, since these alerts leave through the router too.
+  - name: nullbill-lifeline
+    rules:
+      - alert: RouterFault
+        expr: nb_lifeline_router_faults{job="host"} > 0
+        for: 15m
+        labels: {severity: warn}
+        annotations:
+          summary: "the router lacks a network card, an address or a service it should have; run the checks on the page to see which, then run setup in full"
+      - alert: WayInRepaired
+        expr: increase(nb_lifeline_repairs_total{job="host"}[1h]) > 0
+        labels: {severity: warn, event: "yes"}
+        annotations:
+          summary: "the server could not be reached from outside and repaired that by itself; if it happens again, ask the agent to read journalctl -u nb-lifeline on the host"
+      - alert: WayInUnwatched
+        expr: time() - nb_lifeline_last_run_timestamp_seconds{job="host"} > 900
+        for: 10m
+        labels: {severity: warn}
+        annotations:
+          summary: "the PVE host has not looked for {{ $value | humanizeDuration }} whether the server can be reached from outside (nb-lifeline.timer); it repairs nothing until it does, so ask the agent to look"
   # On demand (docs/adr/0013-on-demand.md): the host's nb-power, every
   # minute, for the workloads that are installed and run only when wanted.
   - name: nullbill-on-demand
@@ -266,7 +369,7 @@ groups:
           summary: "a download is set to be saved outside /downloads, where the download client cannot write, so it will not finish; in qBittorrent set its location to a folder under /downloads (nb-torrents paths in the guest names it)"
       - alert: DownloadMoveFailed
         expr: time() - nb_torrents_move_failed_timestamp_seconds < 3600
-        labels: {severity: warn}
+        labels: {severity: warn, event: "yes"}
         annotations:
           summary: "qBittorrent could not move a finished download to its folder; nb-torrents paths in the download client's guest shows its message, and a folder under /downloads always works"
       - alert: DownloadTunnelDown

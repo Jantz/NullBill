@@ -188,6 +188,20 @@ test ! -e /var/lib/prometheus/node-exporter/nullbill-backups.prom || fail "backu
 grep -qx "OnUnitActiveSec=1h" /etc/systemd/system/nb-backup-metrics.timer || fail "backup metrics timer"
 echo "ok   backup metrics script and hourly timer, silent until the nightly job exists"
 
+# Storage and disk metrics: Debian's python3 and the real smartctl, where
+# this machine has one, against a pvesh with one thin pool.
+cat >/usr/bin/pvesh <<'SH'
+#!/bin/sh
+echo '[{"storage": "local-lvm", "type": "lvmthin", "active": 1, "total": 1000, "used": 400}]'
+SH
+/usr/local/sbin/nb-host-health | grep -q '^1 storages, ' || fail "storage metrics"
+grep -qx 'nb_pve_storage_bytes{storage="local-lvm",type="lvmthin",kind="used"} 400' /var/lib/prometheus/node-exporter/nullbill-health.prom ||
+  fail "the storage's use in its metrics"
+grep -qx "OnUnitActiveSec=5min" /etc/systemd/system/nb-host-health.timer || fail "storage metrics timer"
+rm /var/lib/prometheus/node-exporter/nullbill-health.prom /var/lib/nullbill/disk-health.json
+printf '#!/bin/sh\necho "[]"\n' >/usr/bin/pvesh
+echo "ok   how full the storages are is written every five minutes, with what the disks say"
+
 # What runs on demand: nothing by default, so nb-power asks PVE nothing;
 # with rules from the plan it reads them (tests/test_nb_power.py covers
 # what it then does, against pct and qm stand-ins).

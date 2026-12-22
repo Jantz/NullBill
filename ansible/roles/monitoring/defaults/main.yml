@@ -42,6 +42,8 @@ monitoring_shipper_ca: ""
 # owner pasted, if any. Empty means that channel stays silent.
 monitoring_ntfy_url: ""
 monitoring_healthchecks_url: ""
+# What a tap on a notification opens: the page's Alerts. Empty for nothing.
+monitoring_page_url: ""
 # The egress proxy the relay's sends leave through; empty for none.
 monitoring_https_proxy: ""
 # On localhost; 9095 is Loki's gRPC port.

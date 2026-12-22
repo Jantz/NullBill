@@ -60,7 +60,7 @@ def service_answers(plan: dict, wrong: str = "") -> dict[str, str]:
     the check labelled `wrong` gets a wrong answer."""
     import shlex
 
-    from nullbill import ci, direct, forge, llm, media, names
+    from nullbill import ci, direct, forge, llm, media, monitor, names
     from nullbill.render import strip_notes
 
     bare = strip_notes(plan)
@@ -71,6 +71,9 @@ def service_answers(plan: dict, wrong: str = "") -> dict[str, str]:
         f"pct exec {bare['guests'][guest]['vmid']} -- bash -c {shlex.quote(cmd)}": ("nope" if label == wrong else want) + "\n"
         for label, guest, cmd, want in checks
     }
+    if monitor.enabled(bare):
+        found = {"silent_parts": ["Loki"] if wrong == monitor.PARTS else [], "rules": 44, "bad_rules": [], "silent": []}
+        answers[monitor.command(bare)] = json.dumps(found | {"undelivered": False, "relay": True}) + "\n"
     if llm.enabled(bare):
         answers |= {cmd: ("nope" if label == wrong else want) + "\n" for label, cmd, want in llm.commands(bare)}
     if media.enabled(bare):

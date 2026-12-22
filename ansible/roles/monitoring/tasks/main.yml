@@ -63,6 +63,8 @@
     name:
       - "grafana={{ monitoring_grafana_version }}"
       - "loki={{ monitoring_loki_version }}"
+    # A version the night took back (nullbill/nightly.py).
+    allow_downgrade: true
     update_cache: "{{ monitoring_repo.changed }}"
 
 # Grafana reads Prometheus here; the operator queries it over the network,
@@ -127,7 +129,7 @@
   ansible.builtin.copy:
     dest: /etc/nullbill/alert-relay.json
     mode: "0600"
-    content: "{{ {'listen': '127.0.0.1:' ~ monitoring_relay_port, 'ntfy_url': monitoring_ntfy_url, 'healthchecks_url': monitoring_healthchecks_url} | to_nice_json }}\n"
+    content: "{{ {'listen': '127.0.0.1:' ~ monitoring_relay_port, 'ntfy_url': monitoring_ntfy_url, 'healthchecks_url': monitoring_healthchecks_url, 'page_url': monitoring_page_url} | to_nice_json }}\n"
   no_log: true
   notify: Restart alert relay
 

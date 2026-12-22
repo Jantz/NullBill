@@ -124,8 +124,25 @@ def test_stale_backups_fail_and_skip_the_restore(facts):
 def test_unencrypted_backup_fails(facts):
     plan, _ = planned(facts)
     results = backups.check(plan, TARGET, backup_host(plan, encrypted=False), time.time)
-    assert {r.status for r in results if r.name != "restore test"} == {"FAIL"}
+    assert {r.status for r in results if r.name not in ("restore test", backups.DAMAGED)} == {"FAIL"}
     assert all("is not encrypted" in r.detail for r in results if r.status == "FAIL")
+
+
+def test_a_backup_pbs_found_damaged_is_named(facts):
+    plan, _ = planned(facts)
+    host = backup_host(plan)
+    vmid = backups.guests(plan)["forgejo"]["vmid"]
+
+    def damaged(target, command):
+        rc, out, err = host(target, command)
+        if command == backups.LIST:
+            entries = [e | {"verification": {"state": "failed" if e["vmid"] == vmid else "ok"}} for e in json.loads(out)]
+            out = json.dumps(entries)
+        return rc, out, err
+
+    found = {r.name: r for r in backups.check(plan, TARGET, damaged, time.time)}
+    assert found[backups.DAMAGED].status == "DEGRADED" and found[backups.DAMAGED].detail.startswith("1 of forgejo's;")
+    assert found["restore test"].status == "PASS"
 
 
 def test_missing_backup_and_wrong_restore_fail(facts):
