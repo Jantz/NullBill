@@ -1054,6 +1054,37 @@ def test_a_hung_run_is_stopped_with_everything_under_it(site, tmp_path, monkeypa
     assert wait(client, client.call("/api/jobs", {"action": "verify"})[1]["id"])["state"] == "done"
 
 
+def test_two_saves_at_once_keep_both(site, monkeypatch):
+    """Each save reads config.yaml, changes its part and writes all of it."""
+    app, client = site
+    sign_in(app, client)
+    assert client.call("/api/choices", {"workloads": ["dev"], "backups": False, "owner_login": "owner@github"})[0] == 200
+    write, both = app._write_config, threading.Barrier(2)
+
+    def slowly(config):
+        # Meets the other save here if it can get this far beside this one.
+        try:
+            both.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        write(config)
+
+    monkeypatch.setattr(app, "_write_config", slowly)
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEc0ZlZ3bXJxSnZkUXJ5bWhPbWpTd2hKZ1RkUWZhWmJj laptop"
+    saves = [
+        threading.Thread(target=app.save_ssh_keys, args=({"keys": key},)),
+        threading.Thread(target=app.save_port_mapping, args=({"enabled": False},)),
+    ]
+    for thread in saves:
+        thread.start()
+    for thread in saves:
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+    config = app.config()
+    assert config["tailnet"]["port_mapping"] is False
+    assert [person["ssh_keys"] for person in config["people"].values()] == [[key]]
+
+
 def test_stopping_needs_a_session(site):
     _, client = site
     assert client.call("/api/jobs/20260101T000000-apply/stop", {})[0] == 401

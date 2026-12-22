@@ -11,6 +11,7 @@ server restarts (an update restarting it, say), and the restarted server
 shows it again.
 """
 
+import contextlib
 import copy
 import difflib
 import functools
@@ -38,7 +39,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -514,6 +515,19 @@ To open it here at once, sign in at the server's own keyboard and run {lifeline.
 """.encode()
 
 
+def edits(change: Callable) -> Callable:
+    """A method that reads config.yaml, changes it and writes it back. One
+    at a time: of two saves at once (a phone and a desk, or the agent) the
+    later would undo the earlier."""
+
+    @functools.wraps(change)
+    def alone(self: "App", *args: object, **kwargs: object) -> object:
+        with self.editing:
+            return change(self, *args, **kwargs)
+
+    return alone
+
+
 @dataclass
 class App:
     home: Path
@@ -570,6 +584,8 @@ class App:
     began: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
+        # Held from reading config.yaml to writing it (edits).
+        self.editing = threading.RLock()
         if self.codec is None:
             self.codec = functools.partial(KeptSops, memo=self.memo)
         self.chat = chat.Chat(self)
@@ -702,6 +718,15 @@ class App:
         # secrets file now.
         Secrets(self.codec(self.home)).ensure("ntfy_topic", ntfy_topic)
 
+    @contextlib.contextmanager
+    def changing_secrets(self) -> Iterator[Secrets]:
+        """The secrets, for the page to change: never while a run goes on,
+        which saves the ones it makes itself."""
+        with self.lock:
+            if any(job.state() == "running" for job in self.jobs.values()):
+                raise NullBillError("wait until the running job finishes")
+            yield Secrets(self.codec(self.home))
+
     # Status, from Prometheus on the monitoring guest.
     def status(self) -> dict:
         plan = self.saved_plan()
@@ -811,10 +836,7 @@ class App:
         url = str(body.get("healthchecks_url", "")).strip()
         if url and not HEALTHCHECKS.fullmatch(url):
             raise NullBillError("paste the ping URL from your Healthchecks.io check, like https://hc-ping.com/<uuid>")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             if url:
                 store.set("healthchecks_url", url)
             elif "healthchecks_url" in store.data:
@@ -873,10 +895,7 @@ class App:
             )
         if len(value) > 512:
             raise NullBillError(f"the pasted {kind[1]} is {len(value)} characters long; copy only the token itself")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             for name, _ in AGENT_CREDENTIALS.values():
                 store.data.pop(name, None)
             store.data[kind[0]] = value
@@ -890,10 +909,8 @@ class App:
         value = str(body.get("key", "")).strip()
         if not TAILSCALE_KEY.fullmatch(value):
             raise NullBillError("paste the auth key Tailscale shows once you generate it (tskey-auth-...)")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            Secrets(self.codec(self.home)).set("tailscale_auth_key", value)
+        with self.changing_secrets() as store:
+            store.set("tailscale_auth_key", value)
 
     # The OAuth client apply pushes the tailnet policy with: whether one is
     # saved, never the values.
@@ -905,10 +922,7 @@ class App:
         client_id, secret = (str(body.get(k, "")).strip() for k in ("client_id", "secret"))
         if not TAILSCALE_CLIENT_ID.fullmatch(client_id) or not TAILSCALE_CLIENT_SECRET.fullmatch(secret):
             raise NullBillError("paste the client ID and the secret (tskey-client-...) Tailscale shows once you generate the OAuth client")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             store.data |= {"tailscale_client_id": client_id, "tailscale_client_secret": secret}
             store.codec.save(store.data)
 
@@ -932,10 +946,7 @@ class App:
             if not (repo.get("permissions") or {}).get("push"):
                 raise NullBillError(f"the token cannot push to {GITHUB_REPO}; give it Contents and Pull requests, read and write")
             found = {"agent_github_token": token, "agent_github_login": str(user["login"]), "agent_github_id": str(user["id"])}
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             store.data = {k: v for k, v in store.data.items() if not k.startswith("agent_github_")} | found
             store.codec.save(store.data)
         return found.get("agent_github_login")
@@ -1146,6 +1157,7 @@ class App:
         forgejo_user = data.get("forgejo_owner_user") if data.get("forgejo_owner_password") else None
         return services(plan, names.active(self.home), forgejo_user=forgejo_user, ssh_keys=len(owner.keys(self.config() or {})))
 
+    @edits
     def save_ssh_keys(self, body: dict) -> list[str]:
         """The owner's SSH public keys, for the workspace and their Forgejo user
         at the next setup run."""
@@ -1158,8 +1170,7 @@ class App:
             person["ssh_keys"] = keys
         else:
             person.pop("ssh_keys", None)
-        self.model(config)
-        _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
+        self._write_config(config)
         return keys
 
     def path(self) -> dict | None:
@@ -1193,6 +1204,7 @@ class App:
         """Whether the router asks the home router for Tailscale's port (direct.py)."""
         return (self.config() or {}).get("tailnet", {}).get("port_mapping", True) is not False
 
+    @edits
     def save_port_mapping(self, body: dict) -> bool:
         """Off for an owner who forwards the port by hand, or wants none open;
         the next setup run tells the router."""
@@ -1207,8 +1219,7 @@ class App:
             tailnet["port_mapping"] = False
         if not tailnet:
             del config["tailnet"]
-        self.model(config)
-        _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
+        self._write_config(config)
         return asked
 
     # Backups (web/backupview.py): where they go, what the host measured,
@@ -1248,6 +1259,7 @@ class App:
         api = f"http://{monitoring['ip']}:9090/api/v1/query?"
         return backupview.live(plan, lambda expr: self.fetch(api + urllib.parse.urlencode({"query": expr}))["data"]["result"])
 
+    @edits
     def save_backups(self, body: dict) -> None:
         """Backups on, at the place the owner picked. Saved only when the
         plan still holds with the backup server in it; a setup run then
@@ -1474,6 +1486,7 @@ class App:
             names = sorted({*stopped, *planned})
             _write_private(path, json.dumps({"guests": names, "gone": sorted({*gone, *planned})}, indent=2) + "\n")
 
+    @edits
     def save_choices(self, body: dict) -> None:
         config = self._choices_config(body)
         pasted = self._pasted_vpn(config, body.get("torrents"), socket.gethostbyname)
@@ -1482,22 +1495,16 @@ class App:
         # The file first: a server the firewall opens to without its file
         # would stop the next setup run, a file without that does nothing.
         self.model(config)
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError(
-                    "a WireGuard file is saved with NullBill's secrets, which the running job holds; wait until it finishes"
-                )
-            Secrets(self.codec(self.home)).set(torrents.VPN_SECRET, pasted)
+        with self.changing_secrets() as store:
+            store.set(torrents.VPN_SECRET, pasted)
         self._save_config(config)
 
+    @edits
     def forget_torrents_vpn(self) -> None:
         """Drop the saved WireGuard file and the server the firewall opens
         to. Downloads set to go through the VPN then wait for a new file."""
         config = self.config()
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             if torrents.VPN_SECRET in store.data:
                 del store.data[torrents.VPN_SECRET]
                 store.codec.save(store.data)
@@ -1579,6 +1586,10 @@ class App:
         existing = self.existing_guests()
         if existing is not None and not (self.home / GUESTS).exists():
             _write_private(self.home / GUESTS, json.dumps({"guests": sorted(existing)}, indent=2) + "\n")
+        self._write_config(config)
+
+    def _write_config(self, config: dict) -> None:
+        self.model(config)
         _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
 
     # Services of the owner's own (nullbill/custom.py): ones NullBill has no
@@ -1643,6 +1654,7 @@ class App:
             "same": new == config and text == before,
         }
 
+    @edits
     def save_service(self, name: str, config: dict, script: str | None) -> None:
         """Keep what service_change made: the script first, so config.yaml
         never names a service whose script is the one before. The plan
@@ -1655,6 +1667,7 @@ class App:
         self._save_config(config)
         self.plan()
 
+    @edits
     def forget_service(self, name: str, save: bool = True) -> str:
         """Take a service of the owner's own out of config.yaml and set its
         setup script aside (custom/.removed). Only one that is off and has
@@ -1688,6 +1701,7 @@ class App:
     # game, config.yaml can name more (games.<name>.game): the page's Add a
     # game server and the agent's add_game_server make one, and every
     # server's row carries its own settings, admins and memory.
+    @edits
     def add_game(self, game: str, title: str, form: dict | None = None, on: bool = True, save: bool = True) -> dict:
         """One more server of a game, saved and planned. form: what the
         page's `games` form takes for a server (_games_config). on False
@@ -1714,6 +1728,7 @@ class App:
         self.plan()
         return out
 
+    @edits
     def forget_game(self, name: str, save: bool = True) -> str:
         """Take a further game server out of config.yaml. Only one that is
         off and has no guest on the server: deleting a guest, and the world
@@ -1838,6 +1853,12 @@ class App:
         return view
 
     def mods_act(self, name: str, body: dict, by: str = "the page") -> dict:
+        # Modrinth can take seconds, and these two change nothing.
+        asks = body.get("action") in ("search", "check")
+        with contextlib.nullcontext() if asks else self.editing:
+            return self._mods_act(name, body, by)
+
+    def _mods_act(self, name: str, body: dict, by: str) -> dict:
         """Search Modrinth, or change a Minecraft server's kind or its
         list of plugins or mods. A change of kind that costs something (the
         list, or which servers open the world) changes nothing and says
@@ -2286,6 +2307,7 @@ class App:
             "users_page": people.USERS_PAGE,
         }
 
+    @edits
     def change_people(self, change: Callable[[dict, dict], dict]) -> bool:
         """Save what `change(config, model)` returns, which differs from the
         config in `people` only. True when Tailscale has it already; False

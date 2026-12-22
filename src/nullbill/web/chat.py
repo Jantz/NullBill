@@ -1354,7 +1354,8 @@ def write_script(path: str, content: str, keep: str) -> str:
         raise NullBillError("that file is too large to send in one go; have the machine fetch or make it instead")
     path = posixpath.normpath(path)
     # Proxmox keeps its settings in a file system that sets owner and mode by itself.
-    mark = " 2>/dev/null" if path.startswith("/etc/pve/") else ' || { echo "its owner and mode could not be kept; nothing changed" >&2; exit 1; }'
+    lost = "its owner and mode could not be kept, so nothing changed"
+    mark = " 2>/dev/null" if path.startswith("/etc/pve/") else f' || {{ echo "{lost}" >&2; exit 1; }}'
     p, kept, folder = shlex.quote(path), shlex.quote(keep), shlex.quote(posixpath.dirname(keep))
     return "\n".join(
         [
@@ -2752,15 +2753,15 @@ class Tools:
             return Told(f"started job {job.id}; use wait_for_job or read_job with that id", "The run has started.")
         if kind == "choices":
             changes = {k: v for k, v in action["changes"].items() if v is not None}
-            body = self.app.choices() | changes
-            body["disks"] = {}
-            self.app.save_choices(body)
+            with self.app.editing:
+                self.app.save_choices(self.app.choices() | changes | {"disks": {}})
             fits = self.fits()
             return Told("saved; " + fits, "Saved. " + fits[0].upper() + fits[1:])
         if kind == "service":
             name = action["service"]
-            change = self.app.service_change(name, action["want"], action.get("content"))
-            self.app.save_service(name, change["config"], change["script"])
+            with self.app.editing:
+                change = self.app.service_change(name, action["want"], action.get("content"))
+                self.app.save_service(name, change["config"], change["script"])
             errors = self.app.plan().get("errors")
             on = name in self.app.choices().get("workloads", [])
             title = action.get("service_title") or name
