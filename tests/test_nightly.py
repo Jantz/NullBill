@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -120,7 +121,9 @@ def server(facts, tmp_path, monkeypatch):
         def read():
             found = s.offers.get(name)
             if found is None:
-                raise RuntimeError("no answer")
+                raise vendors.Same
+            if isinstance(found, BaseException):
+                raise found
             return found
 
         return read
@@ -187,6 +190,29 @@ def test_a_vendor_answer_a_pin_may_not_hold_moves_nothing(server, tmp_path):
     assert report.installed == [] and server.runs == []
     assert localpins.read(tmp_path) == {"installed": {}, "waiting": {}, "failed": {}}
     assert any(line.startswith(f"pins: grafana stays at {now('grafana')}") for line in server.said)
+
+
+def test_a_vendor_that_cannot_be_read_for_nights_is_told_of_once_a_week(server, tmp_path):
+    """Ten nights once passed with no signed version read, said nowhere but
+    in the job's log."""
+    broken = SystemExit("gpg could not read the pinned key: no gpg-agent")
+    # The mid server runs no download client: its silence is not the owner's.
+    unread = {"grafana": broken, "loki": broken, "qbittorrent": broken}
+    reports = []
+    for night in range(13):
+        # One night without an answer is no news, and starts the count anew.
+        server.offers = {"tailscale": RuntimeError("timed out")} if night == 1 else dict(unread)
+        reports.append(nightly.run_pins(server.night()))
+        server.clock += 86400
+    told = {night: line for night, report in enumerate(reports) for line in report.failed}
+    listed = {night: line for night, report in enumerate(reports) for line in report.later}
+    assert list(told) == [5, 12] and list(listed) == [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11]
+    assert re.fullmatch(
+        r"No newer version could be looked up since \d+ \w+ for Grafana, Loki: gpg could not read the pinned key: no gpg-agent",
+        told[5],
+    )
+    assert "Tailscale" in listed[1]
+    assert any(line.startswith("pins: qbittorrent stays at") for line in server.said)
 
 
 def test_a_bad_value_in_the_local_file_is_not_used(server, tmp_path):
@@ -658,6 +684,20 @@ def test_the_loop_that_asks_each_guest_runs_in_a_shell(tmp_path):
     env = os.environ | {"PATH": f"{tmp_path}:{os.environ['PATH']}"}
     done = subprocess.run(["bash", "-c", command], capture_output=True, text=True, env=env, check=True)
     assert done.stdout.splitlines() == ["102 1 SSH session", "102 updates are installing", "105 does not answer"]
+
+
+def test_programs_in_a_guest_are_called_by_their_whole_path():
+    """pct exec knows no /usr/local/sbin: nb-game without it was not found,
+    which read as players who never left, and the host waited ten nights."""
+    root = Path(__file__).parents[1]
+    assert "/usr/local/sbin/nb-busy" in nightly.BUSY_ASK
+    bare = re.compile(r"(?<!-)-- nb-[a-z]|exec nb-[a-z]")
+    files = [
+        *(root / "src/nullbill").rglob("*.py"),
+        *(root / "ansible/roles").glob("*/tasks/*.yml"),
+        *(root / "ansible/roles").glob("*/files/nb-*"),
+    ]
+    assert [str(f) for f in files if bare.search(f.read_text())] == []
 
 
 def test_the_host_restarts_when_nothing_is_in_use(server, tmp_path):

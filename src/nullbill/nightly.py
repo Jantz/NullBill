@@ -61,6 +61,8 @@ REBOOT_RECORD = "host-reboot.json"
 TRYING = f"{DIR}/trying.json"
 COPIES = f"{DIR}/copies.json"
 CHECKED = f"{DIR}/checked.json"
+# Pins whose vendor could not be read: since when, and when the owner was told.
+UNREAD = f"{DIR}/unread.json"
 # pve-cluster restarts while it is upgraded, and root's keys live in
 # /etc/pve/priv: SSH is refused for some minutes, so the poll keeps asking.
 HOST_LIMIT_S = 3600
@@ -79,6 +81,9 @@ GUESTS_LIMIT_S = 900
 TEXTFILE = "/var/lib/prometheus/node-exporter/nullbill-waiting.prom"
 PLANNED = "/var/lib/prometheus/node-exporter/nullbill-restart.prom"
 WEEK_D = 7
+# A vendor that does not answer for a night or two is no news; one that has
+# not for three nights stays that way until somebody looks.
+UNREAD_S = 2.5 * 86400
 BOOT_ID = "cat /proc/sys/kernel/random/boot_id"
 
 
@@ -342,6 +347,31 @@ def released(ctx: apply.Context) -> list[str]:
     return release.unknown(ctx.home, ctx.bare, ctx.model, apply.built_guests(ctx.home, ctx.bare))
 
 
+def tell_unread(night: Night, ctx: apply.Context, names: list[str], unread: dict[str, str], report: Report) -> None:
+    """Vendors that could not be read tonight: on the page the next morning,
+    and to the owner's phone once they have not been for three nights, then
+    each week. Ten nights once passed with no signed version read and only
+    the job's log to say so. Pins of what this server does not run stay in
+    the log."""
+    table, used, now = pins.table(), pins.in_use(ctx.bare), night.clock()
+    # A weekly pin is asked about on Mondays only: its entry stands until then.
+    asked = {n for n in names if vendors.monday() or not table[n].get("weekly")}
+    kept = {n: e for n, e in _record(night.home, UNREAD).items() if n in table and (n in unread or n not in asked)}
+    for name in unread:
+        kept.setdefault(name, {"since": now, "told": 0})
+    mine = [n for n in unread if not table[n].get("services") or used & set(table[n]["services"])]
+    old = [n for n in mine if now - kept[n]["since"] > UNREAD_S]
+    tell = bool(old) and now - max(kept[n]["told"] for n in old) >= WEEK_D * 86400
+    some = sorted(old if tell else mine, key=lambda n: table[n]["title"])
+    if some:
+        since = time.strftime("%-d %B", time.localtime(min(kept[n]["since"] for n in some)))
+        line = f"No newer version could be looked up since {since} for {first([table[n]['title'] for n in some])}: {unread[some[0]]}"
+        (report.failed if tell else report.later).append(line)
+    for name in old if tell else []:
+        kept[name]["told"] = now
+    _keep(night.home, UNREAD, kept)
+
+
 def run_pins(night: Night, yes: list[str] | None = None) -> Report:
     """Tonight's new versions, or with yes the held steps the owner said yes
     to. Never a version that failed here, unless the owner says yes to it."""
@@ -382,6 +412,7 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
         offered = vendors.offered(names, vendors.monday(), unread, now)
         for name, why in unread.items():
             night.say(f"pins: {name} stays at {now.get(name)}: {why}")
+        tell_unread(night, ctx, names, unread, report)
     plan_steps = []
     for name, edits in offered.items():
         pin = table[name]

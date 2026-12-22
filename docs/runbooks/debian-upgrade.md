@@ -198,6 +198,10 @@ which checks have started to fail and what waits for you. What still waits
 or still fails is said again after a week, not every morning; a night with
 nothing to say sends nothing.
 
+A vendor that cannot be asked keeps its version. **Updates** says so the
+next morning, and after three nights in a row the message does too, then
+once a week.
+
 Not followed this way: LiteLLM, and Debian itself (section 2). Both come
 with **Update NullBill**.
 
@@ -214,6 +218,11 @@ While Proxmox restarts its services the host refuses SSH for some
 minutes; NullBill waits for it. Afterwards it starts any Proxmox service
 the upgrade left stopped and builds the NVIDIA driver's module for the
 new kernel.
+
+At any time of day the host looks every five minutes whether Proxmox's own
+services run, its firewall among them, and starts one that has ended at
+the second look. An alert reaches your phone when that does not help. To
+keep one off, disable it (`systemctl disable --now <service>` on the host).
 
 The host restarts at night only when a new kernel or microcode waits and
 all of this holds: nobody uses the server (players, a film, an SSH session,
