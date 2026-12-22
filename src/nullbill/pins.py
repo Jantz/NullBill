@@ -337,6 +337,14 @@ def groups(names: list[str]) -> list[list[str]]:
     return out + [[n] for n in left]
 
 
+def grounds(read: Read, pins: dict[str, dict] | None = None) -> dict[str, str]:
+    """For each pin whose version counts under another program's (`under`),
+    that program's version as the files hold it."""
+    pins = table() if pins is None else pins
+    found = {name: value(read(pin["file"]) or "", pin["file"], pin["under"]) for name, pin in pins.items() if pin.get("under")}
+    return {name: under for name, under in found.items() if under is not None}
+
+
 def numbers(version: str) -> list[int]:
     return [int(n) for n in re.findall(r"\d+", version)]
 

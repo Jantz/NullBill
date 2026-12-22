@@ -64,6 +64,7 @@ JOB_TEXT = {
     "remove-guests": "Delete what you confirmed and set up the server",
     "pins": "Install new versions",
     "host-update": "Update Proxmox on the host",
+    "night-check": "Check the server",
     "host-reboot": "Restart the host",
     "host-check": "Check the server after the host's restart",
 }
@@ -472,6 +473,13 @@ def verify_results(lines: list[str]) -> dict | None:
     return {"counts": counts, "problems": problems, "skipped": skipped}
 
 
+def last_look(lines: list[str]) -> list[str]:
+    """The night's checks run once more when some fail (nightly.check):
+    what stands is the last round."""
+    again = [i for i, line in enumerate(lines) if line.startswith("checks: ")]
+    return lines[again[-1] :] if again else lines
+
+
 def only(action: str, args: list[str]) -> dict | None:
     """The one stage a setup run was started for (`apply --stage router`),
     with its text, or None for a full run: such a run is not "setup"."""
@@ -499,7 +507,7 @@ def summarize(action: str, text: str, state: str, times: dict, stage: str | None
             begun[current] = _when(m[2])
         elif not line.startswith(ERROR_PREFIX):
             sections[current].append(line)
-    results = verify_results(lines if action == "verify" else sections.get("verify", []))
+    results = verify_results(lines if action == "verify" else last_look(lines) if action == "night-check" else sections.get("verify", []))
     out: dict = {"title": STAGE_TEXT.get(stage, stage) if stage else JOB_TEXT.get(action, action)}
     failed_stage = None
     stopped = state == "failed" and times.get("stopped")

@@ -3007,7 +3007,7 @@ function renderUpdates() {
 }
 // Last night, as the morning's message said it: what installed, what was
 // rolled back, what waits, each a line of its own (nullbill/nightly.py).
-const NIGHT_HEADS = [["installed", "Installed"], ["rolled_back", "Rolled back"], ["waits", "Waits for you"], ["failed", "Failed"]];
+const NIGHT_HEADS = [["installed", "Installed"], ["rolled_back", "Rolled back"], ["waits", "Waits for you"], ["failed", "Failed"], ["later", "Tries again next night"]];
 function renderNightlyLast(n) {
   const ended = n.ended;
   show("nightly-last", Boolean(ended));

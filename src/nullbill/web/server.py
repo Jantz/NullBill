@@ -135,15 +135,19 @@ NIGHTLY = "web/nightly.json"
 NIGHTLY_HOURS = range(3, 6)
 # The server's own parts of the night (nullbill/nightly.py), after the
 # update from main: this server's own pins, the host's Proxmox and Debian
-# updates, its restart when one is wanted, and the look after the restart.
-# Each part has its switch on the Updates page (NIGHTLY_PARTS).
+# updates, every check, the host's restart when one is wanted, and the look
+# after it. The switches on the Updates page are NIGHTLY_PARTS; the checks
+# run whichever of them is on.
 NIGHTLY_ACTIONS = {
     "pins": ["nightly", "pins"],
     "host-update": ["nightly", "host"],
+    "night-check": ["nightly", "check"],
     "host-reboot": ["nightly", "reboot"],
     "host-check": ["nightly", "after-reboot"],
 }
 NIGHTLY_PARTS = ("pins", "host", "reboot")
+# The night's message reaches the phone now (ntfy keeps it until then).
+MORNING_HOUR = 8
 # How a night ended, by the first of these its report holds.
 NIGHT_HOW = (("failed", ("failed", "rolled_back")), ("waits", ("waits",)), ("done", ("installed",)))
 # How long the page waits for the host's restart to take it down too,
@@ -301,7 +305,7 @@ FORESEEN_FROM = (
     "browser-ca/ca.crt",
 )
 # The runs that end with the checks, or are the checks.
-CHECKED = ("apply", "remove-guests", "verify")
+CHECKED = ("apply", "remove-guests", "verify", "night-check")
 # Answers worth the gzip: text of more than a packet or so.
 GZIP_FROM = 1400
 GZIP_KINDS = ("text/", "application/json", "application/manifest+json", "image/svg+xml")
@@ -2486,13 +2490,14 @@ class App:
             return False
         return read or action in POWER_ACTIONS
 
-    def tell(self, message: str, tag: str, title: str = "NullBill agent") -> None:
-        """One message to the owner's ntfy topic, or NullBillError."""
+    def tell(self, message: str, tag: str, title: str = "NullBill agent", at: float | None = None) -> None:
+        """One message to the owner's ntfy topic, or NullBillError. at: when
+        ntfy delivers it, for what need not wake anyone."""
         topic = Secrets(self.codec(self.home)).data.get("ntfy_topic")
         if not topic:
             raise NullBillError("the owner has no ntfy topic yet, so they could not be told; set a password on the page first")
         try:
-            self.send(NTFY + topic, message, {"Title": title, "Tags": tag})
+            self.send(NTFY + topic, message, {"Title": title, "Tags": tag} | ({"At": str(int(at))} if at else {}))
         except OSError as exc:
             raise NullBillError(f"could not tell the owner through ntfy ({exc}); nothing started") from exc
 
@@ -2731,9 +2736,10 @@ class App:
         from main (look for it; install it unless it asks the owner
         something; run setup when the server no longer follows the version),
         then this server's own parts (nullbill/nightly.py): new versions as
-        its own pins, the host's updates, its restart when one is wanted and
-        the look after it. In the morning one ntfy message says what was
-        installed, rolled back and what waits. Each minute takes the next
+        its own pins, the host's updates, every check, the host's restart
+        when one is wanted and the look after it. One ntfy message, for the
+        morning, says what was installed, rolled back and what waits, the
+        last once and then weekly. Each minute takes the next
         step, also after the page restarted (with an update, or with the
         host)."""
         record = self.nightly()
@@ -2759,7 +2765,7 @@ class App:
             report[kind] = [*(report.get(kind) or []), text]
             keep(report=report)
 
-        def end(how: str, text: str, tell: bool = False) -> None:
+        def end(how: str, text: str) -> None:
             # The update from main is done for tonight; the server's own parts follow.
             kind = {"done": "installed", "waits": "waits", "failed": "failed"}.get(how)
             if kind:
@@ -2770,7 +2776,7 @@ class App:
             job = self.jobs.get(record.get("job") or "")
             if job is None or job.state() == "done":
                 return False
-            end("failed", f"Tonight's {what} failed. Open Activity on the page to see why.", tell=True)
+            end("failed", f"Tonight's {what} failed. Open Activity on the page to see why.")
             return True
 
         def part(action: str, next_step: str) -> Job | None:
@@ -2788,7 +2794,7 @@ class App:
             job = self.jobs.get(record.get("job") or "")
             found = nightly.load(self.home, name)
             if job is not None and found is not None and float(found.get("at") or 0) >= job.started:
-                for kind in ("installed", "rolled_back", "waits", "failed"):
+                for kind in nightly.KINDS:
                     for line in found.get(kind) or []:
                         note(kind, line)
             elif job is not None and job.state() != "done":
@@ -2821,12 +2827,12 @@ class App:
             asks = [s for s in steps if s["asks"]]
             if asks:
                 names = ", ".join(f"{s['title']} {s['from']} to {s['to']}" for s in asks)
-                end("waits", f"An update of NullBill waits for your yes: {names}. Open Updates on the page.", tell=True)
+                end("waits", f"An update of NullBill waits for your yes: {names}. Open Updates on the page.")
                 return None
             if version.not_pins(self.repo, head, newest):
                 # Anyone who can push to main could otherwise run code as
                 # root here overnight: only the daily pins install unasked.
-                end("waits", f"An update of NullBill's own code waits for you: {newest[:12]}. Open Updates on the page.", tell=True)
+                end("waits", "An update of NullBill's own code waits for you. Open Updates on the page.")
                 return None
             try:
                 job = self.start("upgrade", by=NIGHTLY_BY, upgrade_to=newest)
@@ -2885,18 +2891,23 @@ class App:
             return None
         if step == "host":
             if parts["host"] and in_window:
-                return part("host-update", "reboot")
+                return part("host-update", "check")
+            keep(step="check")
+            return None
+        if step == "check":
+            if in_window:
+                return part("night-check", "reboot")
             keep(step="reboot")
             return None
         if step == "reboot":
-            wanted = (nightly.host_record(self.home).get("reboot") or []) if parts["reboot"] else []
+            # Without tonight's look at the host, whether one is wanted is asked there.
+            wanted = parts["reboot"] and (nightly.host_record(self.home).get("reboot") or not parts["host"])
             if wanted and in_window:
                 return part("host-reboot", "morning")
             keep(step="morning")
             return None
-        if step in ("pins-run", "host-update-run", "host-reboot-run"):
-            name = {"pins-run": "pins", "host-update-run": "host", "host-reboot-run": "reboot"}[step]
-            merged(name)
+        if step in ("pins-run", "host-update-run", "night-check-run", "host-reboot-run"):
+            merged({"pins-run": "pins", "host-update-run": "host", "night-check-run": "check", "host-reboot-run": "reboot"}[step])
             restarting = nightly.reboot_record(self.home)
             if step == "host-reboot-run" and float(restarting.get("at") or 0) >= self.jobs[record["job"]].started:
                 keep(step="rebooting", rebooted=restarting["at"])
@@ -2919,9 +2930,14 @@ class App:
             text = nightly.summary(report)
             how = next((h for h, kinds in NIGHT_HOW if any(report.get(k) for k in kinds)), "same")
             keep(step="done", ended={"how": how, "text": text or "Nothing new tonight.", "at": now})
-            if text:
+            said, told = nightly.news(report, record.get("told") or {}, now)
+            if said:
+                keep(told=told)
+                here = time.localtime(now)
+                late = here.tm_hour >= MORNING_HOUR
+                at = None if late else time.mktime((*here[:3], MORNING_HOUR, 0, 0, 0, 0, -1))
                 try:
-                    self.tell(text, "warning" if how == "failed" else "arrows_counterclockwise", "NullBill updates")
+                    self.tell(said, "warning" if how == "failed" else "arrows_counterclockwise", "NullBill updates", at=at)
                 except NullBillError as exc:
                     print(f"nullbill-web: {exc}", file=sys.stderr, flush=True)
         return None

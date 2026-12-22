@@ -54,6 +54,7 @@ DAEMONS = (
     "spiceproxy",
     "pve-lxc-syscalld",
 )
+UPDATE_TRIES = 10
 INST = re.compile(r"^Inst (\S+) (?:\[(\S+)\] )?\((\S+) ")
 REMV = re.compile(r"^Remv (\S+)")
 
@@ -88,7 +89,12 @@ def run(argv: list[str], check: bool = True) -> subprocess.CompletedProcess:
 
 
 def look() -> dict:
-    run([*APT, "update"])
+    # Again after a pause: the host's own daily apt run may hold the lists
+    # (DPkg::Lock::Timeout waits for dpkg's lock alone), or a mirror is away.
+    left = UPDATE_TRIES
+    while run([*APT, "update"], check=left == 1).returncode != 0:
+        left -= 1
+        time.sleep(30)
     return simulated(run([*APT, "-s", "-o", "Debug::NoLocking=1", "dist-upgrade"]).stdout)
 
 

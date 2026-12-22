@@ -12,6 +12,11 @@
 # by_hand: tools/pins leaves it; a person moves it with the work it needs.
 # stages: setup stages that take the pin beyond those whose playbooks hold it
 #   (nullbill/nightly.py works those out): a CI pool's image keeps no mark.
+# data: guests that hold this program's data beside its own. The night copies
+#   them too before a new version, and puts them back with it.
+# under: another program's version this one's counts under, as a key of the
+#   same file: PaperMC numbers its builds from the start for each Minecraft,
+#   so build 40 for a newer Minecraft is ahead of build 273 for an older one.
 # was: what a commit from before the key existed is taken to have pinned.
 debian:
   title: Debian in every guest
@@ -28,6 +33,8 @@ forgejo:
   key: forgejo_version
   hold: 1
   services: [forgejo]
+  # It moves its database when a new version first starts.
+  data: [postgres]
 forgejo-runner:
   title: Forgejo Runner
   file: ansible/roles/ci_runner/defaults/main.yml
@@ -109,12 +116,14 @@ paper:
   title: Paper
   file: src/nullbill/data/catalog.yaml
   key: games.minecraft.servers.paper.build
+  under: games.minecraft.servers.paper.version
   hold: 0
   services: [minecraft]
 fabric:
   title: Fabric's loader
   file: src/nullbill/data/catalog.yaml
   key: games.minecraft.servers.fabric.loader
+  under: games.minecraft.servers.fabric.version
   hold: 0
   services: [minecraft]
 terraria:

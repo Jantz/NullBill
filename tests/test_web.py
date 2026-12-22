@@ -22,7 +22,7 @@ from fixturedata import fixture_config, write_raw
 from gitrepos import commit, git, make
 from pinned import MINECRAFT
 
-from nullbill import applied, apply, browserca, direct, localpins, preview, release, sizes
+from nullbill import applied, apply, browserca, direct, localpins, preview, release, sizes, version
 from nullbill.errors import NullBillError, Refused
 from nullbill.model import build_model
 from nullbill.probe import parse
@@ -2989,7 +2989,7 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
     # Nothing is built: the night does nothing.
     assert app.scheduled(night(1)) is None and "day" not in app.nightly()
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
@@ -3002,10 +3002,13 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     first = git(app.repo, "rev-parse", "HEAD")
     code = owners_pins(app, client, work, install=False)
     ended = a_night(app, client, night(2))
-    assert ended["how"] == "waits" and "own code" in ended["text"] and code[:12] in ended["text"] and told == [ended["text"]]
-    assert git(app.repo, "rev-parse", "HEAD") == first and app.version_view()["pins_only"] is False
-    # Each morning says what waits.
-    assert a_night(app, client, night(3))["how"] == "waits" and told == [ended["text"]] * 2
+    assert ended["how"] == "waits" and "own code" in ended["text"] and told == [ended["text"]]
+    assert (
+        version.behind(app.repo, first, code) and git(app.repo, "rev-parse", "HEAD") == first and app.version_view()["pins_only"] is False
+    )
+    # Still waiting is no news the next morning, and is said again a week on.
+    assert a_night(app, client, night(3))["how"] == "waits" and told == [ended["text"]]
+    assert a_night(app, client, night(10))["how"] == "waits" and told == [ended["text"]] * 2
     owners_update(app, client)
     told.clear()
     # Then a small step of a pin: installed and set up by the night, to that commit and no further.
@@ -3024,7 +3027,7 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     ended = a_night(app, client, night(5))
     assert ended["how"] == "waits" and "Forgejo 15.0.12 to 17.0.1" in ended["text"] and told == [ended["text"]]
     assert git(app.repo, "rev-parse", "HEAD") == small
-    assert a_night(app, client, night(6))["how"] == "waits" and len(told) == 2
+    assert a_night(app, client, night(6))["how"] == "waits" and told == [ended["text"]]
     about = client.call("/api/state")[1]["version"]
     assert about["steps"] == [{"name": "forgejo", "title": "Forgejo", "from": "15.0.12", "to": "17.0.1", "asks": True}]
     assert about["nightly"]["enabled"] is True and about["nightly"]["ended"]["how"] == "waits"
@@ -3054,7 +3057,7 @@ def test_a_night_installs_nothing_but_pin_data_by_itself(installed, monkeypatch)
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3063,15 +3066,15 @@ def test_a_night_installs_nothing_but_pin_data_by_itself(installed, monkeypatch)
     commit(work, "forgejo_version: 15.0.12\n", "Forgejo 15.0.12", FORGEJO)
     code = commit(work, "- name: install\n", "Forgejo: a newer release", "ansible/roles/forgejo/tasks/main.yml")
     ended = a_night(app, client, night(1))
-    assert ended["how"] == "waits" and code[:12] in ended["text"] and told == [ended["text"]]
+    assert ended["how"] == "waits" and "own code" in ended["text"] and told == [ended["text"]]
     # Only the server's own parts ran: no update of NullBill, no setup run.
     assert git(app.repo, "rev-parse", "HEAD") == built
-    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update"}
+    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update", "night-check"}
     assert client.call("/api/state")[1]["version"]["pins_only"] is False
     # So does a pin whose value is not one.
     owners_update(app, client)
     commit(work, "forgejo_version: \"15.0.13{{ lookup('pipe', 'id') }}\"\n", "Forgejo", FORGEJO)
-    assert a_night(app, client, night(2))["how"] == "waits" and len(told) == 2
+    assert a_night(app, client, night(2))["how"] == "waits" and len(told) == 1
     assert git(app.repo, "rev-parse", "HEAD") == code
 
 
@@ -3079,7 +3082,7 @@ def test_a_night_whose_setup_run_fails_tells_the_owner(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3108,7 +3111,7 @@ def test_a_night_whose_setup_run_fails_tells_the_owner(installed, monkeypatch):
 def test_the_night_sets_up_only_what_the_night_installed(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": None)
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: None)
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3132,7 +3135,7 @@ def test_the_night_sets_up_only_what_the_night_installed(installed, monkeypatch)
 def test_an_update_that_did_not_finish_is_said_and_finished_by_the_next_try(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": None)
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: None)
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3259,7 +3262,7 @@ def test_the_morning_says_what_the_servers_own_parts_did(installed, monkeypatch)
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="": told.append((text, title)))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append((text, title)))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3270,7 +3273,7 @@ def test_the_morning_says_what_the_servers_own_parts_did(installed, monkeypatch)
     assert ended["how"] == "waits"
     text = "Installed:\n- Grafana 13.3.2\n- Loki 3.7.11\nWaits for you:\n- Proxmox updates wait: it would remove ifupdown2"
     assert ended["text"] == text and told == [(text, "NullBill updates")]
-    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update"}
+    assert {j.action for j in app.jobs.values() if j.by == "nightly"} == {"pins", "host-update", "night-check"}
 
 
 def test_the_owners_yes_installs_a_step_that_waits(installed, monkeypatch):

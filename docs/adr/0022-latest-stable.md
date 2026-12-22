@@ -335,6 +335,73 @@ the page, each part with its own switch on **Updates**):
 - Services restart at night for a new version, as before, and the host
   restarts at night when its kernel moved and nothing is in use.
 
+## Amendment, 2026-12-22: the night's own faults
+
+Status: accepted (the owner asked on 2026-12-22 for every part to be
+reworked; what the night may install by itself stays as decided on
+2026-11-18).
+
+### Context
+
+A read of the whole path before its first real night found it would have
+stopped at ordinary things:
+
+- `pct snapshot` refuses a container with a host folder mounted into it, so
+  Jellyfin, the files guest and the download client had no snapshot, and a
+  vzdump leaves the mounts out without saying so.
+- Whatever stood in the way before anything was changed (no room for a
+  copy, a backup that ran) marked the version as failed for good, so it
+  waited for the owner's yes.
+- A guest that somebody used was stopped under them, a guest on demand that
+  was off was set up but not checked, and a night whose job was killed half
+  way left the new version in with nobody to judge it.
+- A failed probe that would have passed a minute later rolled a version back.
+- The controller wrote what waits to `nullbill-updates.prom`, the file the
+  updates role's own metrics are in, so each wiped the other's.
+- Nothing ran the checks unless a setup run did.
+- The daily job on GitHub had moved nothing since it was made: one failing
+  test held back every pin.
+
+### Decision
+
+- `data/nb-guest-copy` on the host makes, puts back and deletes the copies.
+  For a container with host folders it shuts it down, takes the mounts out
+  of its settings (written to disk first), takes the snapshot, sets the
+  same mounts again and starts it if it ran. Where Proxmox cannot snapshot
+  it makes a backup, after checking that it has room. Copies are deleted
+  after a week.
+- Until the copies exist nothing has changed, so anything in the way only
+  puts the step off to the next night (`later`, on the page, not in the
+  message). So do a guest in use (`nb-busy`, or `nb-power status` for one
+  on demand; the owner's press on **Updates** goes ahead anyway) and the
+  nightly backup, which the night waits for up to 90 minutes.
+- Guests on demand are started for the stages and the checks after them and
+  stopped again at the end.
+- A step is written to `nightly/trying.json` before it changes anything. A
+  later night that finds one there runs it to its end, and takes it back
+  only within four hours of the copy: later the copy would undo what people
+  did since.
+- What fails is asked once more after two minutes, and only what fails
+  twice counts.
+- Pins that hold another's data move with it copied too (`data` in
+  pins.yaml: Forgejo and its database), and one that stands on another
+  (`under`: Paper and Fabric on Minecraft's version) counts as newer only
+  on the version it was made for.
+- A new part, **check**, runs every check each night, after the host's
+  updates. The owner hears of a check when it starts to fail and again
+  after a week.
+- The host's updates are followed by the checks. Nothing of the host's goes
+  back by itself, so what they broke is named.
+- The host restarts only when nobody uses any guest, not only when nobody
+  plays. After a week of nights in which something was in the way the
+  morning message says what.
+- One message, delivered at 08:00: what was done and what failed, and what
+  waits when it is new or a week old. `UpdatesWaiting` stays on the page.
+- On GitHub, `tools/pins bump --tested` finds the pin whose version fails
+  the tests and leaves out that one, and a failed job of `check.yml` starts
+  the job once more without the pins that job is about
+  (`tools/pins suspects`). One issue says what stayed behind.
+
 ## Not tested on Proxmox VE
 
 The upgrade script is tested in a Debian 12 container, the stage against
@@ -357,3 +424,5 @@ the page's own tests): not run on a real host are the snapshot and
 rollback around a pin, `nb-host-update` against real repositories, SSH
 coming back after pve-cluster's restart, DKMS for a new kernel, and the
 host's restart and the look after it.
+The 2026-12-22 amendment's `nb-guest-copy` ran against stand-ins for `pct`,
+`qm`, `pvesm` and `vzdump` only (`tests/test_guest_copy.py`).

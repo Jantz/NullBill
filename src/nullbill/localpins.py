@@ -89,6 +89,22 @@ def newer(version: str, than: str | None) -> bool:
     return than is None or pins.numbers(str(version)) > pins.numbers(str(than))
 
 
+def _ground(name: str, found: dict) -> str | None:
+    """The version an entry's own counts under (pins.yaml's `under`)."""
+    under = (pins.table().get(name) or {}).get("under")
+    edits = [e for e in found.get("edits") or [] if isinstance(e, dict)]
+    return next((str(e.get("value")) for e in edits if under and e.get("key") == under), None)
+
+
+def ahead(name: str, found: dict, than: str | None, ground: str | None) -> bool:
+    """Is an entry newer than a version? One that counts under another
+    program's (Paper's builds under each Minecraft) goes by that one first."""
+    own = _ground(name, found)
+    if own and ground and pins.numbers(own) != pins.numbers(ground):
+        return newer(own, ground)
+    return newer(found.get("version", ""), than)
+
+
 def _stamp(*files: Path) -> tuple:
     """Changes when one of the files does."""
     out: list[object] = []
@@ -106,7 +122,7 @@ def _stamp(*files: Path) -> tuple:
 # came from. The page works out what a setup run does from one Step per
 # playbook run, and each asks for its local pins: read afresh every time,
 # that parsed every role's defaults some sixty times for one page.
-_checkout_seen: tuple[tuple, dict[str, str]] | None = None
+_checkout_seen: tuple[tuple, dict[str, str], dict[str, str]] | None = None
 _values_seen: tuple[tuple, dict[str, dict[str, object]]] | None = None
 
 
@@ -114,24 +130,40 @@ def _pin_files() -> list[Path]:
     return [REPO_ROOT / file for file in sorted({pin["file"] for pin in pins.table().values()})]
 
 
-def checkout() -> dict[str, str]:
-    """Each pin's version in the checkout, read again only when a file that
-    holds one changed."""
+def _checkout() -> tuple[tuple, dict[str, str], dict[str, str]]:
+    """What the checkout pins, read again only when a file that holds a pin
+    changed: each version, and what a version counts under."""
     global _checkout_seen
     stamp, seen = _stamp(*_pin_files()), _checkout_seen
     if seen is None or seen[0] != stamp:
-        seen = _checkout_seen = (stamp, pins.current(pins.checkout(REPO_ROOT)))
-    return dict(seen[1])
+        read = pins.checkout(REPO_ROOT)
+        seen = _checkout_seen = (stamp, pins.current(read), pins.grounds(read))
+    return seen
+
+
+def checkout() -> dict[str, str]:
+    """Each pin's version in the checkout."""
+    return dict(_checkout()[1])
+
+
+def grounds(home: Path | None = None, repo: dict[str, str] | None = None) -> dict[str, str]:
+    """What each version that counts under another's counts under: in the
+    checkout, or with home as this server runs it."""
+    out = dict(_checkout()[2])
+    if home is not None:
+        installed = read(home)["installed"]
+        out |= {name: own for name in effective(home, repo) if (own := _ground(name, installed[name]))}
+    return out
 
 
 def effective(home: Path, repo: dict[str, str] | None = None) -> dict[str, list[Edit]]:
     """Per installed pin that is still newer than the checkout's, its edits.
     An entry that no longer checks is left out (and said on stderr): the
     checkout's pin stands."""
-    repo = checkout() if repo is None else repo
+    repo, under = checkout() if repo is None else repo, grounds()
     out = {}
     for name, found in read(home)["installed"].items():
-        if not isinstance(found, dict) or not newer(found.get("version", ""), repo.get(name)):
+        if not isinstance(found, dict) or not ahead(name, found, repo.get(name), under.get(name)):
             continue
         try:
             out[name] = as_edits(found)
@@ -204,13 +236,13 @@ def pending(home: Path, repo: dict[str, str] | None = None) -> dict[str, dict]:
     (`why: yes`) and versions that failed here (`why: failed`), each with
     title, from and to."""
     repo = checkout() if repo is None else repo
-    now, table, data = current(home, repo), pins.table(), read(home)
+    now, table, data, under = current(home, repo), pins.table(), read(home), grounds(home, repo)
     out = {}
     for name, step in data["waiting"].items():
-        if name in table and isinstance(step, dict) and newer(step.get("version", ""), now.get(name)):
+        if name in table and isinstance(step, dict) and ahead(name, step, now.get(name), under.get(name)):
             out[name] = {"title": table[name]["title"], "from": now.get(name), "to": str(step["version"]), "why": "yes"}
     for name, failed in data["failed"].items():
-        if name in table and isinstance(failed, dict) and newer(failed.get("version", ""), now.get(name)) and name not in out:
+        if name in table and isinstance(failed, dict) and ahead(name, failed, now.get(name), under.get(name)) and name not in out:
             out[name] = {
                 "title": table[name]["title"],
                 "from": now.get(name),
@@ -253,11 +285,11 @@ def mark_waiting(home: Path, name: str, edits: list[Edit], version: str) -> None
 
 def prune(home: Path, repo: dict[str, str] | None = None) -> list[str]:
     """Drop what the checkout caught up with; the names dropped."""
-    repo = checkout() if repo is None else repo
+    repo, under = checkout() if repo is None else repo, grounds()
     data, gone = read(home), []
     for section in ("installed", "waiting", "failed"):
         for name, found in list(data[section].items()):
-            if not isinstance(found, dict) or not newer(found.get("version", ""), repo.get(name)):
+            if not isinstance(found, dict) or not ahead(name, found, repo.get(name), under.get(name)):
                 data[section].pop(name)
                 gone.append(f"{section}/{name}")
     if gone:

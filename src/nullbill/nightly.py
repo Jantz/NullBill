@@ -7,6 +7,8 @@ job of its own, in its nightly window, by the switches on its Updates page:
         owner's yes
     nullbill nightly host               Proxmox VE's and Debian's point
         updates on the host (data/nb-host-update)
+    nullbill nightly check              every check, with what has started to
+        fail said once
     nullbill nightly reboot             the host's reboot, when one is
         wanted and nothing is in use
     nullbill nightly after-reboot       every guest that starts at boot is
@@ -14,7 +16,8 @@ job of its own, in its nightly window, by the switches on its Updates page:
 
 Each part writes what the owner should hear in the morning to
 $NULLBILL_HOME/nightly/<part>.json (`installed`, `rolled_back`, `waits`,
-`failed`, each a list of short lines), and what waits for the owner or keeps
+`failed`, each a list of short lines; `later`, what puts itself off to
+another night, is on the page alone), and what waits for the owner or keeps
 failing to the host's metrics (UpdatesWaiting).
 
 A pin moves under a guard: a copy of every guest its stages change (a PVE
@@ -23,37 +26,60 @@ that passed before and fails now, the guests and the pin back as they were
 and the version marked as failed here, so it is not tried again by itself.
 """
 
+import contextlib
 import json
 import os
+import re
 import shlex
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator
+from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
 
-from nullbill import applied, apply, backups, games, localpins, pins, preview, release, vendors
+from nullbill import applied, apply, backups, games, localpins, pins, power, preview, release, vendors
 from nullbill.errors import NullBillError
 from nullbill.home import REPO_ROOT
 from nullbill.results import Result
 
 DIR = "nightly"
-PARTS = ("pins", "host", "reboot", "after-reboot")
+PARTS = ("pins", "host", "check", "reboot", "after-reboot")
 SNAPSHOT = "nb-before-pins"
-# The host's own record of tonight's update, and the script that makes it.
-HOST_SCRIPT = "/usr/local/lib/nullbill/nb-host-update"
+# On the host while a part takes guests down and brings them back (at_work).
+AT_WORK = "/run/nullbill-nightly"
+# Scripts copied to the host before each use.
+LIB = "/usr/local/lib/nullbill"
+COPY_SCRIPT = "nb-guest-copy"
+UPDATE_SCRIPT = "nb-host-update"
+HOST_SCRIPT = f"{LIB}/{UPDATE_SCRIPT}"
+# The host's own record of tonight's update.
 HOST_RESULT = "/var/lib/nullbill/host-update.json"
 HOST_UNIT = "nb-host-update"
 HOST_RECORD = "host-update.json"
 REBOOT_RECORD = "host-reboot.json"
+# The step being installed, the copies kept for their week, and what failed
+# at the last run of the checks.
+TRYING = f"{DIR}/trying.json"
+COPIES = f"{DIR}/copies.json"
+CHECKED = f"{DIR}/checked.json"
 # pve-cluster restarts while it is upgraded, and root's keys live in
 # /etc/pve/priv: SSH is refused for some minutes, so the poll keeps asking.
 HOST_LIMIT_S = 3600
 POLL_S = 15
 BACKUP_MAX_AGE_S = 26 * 3600
+BACKUP_WAIT_S = 90 * 60
+RECHECK_S = 120
+# How long what the checks found stands for what fails before a change.
+FRESH_S = 1800
+# A guest goes back to its copy from before only within one night: later it
+# would lose what people did since.
+BACK_S = 4 * 3600
 BOOT_LIMIT_S = 1200
 GUESTS_LIMIT_S = 900
-TEXTFILE = "/var/lib/prometheus/node-exporter/nullbill-updates.prom"
+# nullbill-updates.prom is the updates role's own (nb-update-metrics).
+TEXTFILE = "/var/lib/prometheus/node-exporter/nullbill-waiting.prom"
+PLANNED = "/var/lib/prometheus/node-exporter/nullbill-restart.prom"
+WEEK_D = 7
 BOOT_ID = "cat /proc/sys/kernel/random/boot_id"
 
 
@@ -63,9 +89,11 @@ class Report:
     rolled_back: list[str] = field(default_factory=list)
     waits: list[str] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
+    # Put off to the next night by itself: on the page, not in the message.
+    later: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
-        return {"installed": self.installed, "rolled_back": self.rolled_back, "waits": self.waits, "failed": self.failed}
+        return asdict(self)
 
 
 @dataclass
@@ -107,11 +135,35 @@ def _record(home: Path, name: str) -> dict:
 
 
 def _keep(home: Path, name: str, data: dict) -> None:
+    (home / name).parent.mkdir(mode=0o700, exist_ok=True)
     tmp = home / f"{name}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(json.dumps(data) + "\n")
     tmp.replace(home / name)
+
+
+class NoCopy(NullBillError):
+    """No copy of a guest could be made, so it stays as it is."""
+
+
+def place_script(ctx: apply.Context, name: str) -> None:
+    text = resources.files("nullbill.data").joinpath(name).read_text()
+    path = f"{LIB}/{name}"
+    command = f"install -d -m 0755 {LIB} && cat > {path}.new && chmod 0755 {path}.new && mv {path}.new {path}"
+    rc, out, err = ctx.reach.host(command, stdin=text, timeout=120)
+    if rc != 0:
+        raise NullBillError(f"could not place {name} on the host: {(err.strip() or out.strip())[:200]}")
+
+
+def host_json(ctx: apply.Context, argv: str, timeout: int = 900, script: str = UPDATE_SCRIPT) -> dict:
+    rc, out, err = ctx.reach.host(f"{LIB}/{script} {argv}", timeout=timeout)
+    if rc != 0:
+        raise NullBillError(f"{script} {argv.split()[0]}: {(err.strip() or out.strip() or f'exit {rc}')[-300:]}")
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        raise NullBillError(f"{script} {argv.split()[0]} answered {out.strip()[:200]!r}") from exc
 
 
 # --- Pins --------------------------------------------------------------------
@@ -142,40 +194,166 @@ def foreseen(ctx: apply.Context) -> list[apply.Step]:
 
 
 def copy_guest(ctx: apply.Context, name: str) -> dict:
-    """A copy of a guest before its new versions, as for the Debian upgrade
-    (apply.release_copy): a PVE snapshot, else a backup. The snapshot of the
-    night before is replaced."""
-    tool, vmid = apply.guest_tool(ctx, name), ctx.bare["guests"][name]["vmid"]
-    rc, out, _ = ctx.reach.host(f"{tool} status {vmid}", timeout=60)
-    running = rc == 0 and "running" in out
-    ctx.reach.host(f"{tool} listsnapshot {vmid} | grep -qw {SNAPSHOT} && {tool} delsnapshot {vmid} {SNAPSHOT}", timeout=900)
-    rc, out, err = ctx.reach.host(f"{tool} snapshot {vmid} {SNAPSHOT} --description 'NullBill, before new versions'", timeout=900)
-    if rc == 0:
-        return {"kind": "snapshot", "name": SNAPSHOT, "running": running}
-    why = [f"snapshot: {(err.strip() or out.strip() or f'exit {rc}').splitlines()[-1][:200]}"]
-    for storage in ([backups.STORAGE] if backups.enabled(ctx.plan) else []) + ["local"]:
-        argv = ["vzdump", str(vmid), "--storage", storage, "--mode", "snapshot", "--notes-template", "{{guestname}}, before new versions"]
-        rc, out, err = ctx.reach.host(shlex.join(argv), timeout=apply.COPY_S)
-        if rc == 0:
-            return {"kind": "backup", "storage": storage, "running": running}
-        why.append(f"backup to {storage}: {(err.strip() or out.strip() or f'exit {rc}').splitlines()[-1][:200]}")
-    raise NullBillError(f"{name}: no copy could be made ({'; '.join(why)})")
+    """A copy of a guest before its new versions: a PVE snapshot, else a
+    backup (data/nb-guest-copy). The snapshot of the night before is
+    replaced."""
+    storages = ([backups.STORAGE] if backups.enabled(ctx.plan) else []) + ["local"]
+    argv = ["take", SNAPSHOT, str(ctx.bare["guests"][name]["vmid"]), *storages]
+    try:
+        return host_json(ctx, shlex.join(argv), timeout=apply.COPY_S, script=COPY_SCRIPT)
+    except NullBillError as exc:
+        raise NoCopy(f"{name} could not be copied first ({exc.messages[0]})") from exc
 
 
-def put_back(ctx: apply.Context, name: str, copy: dict) -> str:
-    """A guest as its snapshot holds it, running again only if it was."""
-    if copy["kind"] != "snapshot":
-        return f"{name}'s backup from before is on {copy['storage']}"
-    tool, vmid = apply.guest_tool(ctx, name), ctx.bare["guests"][name]["vmid"]
-    start = f" && {tool} start {vmid}" if copy.get("running") else ""
-    rc, out, err = ctx.reach.host(f"{{ {tool} stop {vmid} 2>/dev/null || true; }} && {tool} rollback {vmid} {SNAPSHOT}{start}", timeout=900)
-    if rc != 0:
-        return f"putting {name} back from its snapshot failed ({(err.strip() or out.strip())[:200]})"
-    return ""
+def put_back(ctx: apply.Context, copies: dict[str, dict]) -> list[str]:
+    """The guests as their snapshots hold them, together, running again if
+    they ran; what the owner should know about any that is not."""
+    guests = ctx.bare["guests"]
+    notes = [f"{name}'s backup from before is on {c['storage']}" for name, c in copies.items() if c["kind"] != "snapshot"]
+    names = {str(guests[n]["vmid"]): n for n, c in copies.items() if c["kind"] == "snapshot"}
+    if not names:
+        return notes
+    ran = [f"{vmid}:on" if copies[name].get("running") else vmid for vmid, name in names.items()]
+    try:
+        found = host_json(ctx, shlex.join(["back", SNAPSHOT, *ran]), timeout=3600, script=COPY_SCRIPT)
+    except NullBillError as exc:
+        return [*notes, f"putting {' and '.join(names.values())} back failed ({exc.messages[0]})"]
+    return notes + [f"putting {names.get(vmid, vmid)} back failed ({why})" for vmid, why in (found.get("failed") or {}).items()]
+
+
+def keep_copies(home: Path, copies: dict[str, dict], titles: str, at: float) -> None:
+    """Written down, so that each goes after its week (drop_copies)."""
+    _keep(home, COPIES, _record(home, COPIES) | {name: copy | {"at": at, "for": titles} for name, copy in copies.items()})
+
+
+def drop_copies(night: Night, ctx: apply.Context) -> None:
+    """Delete the copies from before a new version that have had their week:
+    a snapshot grows with all that changes after it. PBS prunes its own."""
+    record = _record(night.home, COPIES)
+    left = dict(record)
+    for name, copy in record.items():
+        guest = ctx.bare["guests"].get(name) or {}
+        if "vmid" in guest and night.clock() - float(copy.get("at") or 0) < release.KEEP_COPY_S:
+            continue
+        what = copy.get("name") if copy.get("kind") == "snapshot" else copy.get("volume")
+        if what and "vmid" in guest:
+            try:
+                host_json(ctx, shlex.join(["drop", str(guest["vmid"]), what]), script=COPY_SCRIPT)
+            except NullBillError as exc:
+                night.say(
+                    f"pins: could not delete {name}'s copy from before {copy.get('for')} ({exc.messages[0]}); the next night tries again"
+                )
+                continue
+            night.say(f"pins: deleted {name}'s copy from before {copy.get('for')}, a week on")
+        left.pop(name)
+    if left != record:
+        _keep(night.home, COPIES, left)
 
 
 def failing(results: list[Result]) -> set[str]:
     return {r.name for r in results if r.status == "FAIL"}
+
+
+def check(night: Night, ctx: apply.Context, known: set[str] | None = None) -> set[str]:
+    """Every check's failures now, written down for the night's own check
+    (run_check). known: what failed before; when more fails than that, the
+    checks run once more after a pause and only what fails twice counts: of
+    some four hundred probes one can miss its moment while a guest has just
+    started."""
+    found = failing(night.verify(ctx))
+    if found - (known or set()):
+        night.say(f"checks: {len(found)} failed; asking once more in {RECHECK_S // 60} minutes")
+        night.sleep(RECHECK_S)
+        found &= failing(night.verify(ctx))
+    _keep(night.home, CHECKED, _record(night.home, CHECKED) | {"at": night.clock(), "failing": sorted(found)})
+    return found
+
+
+def checked(night: Night, ctx: apply.Context) -> set[str]:
+    """What fails now: the last look when it is fresh. Whatever the night
+    changes is followed by a look of its own."""
+    last = _record(night.home, CHECKED)
+    known = set(last.get("failing") or [])
+    if 0 <= night.clock() - float(last.get("at") or 0) < FRESH_S:
+        return known
+    night.say("checks: running them")
+    return check(night, ctx, known)
+
+
+# --- What is in use ----------------------------------------------------------
+
+
+# nb-busy's answer for a guest whose service has none of its own: another
+# guest's connection to PostgreSQL is no person's.
+CONNECTIONS = re.compile(r"\d+ connections?")
+
+
+def in_use(ctx: apply.Context, names: list[str] | None = None) -> dict[str, str]:
+    """The running guests somebody uses now, each with how: a shell or a
+    tmux session, a film, players, a CI job, a package being installed. On
+    demand ones as nb-power last saw them, the others asked by nb-busy; one
+    that cannot be asked counts as used."""
+    out: dict[str, str] = {}
+    guests = {n: g for n, g in ctx.bare["guests"].items() if names is None or n in names}
+    demand = power.on_demand(ctx.bare)
+    if demand.keys() & guests.keys():
+        found = power.status(ctx.target, lambda _t, command: ctx.reach.host(command))
+        for group in (found or {}).get("groups", []):
+            for guest in group["guests"]:
+                if guest["name"] in guests and group.get("busy"):
+                    out[guest["name"]] = group["busy"][0]
+        if found is None:
+            out |= dict.fromkeys(sorted(demand.keys() & guests.keys())[:1], "the host does not say what runs on demand")
+    ask = {str(g["vmid"]): n for n, g in guests.items() if n not in demand and g["kind"] == "lxc"}
+    pools = {n: g["clone_vmids"].split("-") for n, g in guests.items() if n not in demand and g.get("clone_vmids")}
+    if ask:
+        rc, said, _ = ctx.reach.host(f"{BUSY_LOOK} {shlex.join(ask)}; do {BUSY_ASK}; done", timeout=600)
+        if rc != 0:
+            out.setdefault(next(iter(ask.values())), "the host does not answer")
+        for line in said.splitlines() if rc == 0 else []:
+            vmid, _, why = line.partition(" ")
+            if vmid in ask and why.strip() and not CONNECTIONS.fullmatch(why.strip()):
+                out.setdefault(ask[vmid], why.strip()[:120])
+    if pools:
+        rc, said, _ = ctx.reach.host("qm list | awk '$3 == \"running\" { print $1 }'", timeout=60)
+        up = [int(v) for v in said.split() if v.isdigit()] if rc == 0 else []
+        for name, (first, last) in pools.items():
+            jobs = sum(1 for v in up if int(first) <= v <= int(last))
+            if jobs:
+                out[name] = f"{jobs} CI job{'' if jobs == 1 else 's'} running"
+    return out
+
+
+BUSY_LOOK = "for id in"
+BUSY_ASK = (
+    'pct status "$id" | grep -q running || continue; '
+    'out=$(timeout 60 pct exec "$id" -- /usr/local/sbin/nb-busy 2>/dev/null); rc=$?; '
+    'case $rc in 0) printf "%s\\n" "$out" | sed "/^$/d; s/^/$id /";; 126 | 127) ;; *) echo "$id does not answer";; esac'
+)
+
+
+def used(found: dict[str, str]) -> str:
+    return ", ".join(f"{name}: {why}" for name, why in found.items())
+
+
+def wait_for_backup(night: Night, ctx: apply.Context) -> bool:
+    """The nightly backup starts at two and holds each guest's lock while it
+    copies it: wait for its end, and False when it goes on too long."""
+    end, said = night.clock() + BACKUP_WAIT_S, False
+    while backup_running(ctx):
+        if night.clock() >= end:
+            return False
+        if not said:
+            night.say("a backup is running; waiting for its end")
+            said = True
+        night.sleep(60)
+    return True
+
+
+BACKUP_WAITS = "a backup was still running"
+
+
+# --- One new version ----------------------------------------------------------
 
 
 def released(ctx: apply.Context) -> list[str]:
@@ -197,6 +375,15 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
     if waiting:
         report.waits.append("New versions wait until setup has upgraded Debian in every guest")
         return report
+    place_script(ctx, COPY_SCRIPT)
+    drop_copies(night, ctx)
+    if yes is not None and backup_running(ctx):
+        # The owner waits in front of the page: say so now, not in an hour.
+        raise NullBillError("a backup is running, and it holds the guests; press Install again when it has ended")
+    if not wait_for_backup(night, ctx):
+        report.later.append(f"New versions wait for the next night: {BACKUP_WAITS}")
+        return report
+    finish(night, report)
     data = localpins.read(home)
     offered: dict[str, list[localpins.Edit]] = {}
     if yes is not None:
@@ -247,91 +434,175 @@ def run_pins(night: Night, yes: list[str] | None = None) -> Report:
         report.waits.append(f"New versions wait: {exc.messages[0]}")
         return report
     built = set(apply.built_guests(home, ctx.bare) or [])
-    night.say("pins: running the checks before anything changes")
-    before = failing(night.verify(ctx))
     for group in pins.groups(list(by_name)):
-        install_group(night, [by_name[n] for n in group], steps, built, before, table, report)
+        install_group(night, [by_name[n] for n in group], steps, built, table, report, asked=yes is not None)
     return report
 
 
+@dataclass
+class Try:
+    """One step of new versions on its way in, kept in TRYING until it is
+    in or taken back: a night that was stopped half way is finished by the
+    next (finish)."""
+
+    titles: str
+    versions: dict[str, str]
+    edits: dict[str, list[list]]
+    was: dict[str, dict | None]
+    stages: list[str]
+    guests: list[str]
+    copies: dict[str, dict]
+    before: list[str]
+    at: float
+
+
 def install_group(
-    night: Night, group: list[dict], steps: list[apply.Step], built: set[str], before: set[str], table: dict, report: Report
+    night: Night, group: list[dict], steps: list[apply.Step], built: set[str], table: dict, report: Report, asked: bool = False
 ) -> None:
-    home = night.home
-    ctx = night.context()
+    """One step: a copy of every guest it changes, the stages, the checks,
+    and back when one fails. Until the copies are made nothing has changed,
+    so whatever stands in the way only puts it off to the next night.
+    asked: the owner pressed the button now, also over someone's film."""
+    home, ctx = night.home, night.context()
+    names = [s["name"] for s in group]
     edits = [e for s in group for e in s["edits"]]
     reached = touched(edits, steps, ctx.model)
-    stages = {s.stage for s in reached} | {stage for s in group for stage in table[s["name"]].get("stages", [])}
+    stages = {s.stage for s in reached} | {stage for name in names for stage in table[name].get("stages", [])}
     titles = ", ".join(f"{s['title']} {s['to']}" for s in group)
-    was = {s["name"]: localpins.read(home)["installed"].get(s["name"]) for s in group}
-    for s in group:
-        localpins.mark_installed(home, s["name"], s["edits"], s["to"])
     if not stages:
         night.say(f"pins: {titles}: nothing this server runs uses it yet; setup takes it when something does")
-        report.installed.append(f"{titles} (for what setup makes next)")
+        for s in group:
+            localpins.mark_installed(home, s["name"], s["edits"], s["to"])
         return
     # A CI pool's image is baked again by its stage, with the pins from
     # before after a failure; it has no copy.
     planned = ctx.bare["guests"]
-    guests = sorted({s.machine for s in reached if s.machine in built and "vmid" in planned.get(s.machine, {})})
-    copies: dict[str, dict] = {}
+    # Those that hold its data first: they are back, and up, before it is.
+    data = [g for name in names for g in table[name].get("data", [])]
+    guests = [*data, *sorted({s.machine for s in reached if s.machine} - set(data))]
+    guests = [g for g in guests if g in built and "vmid" in planned.get(g, {})]
     why = ""
+    away = apply.card_away(ctx)
+    busy = {} if asked else in_use(ctx, guests)
+    if away.keys() & set(guests):
+        why = "the desktop has the graphics card"
+    elif busy:
+        why = f"in use ({used(busy)})"
+    if why:
+        put_off(night, titles, why, report)
+        return
+    before = checked(night, ctx)
+    copies: dict[str, dict] = {}
     try:
         for name in guests:
             copies[name] = copy_guest(ctx, name)
             night.say(f"pins: copied {name} ({copies[name]['kind']}) before {titles}")
-    except NullBillError as exc:
-        why = exc.messages[0]
-    if not why:
-        night.say(f"pins: installing {titles}: stages {', '.join(n for n, _ in apply.STAGES if n in stages)}")
+        keep_copies(home, copies, titles, night.clock())
+        # On for the stages and for the checks after them, which would skip
+        # a guest that is off; off again at the end.
+        apply.ensure_on(ctx, "pins", guests)
+    except (NullBillError, apply.CardBusy) as exc:
+        apply.end_hold(ctx)
+        put_off(night, titles, exc.messages[0] if isinstance(exc, NullBillError) else str(exc), report)
+        return
+    installed = localpins.read(home)["installed"]
+    one = Try(
+        titles=titles,
+        versions={s["name"]: s["to"] for s in group},
+        edits={s["name"]: [list(e) for e in s["edits"]] for s in group},
+        was={name: installed.get(name) for name in names},
+        stages=sorted(stages),
+        guests=guests,
+        copies=copies,
+        before=sorted(before),
+        at=night.clock(),
+    )
+    attempt(night, one, report)
+
+
+def put_off(night: Night, titles: str, why: str, report: Report) -> None:
+    night.say(f"pins: {titles} waits for the next night: {why}")
+    report.later.append(f"{titles}: {why}")
+
+
+def attempt(night: Night, one: Try, report: Report) -> None:
+    home = night.home
+    _keep(home, TRYING, asdict(one))
+    for name, version in one.versions.items():
+        localpins.mark_installed(home, name, [tuple(e) for e in one.edits[name]], version)
+    ctx, why = night.context(), ""
+    night.say(f"pins: installing {one.titles}: stages {', '.join(n for n, _ in apply.STAGES if n in one.stages)}")
+    try:
         try:
-            run = night.context()
-            apply.run_apply(run, only=stages)
-            new = failing(night.verify(run)) - before
+            apply.run_apply(ctx, only=set(one.stages), hold=True)
+            apply.ensure_on(ctx, "pins", one.guests)
+            new = check(night, ctx, set(one.before)) - set(one.before)
             if new:
                 why = f"checks failed after it: {', '.join(sorted(new)[:3])}"
-        except Exception as exc:
-            why = (exc.messages[0] if isinstance(exc, NullBillError) else f"{type(exc).__name__}: {exc}")[:300]
+        finally:
+            apply.end_hold(ctx)
+    except Exception as exc:
+        why = (exc.messages[0] if isinstance(exc, NullBillError) else f"{type(exc).__name__}: {exc}")[:300]
     if not why:
-        report.installed.append(titles)
-        night.say(f"pins: {titles} installed; each guest's copy is kept until the next new version")
+        (home / TRYING).unlink(missing_ok=True)
+        report.installed.append(one.titles)
+        night.say(f"pins: {one.titles} installed; each guest's copy is kept for a week, or until the next new version")
         return
-    night.say(f"pins: {titles} failed: {why}; putting everything back")
-    notes = [put_back(ctx, name, copy) for name, copy in copies.items()]
-    for s in group:
-        localpins.mark_failed(home, s["name"], s["to"], why, was[s["name"]], s["edits"])
+    if ctx.reach.host("true", timeout=60)[0] != 0:
+        # Neither forward nor back without the host: the next night goes on.
+        report.failed.append(
+            f"{one.titles}: the host stopped answering while it was installed; the next night finishes it or takes it back"
+        )
+        return
+    take_back(night, one, why, report)
+
+
+def take_back(night: Night, one: Try, why: str, report: Report) -> None:
+    home = night.home
+    night.say(f"pins: {one.titles} failed: {why}; putting everything back")
+    ctx = night.context()
+    if night.clock() - one.at < BACK_S:
+        notes = put_back(ctx, one.copies)
+    else:
+        # Found by a later night: people have used the guests since.
+        notes = [f"the copies of {' and '.join(one.copies)} from before are kept, not put back, since they are from an earlier night"]
+    for name, version in one.versions.items():
+        localpins.mark_failed(home, name, version, why, one.was[name], [tuple(e) for e in one.edits[name]])
     # What has no snapshot (the host, a guest copied as a backup, a CI image)
     # is set up again with the versions from before.
     try:
-        apply.run_apply(night.context(), only=stages)
+        apply.run_apply(night.context(), only=set(one.stages))
+        still = check(night, night.context(), set(one.before)) - set(one.before)
+        if still:
+            notes.append(f"still failing with the versions from before: {', '.join(sorted(still)[:3])}")
     except Exception as exc:
         notes.append(f"setting up again with the versions from before failed too ({str(exc)[:200]})")
+    (home / TRYING).unlink(missing_ok=True)
     said = "; ".join(n for n in notes if n)
-    report.rolled_back.append(f"{titles}: {why}" + (f". {said}" if said else ""))
+    report.rolled_back.append(f"{one.titles}: {why}" + (f". {said}" if said else ""))
+
+
+def finish(night: Night, report: Report) -> None:
+    """A step an earlier night began and did not end (the run was stopped,
+    the power went): once more to its end, checks included."""
+    found = _record(night.home, TRYING)
+    if not found:
+        return
+    try:
+        one = Try(**found)
+    except TypeError:
+        (night.home / TRYING).unlink(missing_ok=True)
+        return
+    now = localpins.current(night.home)
+    if any(pins.numbers(now.get(name, "")) > pins.numbers(version) for name, version in one.versions.items()):
+        # Update NullBill brought a newer one since, and setup ran with it.
+        (night.home / TRYING).unlink(missing_ok=True)
+        return
+    night.say(f"pins: {one.titles} was being installed when an earlier night ended; finishing it")
+    attempt(night, one, report)
 
 
 # --- The host ----------------------------------------------------------------
-
-
-def script() -> str:
-    return resources.files("nullbill.data").joinpath("nb-host-update").read_text()
-
-
-def place_script(ctx: apply.Context) -> None:
-    command = f"install -d -m 0755 {os.path.dirname(HOST_SCRIPT)} && cat > {HOST_SCRIPT}.new && chmod 0755 {HOST_SCRIPT}.new"
-    rc, out, err = ctx.reach.host(f"{command} && mv {HOST_SCRIPT}.new {HOST_SCRIPT}", stdin=script(), timeout=120)
-    if rc != 0:
-        raise NullBillError(f"could not place nb-host-update on the host: {(err.strip() or out.strip())[:200]}")
-
-
-def host_json(ctx: apply.Context, argv: str, timeout: int = 900) -> dict:
-    rc, out, err = ctx.reach.host(f"{HOST_SCRIPT} {argv}", timeout=timeout)
-    if rc != 0:
-        raise NullBillError(f"nb-host-update {argv} failed: {(err.strip() or out.strip())[-300:]}")
-    try:
-        return json.loads(out.strip().splitlines()[-1])
-    except (ValueError, IndexError) as exc:
-        raise NullBillError(f"nb-host-update {argv} answered {out.strip()[:200]!r}") from exc
 
 
 def host_failed(home: Path, why: str, needs_owner: bool) -> None:
@@ -342,17 +613,32 @@ def host_failed(home: Path, why: str, needs_owner: bool) -> None:
 
 def run_host(night: Night) -> Report:
     """Proxmox VE's and Debian's point updates on the host."""
-    report, home = Report(), night.home
+    report = Report()
     ctx = night.context()
-    place_script(ctx)
+    if not wait_for_backup(night, ctx):
+        report.later.append(f"Proxmox updates wait for the next night: {BACKUP_WAITS}")
+        return report
+    try:
+        update_host(night, ctx, report)
+    except NullBillError as exc:
+        why = f"Proxmox updates failed: {exc.messages[0]}"
+        report.failed.append(why)
+        host_failed(night.home, why, needs_owner=False)
+    return report
+
+
+def update_host(night: Night, ctx: apply.Context, report: Report) -> None:
+    home = night.home
+    place_script(ctx, UPDATE_SCRIPT)
     found = host_json(ctx, "look", timeout=900)
     if found.get("refused"):
         why = f"Proxmox updates wait: {found['refused']}"
         report.waits.append(why)
         host_failed(home, why, needs_owner=True)
-        return report
+        return
     moved = (found.get("upgrades") or []) + (found.get("installs") or [])
     if moved:
+        before = checked(night, ctx)
         night.say(f"host: installing {len(moved)} packages")
         start = f"systemctl reset-failed {HOST_UNIT} 2>/dev/null; rm -f {HOST_RESULT}; "
         start += f"systemd-run --quiet --unit {HOST_UNIT} {HOST_SCRIPT} install"
@@ -363,14 +649,28 @@ def run_host(night: Night) -> Report:
             report.failed.append(why)
             host_failed(home, why, needs_owner=state == "refused")
             after_host(night, ctx, report)
-            return report
+            return
         report.installed.append(f"Proxmox and Debian updates on the host ({len(moved)} packages)")
     after_host(night, ctx, report)
+    if moved:
+        # Nothing of the host's goes back by itself, so the owner hears of it.
+        new = check(night, night.context(), before) - before
+        if new:
+            report.failed.append(f"After the host's updates, {count(new)} that passed before: {first(new)}")
+            tell_later(home, new, night.clock())
     record = _record(home, HOST_RECORD)
     for key in ("failed", "failures", "needs_owner"):
         record.pop(key, None)
     _keep(home, HOST_RECORD, record | {"at": time.time()})
-    return report
+
+
+def count(names: set[str] | list[str]) -> str:
+    return f"{len(names)} check{' fails' if len(names) == 1 else 's fail'}"
+
+
+def first(names: set[str] | list[str]) -> str:
+    more = f" and {len(names) - 3} more" if len(names) > 3 else ""
+    return ", ".join(sorted(names)[:3]) + more
 
 
 def poll_host(night: Night, ctx: apply.Context) -> tuple[str, str]:
@@ -379,7 +679,7 @@ def poll_host(night: Night, ctx: apply.Context) -> tuple[str, str]:
     end, last, quiet = night.clock() + HOST_LIMIT_S, "", False
     while True:
         night.sleep(POLL_S)
-        rc, out, _ = ctx.reach.host(f"systemctl is-active {HOST_UNIT} || true; cat {HOST_RESULT} 2>/dev/null", timeout=60)
+        rc, out, _ = ctx.reach.host(f"systemctl is-active {HOST_UNIT} || true; cat {HOST_RESULT} 2>/dev/null || true", timeout=60)
         if rc != 0:
             if not quiet:
                 night.say("host: no answer over SSH while Proxmox restarts its services; asking again")
@@ -424,25 +724,6 @@ def after_host(night: Night, ctx: apply.Context, report: Report) -> None:
 # --- The host's reboot -------------------------------------------------------
 
 
-def players(ctx: apply.Context) -> list[str]:
-    """The game servers with players on them now."""
-    out = []
-    for name in games.planned(ctx.bare, ctx.model):
-        vmid = ctx.bare["guests"][name]["vmid"]
-        rc, said, _ = ctx.reach.host(f"pct status {vmid}", timeout=60)
-        if rc != 0 or "running" not in said:
-            continue
-        rc, said, _ = ctx.reach.host(f"pct exec {vmid} -- nb-game players", timeout=60)
-        try:
-            count = int(said.strip()) if rc == 0 else -1
-        except ValueError:
-            count = -1
-        # A server that does not answer may have players: it counts.
-        if count != 0:
-            out.append(name)
-    return out
-
-
 def backup_running(ctx: apply.Context) -> bool:
     rc, out, _ = ctx.reach.host("pvesh get /nodes/localhost/tasks --source active --output-format json", timeout=60)
     try:
@@ -470,22 +751,28 @@ def backup_age(ctx: apply.Context, now: float) -> float | None:
 
 def run_reboot(night: Night) -> Report:
     """Reboot the host when a new kernel or microcode waits, and only when
-    nothing is in use: no players, no backup running, and backups younger
-    than 26 hours. Otherwise the next night tries again."""
+    nothing is in use (in_use), no backup runs, and backups are younger than
+    26 hours. Otherwise the next night tries again, and the owner hears of
+    it once it has waited for a week."""
     report, home = Report(), night.home
     ctx = night.context()
-    place_script(ctx)
+    place_script(ctx, UPDATE_SCRIPT)
     found = host_json(ctx, "reboot", timeout=1800)
     wanted = found.get("reboot") or []
+    record = _record(home, HOST_RECORD)
     if not wanted:
         night.say("reboot: nothing waits for a restart of the host")
+        if record.pop("reboot_since", None):
+            _keep(home, HOST_RECORD, record)
         return report
+    since = float(record.get("reboot_since") or night.clock())
+    _keep(home, HOST_RECORD, record | {"reboot": wanted, "reboot_since": since})
     why = []
     if found.get("dkms_missing"):
         why.append(f"{', '.join(found['dkms_missing'])} is not built for kernel {found.get('kernel')}")
-    busy = players(ctx)
+    busy = in_use(ctx)
     if busy:
-        why.append(f"players are on {', '.join(busy)}")
+        why.append(f"in use: {used(busy)}")
     if backup_running(ctx):
         why.append("a backup is running")
     if backups.enabled(ctx.plan):
@@ -493,29 +780,37 @@ def run_reboot(night: Night) -> Report:
         if age is None or age > BACKUP_MAX_AGE_S:
             why.append("the last backup is older than 26 hours" if age is not None else "no backup is known")
     if why:
-        report.waits.append(f"The host's restart for {', '.join(wanted)} waits for another night: {'; '.join(why)}")
+        line = f"The host's restart for {', '.join(wanted)} waits for another night: {'; '.join(why)}"
+        days = int((night.clock() - since) // 86400)
+        if days < WEEK_D or days % WEEK_D:
+            report.later.append(line)
+        else:
+            report.waits.append(f"{line}. It has waited for {days} days; restart the host yourself when it suits you")
         return report
     rc, boot, _ = ctx.reach.host(BOOT_ID, timeout=60)
     if rc != 0:
         raise NullBillError("could not read the host's boot id")
     _keep(home, REBOOT_RECORD, {"at": night.clock(), "boot_id": boot.strip(), "for": wanted})
     # Later, so this job ends and says so before the host takes NullBill's
-    # own container down with everything else.
-    apply.host_out(ctx, "host", "systemd-run --quiet --on-active=60 --unit nb-host-reboot systemctl reboot")
+    # own container down with everything else. The alert that names a start
+    # of the host leaves out one the night planned (PLANNED).
+    planned = f"printf 'nb_pve_restart_planned_timestamp_seconds %s\\n' \"$(date +%s)\" > {PLANNED}.tmp && mv {PLANNED}.tmp {PLANNED}"
+    apply.host_out(ctx, "host", f"{planned}; systemd-run --quiet --on-active=60 --unit nb-host-reboot systemctl reboot")
     report.installed.append(f"The host restarts for {', '.join(wanted)}")
     night.say(f"reboot: the host restarts in a minute for {', '.join(wanted)}; NullBill checks everything after")
     return report
 
 
-def onboot_guests(ctx: apply.Context) -> dict[str, str]:
-    """Each guest set to start at boot, by VMID, with its state."""
+def onboot_guests(ctx: apply.Context) -> dict[str, str] | None:
+    """Each guest set to start at boot, by VMID, with its state; None when
+    the host does not say."""
     command = (
         "for f in $(grep -l '^onboot: 1' /etc/pve/lxc/*.conf /etc/pve/qemu-server/*.conf 2>/dev/null); do "
         'id=$(basename "$f" .conf); case "$f" in */lxc/*) t=pct;; *) t=qm;; esac; '
         'echo "$id $($t status "$id" | sed "s/^status: //")"; done'
     )
     rc, out, _ = ctx.reach.host(command, timeout=120)
-    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line) if rc == 0 else {}
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line) if rc == 0 else None
 
 
 def run_after_reboot(night: Night) -> Report:
@@ -535,19 +830,60 @@ def run_after_reboot(night: Night) -> Report:
         night.sleep(POLL_S)
     end = night.clock() + GUESTS_LIMIT_S
     while True:
-        down = {vmid: state for vmid, state in onboot_guests(ctx).items() if state.strip() != "running"}
-        if not down or night.clock() >= end:
+        found = onboot_guests(ctx)
+        down = {vmid: state for vmid, state in (found or {}).items() if state.strip() != "running"}
+        if (found is not None and not down) or night.clock() >= end:
             break
         night.sleep(POLL_S)
+    if found is None:
+        report.failed.append("After the host's restart, it did not say which guests run")
     if down:
         names = {str(g.get("vmid")): name for name, g in ctx.bare["guests"].items()}
         report.failed.append(f"After the host's restart, these did not start: {', '.join(names.get(v, v) for v in sorted(down))}")
-    failed = sorted(failing(night.verify(ctx)))
-    if failed:
-        report.failed.append(f"After the host's restart, {len(failed)} checks failed: {', '.join(failed[:3])}")
-    else:
-        report.installed.append(f"The host restarted for {', '.join(record.get('for') or ['its updates'])}; every check passed")
+    known = set(_record(home, CHECKED).get("failing") or [])
+    failed = check(night, ctx, known)
+    if failed - known:
+        report.failed.append(f"After the host's restart, {count(failed - known)} that passed before: {first(failed - known)}")
+        tell_later(home, failed - known, night.clock())
+    if not down and found is not None and not failed - known:
+        passed = "every check passed" if not failed else "every check that passed before still does"
+        report.installed.append(f"The host restarted for {', '.join(record.get('for') or ['its updates'])}; {passed}")
     _keep(home, REBOOT_RECORD, record | {"checked": night.clock()})
+    return report
+
+
+# --- The night's own check ----------------------------------------------------
+
+
+def tell_later(home: Path, names: set[str], at: float) -> None:
+    """The owner was told of these failing checks now: again in a week."""
+    record = _record(home, CHECKED)
+    _keep(home, CHECKED, record | {"told": (record.get("told") or {}) | dict.fromkeys(sorted(names), at)})
+
+
+def run_check(night: Night) -> Report:
+    """Every check, each night: without it they run only with a setup run,
+    and something that stopped working stayed unsaid until then. The owner
+    hears of a check when it starts to fail, and again after a week."""
+    report, home, ctx = Report(), night.home, night.context()
+    last = _record(home, CHECKED)
+    told = last.get("told") or {}
+    # Also right after another part's look: this run's log is the page's
+    # word for what the checks came to, and when.
+    failed = check(night, ctx, set(last.get("failing") or []))
+    # As after a setup run: a failing check has the next run do every step
+    # in full, in case something in a guest changed by hand.
+    flag = home / apply.FULL_NEXT
+    if failed:
+        flag.touch()
+    else:
+        flag.unlink(missing_ok=True)
+    told = {n: at for n, at in told.items() if n in failed}
+    new = {n for n in failed if night.clock() - float(told.get(n) or 0) >= WEEK_D * 86400}
+    _keep(home, CHECKED, _record(home, CHECKED) | {"told": told})
+    if new:
+        report.failed.append(f"{count(new)}: {first(new)}")
+        tell_later(home, new, night.clock())
     return report
 
 
@@ -587,17 +923,37 @@ def metrics(home: Path) -> str:
 def write_metrics(ctx: apply.Context, home: Path) -> None:
     """On the host, which alone writes nb_* metrics the rules trust."""
     text = metrics(home)
-    rc, out, err = ctx.reach.host(f"cat > {TEXTFILE}.tmp && mv {TEXTFILE}.tmp {TEXTFILE}", stdin=text, timeout=60)
+    rc, out, err = ctx.reach.host(
+        f"cat > {TEXTFILE}.tmp && chmod 0644 {TEXTFILE}.tmp && mv {TEXTFILE}.tmp {TEXTFILE}", stdin=text, timeout=60
+    )
     if rc != 0:
         print(f"nullbill: could not write the update metrics on the host: {(err.strip() or out.strip())[:200]}", flush=True)
 
 
-PART_RUNS = {"pins": run_pins, "host": run_host, "reboot": run_reboot, "after-reboot": run_after_reboot}
+PART_RUNS = {"pins": run_pins, "host": run_host, "check": run_check, "reboot": run_reboot, "after-reboot": run_after_reboot}
+
+
+@contextlib.contextmanager
+def at_work(night: Night) -> Iterator[None]:
+    """The host's word, in /run, that guests go down and come back on
+    purpose just now: what watches the way in leaves them alone for that
+    long. A restart of the host clears it, and its age says when it was
+    left behind."""
+    ctx = night.context()
+    ctx.reach.host(f"touch {AT_WORK}", timeout=60)
+    try:
+        yield
+    finally:
+        ctx.reach.host(f"rm -f {AT_WORK}", timeout=60)
 
 
 def run(night: Night, part: str, yes: list[str] | None = None) -> Report:
-    report = run_pins(night, yes) if part == "pins" else PART_RUNS[part](night)
+    with at_work(night) if part in ("pins", "host") else contextlib.nullcontext():
+        report = run_pins(night, yes) if part == "pins" else PART_RUNS[part](night)
     save(night.home, part, report)
+    if yes and report.later:
+        # Asked for now, and nothing tries it again by itself.
+        raise NullBillError(*(f"not installed: {line}" for line in report.later))
     for kind, lines in report.as_dict().items():
         for line in lines:
             night.say(f"{part}: {kind.replace('_', ' ')}: {line}")
@@ -618,6 +974,8 @@ def reboot_record(home: Path) -> dict:
 
 
 HEADINGS = {"installed": "Installed", "rolled_back": "Rolled back", "waits": "Waits for you", "failed": "Failed"}
+# What a part's report holds; `later` is on the page alone.
+KINDS = (*HEADINGS, "later")
 
 
 def summary(report: dict) -> str:
@@ -633,3 +991,11 @@ def summary(report: dict) -> str:
             out.append(f"{heading}:")
             out += [f"- {line}" for line in lines]
     return "\n".join(out)
+
+
+def news(report: dict, told: dict[str, float], now: float) -> tuple[str, dict[str, float]]:
+    """The message for this morning, and what it leaves told: a thing that
+    waits is said once and then each week, not every night it still waits."""
+    told = {line: at for line, at in told.items() if now - at < WEEK_D * 86400}
+    waits = [line for line in report.get("waits") or [] if line not in told]
+    return summary(report | {"waits": waits}), told | dict.fromkeys(waits, now)

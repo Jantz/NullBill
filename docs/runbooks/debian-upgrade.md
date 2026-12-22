@@ -167,25 +167,35 @@ a newer version, the server's own line is dropped.
 
 For each new version the server:
 
-1. runs the checks,
-2. takes a Proxmox snapshot `nb-before-pins` of each guest it changes (a
-   backup where Proxmox cannot snapshot),
-3. sets up only what uses that program, and
-4. runs the checks again.
+1. leaves it for the next night when somebody uses a guest it changes
+   (a film, players, an SSH session) or the nightly backup still runs,
+2. runs the checks,
+3. copies each guest it changes: a Proxmox snapshot `nb-before-pins`, or a
+   backup where Proxmox cannot snapshot (a guest with a folder of the host,
+   such as Jellyfin, is shut down for the few seconds that takes),
+4. sets up only what uses that program, and
+5. runs the checks again.
 
-When setup fails or a check that passed before fails now, the guest goes
-back to its snapshot, the version before is set up again, and the new
+When setup fails or a check that passed before fails now, the guests go
+back to their copies, the version before is set up again, and the new
 version is marked as failed. It is not tried again by itself: **Updates**
 lists it under "Waits for your yes" as "Failed here, put back", and the
-button there tries it once more. A big step (a new major version, a new Minecraft or
-Terraria) waits there the same way and installs only when you press it.
-The alert `UpdatesWaiting` names what waits for you after an hour.
+button there tries it once more. A big step (a new major version, a new
+Minecraft or Terraria) waits there the same way and installs only when you
+press it. When the power goes in the middle, the next night finishes the
+step or takes it back.
 
-To go back from a version that was installed and passed its checks, put
-the guest back from `nb-before-pins` as section 4 says (it stays until
-the next new version for that guest), then in the NullBill container
-move the program's entry in `pins.local.yaml` from `installed:` to
-`failed:` so the night does not install it again, and run setup.
+The copies are deleted after a week, or when the next new version copies
+the guest again. To go back from a version that passed its checks, put the
+guest back from `nb-before-pins` as section 4 says, then in the NullBill
+container move the program's entry in `pins.local.yaml` from `installed:`
+to `failed:` so the night does not install it again, and run setup.
+
+Then, new version or not, the server runs every check. In the morning, at
+8, one message on your phone says what was installed, what was put back,
+which checks have started to fail and what waits for you. What still waits
+or still fails is said again after a week, not every morning; a night with
+nothing to say sends nothing.
 
 Not followed this way: LiteLLM, and Debian itself (section 2). Both come
 with **Update NullBill**.
@@ -205,14 +215,14 @@ the upgrade left stopped and builds the NVIDIA driver's module for the
 new kernel.
 
 The host restarts at night only when a new kernel or microcode waits and
-all of this holds: nobody is playing on a game server, no backup runs,
-the driver's module is built for the new kernel, and with backups on,
-each guest's last backup is less than 26 hours old. Otherwise the next
-night tries again, and the morning message says why. After the restart
-NullBill checks that every guest that starts at boot runs, runs every
-check, and says in the morning what failed. Turn **Restart the host when
-an update needs it** off on **Updates** to restart the host yourself,
-from Proxmox's **Reboot**.
+all of this holds: nobody uses the server (players, a film, an SSH session,
+a CI job), no backup runs, the driver's module is built for the new kernel,
+and with backups on, each guest's last backup is less than 26 hours old.
+Otherwise the next night tries again, and after a week of that the morning
+message says what stands in the way. After the restart NullBill checks that
+every guest that starts at boot runs, runs every check, and says in the
+morning what failed. Turn **Restart the host when an update needs it** off
+on **Updates** to restart the host yourself, from Proxmox's **Reboot**.
 
 The host's log of the night is in `journalctl -u nb-host-update` on the
 host, and its last result in `/var/lib/nullbill/host-update.json` there.

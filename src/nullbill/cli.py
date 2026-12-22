@@ -272,7 +272,7 @@ def main(argv: list[str] | None = None) -> int:
     upgrade.add_argument("--to", metavar="COMMIT", help="move to this commit of main's, not further")
     upgrade.set_defaults(func=cmd_upgrade)
     night = sub.add_parser("nightly", help="one part of the server's own nightly updates (the page starts them)")
-    night.add_argument("part", choices=["pins", "host", "reboot", "after-reboot"])
+    night.add_argument("part", choices=["pins", "host", "check", "reboot", "after-reboot"])
     night.add_argument("--yes", action="append", metavar="PIN", help="install this held or failed step (pins)")
     night.set_defaults(func=cmd_nightly)
     web = sub.add_parser("web", help="serve the setup and status page over HTTPS")
