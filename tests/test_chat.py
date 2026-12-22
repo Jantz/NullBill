@@ -446,6 +446,24 @@ def test_the_owner_reads_along_while_the_agent_writes(agent):
     assert [e["text"][:6] for e in kinds(view, "assistant")][-1] == "heard:"
 
 
+def test_a_view_is_one_moment_of_the_turn(agent, monkeypatch):
+    """A turn that ended between a view's parts was not busy any more and
+    lacked its end: a check failed over it now and then."""
+    app, client, _ = signed_in(agent)
+    chat, read = app.chat, app.chat.events
+
+    def events(*args):
+        found = read(*args)
+        ending = threading.Thread(target=chat.emit, args=("turn",), kwargs={"state": "end"})
+        ending.start()
+        ending.join(0.3)
+        return found
+
+    monkeypatch.setattr(chat, "events", events)
+    view = chat.view(0)
+    assert view["seq"] == view["events"][-1]["seq"]
+
+
 def test_a_turn_costs_what_it_added_to_the_conversation(agent):
     _, client, _ = signed_in(agent)
     say(client, "one")

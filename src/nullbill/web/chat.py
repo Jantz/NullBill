@@ -663,17 +663,20 @@ class Chat:
     def view(self, after: int) -> dict:
         self.last_poll = now()
         settings = self.settings()
-        return {
-            "events": self.events(after),
-            "busy": self.busy(),
-            "seq": self.seq,
-            **settings,
-            "pending": [p["id"] for p in self.proposals().values() if p["state"] == "pending"],
-            "queued": len(self.queue),
-            "task": self.task_view(),
-            "writing": self.partial[-MAX_WRITING:],
-            "waiting": self.waiting,
-        }
+        # One moment of the turn: read apart, a turn that ended in between
+        # was no longer busy and its last events were missing.
+        with self.lock:
+            return {
+                "events": self.events(after),
+                "busy": self.busy(),
+                "seq": self.seq,
+                **settings,
+                "pending": [p["id"] for p in self.proposals().values() if p["state"] == "pending"],
+                "queued": len(self.queue),
+                "task": self.task_view(),
+                "writing": self.partial[-MAX_WRITING:],
+                "waiting": self.waiting,
+            }
 
     def summary(self) -> dict:
         settings = self.settings()
