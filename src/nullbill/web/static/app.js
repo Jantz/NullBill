@@ -623,6 +623,7 @@ function showAgentTab(tab) {
   show("agent-settings", agentTab === "settings");
   show("agent-log", agentTab === "log");
   if (agentTab === "log") loadAgentLog();
+  if (agentTab === "settings" && currentView === "agent") loadNotes();
   if (agentTab === "chat") { markSeen(); requestAnimationFrame(scrollChatToNews); }
 }
 
@@ -2125,25 +2126,57 @@ function renderRemoteAgents(names, ready) {
   }
 }
 
+// What the agent remembers. A text being edited is never painted over.
+let notesWere = null;
+async function loadNotes() {
+  const field = $("agent-notes");
+  if (notesWere !== null && field.value !== notesWere) return;
+  try {
+    notesWere = field.value = (await api("/api/chat/notes")).notes;
+  } catch (error) {
+    say("notes-result", "error", error.message);
+  }
+}
+
 let logEntries = [];
 async function loadAgentLog() {
   try {
-    logEntries = (await api("/api/agent-log")).entries.slice().reverse();
+    logEntries = (await api("/api/agent-log")).entries;
     paintAgentLog();
   } catch (error) {
     $("log-rows").replaceChildren(make("tr", {}, make("td", {colSpan: 5, textContent: error.message})));
   }
 }
+// Each kind of entry: its word, and what it was about when it names neither a command nor a title.
+const LOG_WORDS = {
+  run: ["Ran"], refused: ["Blocked"], approve: ["You approved"], decline: ["You declined"], "ask-owner": ["Asked you"], ask: ["Asked you"],
+  task: ["Task began"], "task-end": ["Task ended"], notes: ["Notes", "You changed what the agent remembers"],
+  settings: ["Settings", (e) => `${({manual: "Manual", auto: "Auto", yolo: "YOLO"})[e.mode] || e.mode} mode, model ${e.model}, thinking ${e.effort}`],
+  metrics: ["Read", (e) => `Measurements: ${e.query}`], "check-service": ["Looked", (e) => `at ${shareName(e.where)}`],
+  "check-updates": ["Looked", "for updates of NullBill"], "check-reach": ["Looked", "how your devices reach the server"],
+  "test-alert": ["Sent", "a test alert to your phone"], "simulate-upgrade": ["Looked", (e) => `at what apt would upgrade on ${shareName(e.where)}`],
+};
+const shareName = (where) => where === "host" ? "Proxmox" : where || "";
 function paintAgentLog() {
-  const WORD = {run: "Ran", refused: "Blocked", approve: "Approved", decline: "Declined", "ask-owner": "Asked you", ask: "Asked you", notes: "Notes"};
   const q = $("log-filter").value.trim().toLowerCase();
-  const what = (e) => `${e.where && e.where !== "host" ? `${e.where}: ` : ""}${e.command || e.what || e.question || e.kind || ""}`;
-  const rows = logEntries.filter((e) => !q || `${WORD[e.action] || e.action} ${what(e)} ${e.tier || ""}`.toLowerCase().includes(q)).map((e) => make("tr", {},
-    make("td", {className: "muted", textContent: clock(e.t)}),
-    make("td", {textContent: WORD[e.action] || e.action}),
-    make("td", {}, e.command ? make("code", {textContent: what(e)}) : make("span", {textContent: what(e)})),
-    make("td", {className: "hide-phone", textContent: e.by === "owner" ? "You" : "Agent"}),
-    make("td", {className: "hide-phone"}, e.tier ? make("span", {className: `tier ${e.tier}`, textContent: e.tier}) : null)));
+  const word = (e) => (LOG_WORDS[e.action] || [e.action])[0];
+  const about = (e) => { const said = (LOG_WORDS[e.action] || [])[1]; return typeof said === "function" ? said(e) : said || ""; };
+  const what = (e) => e.what || e.question || about(e) || e.kind || "";
+  const found = logEntries.filter((e) => !q || `${word(e)} ${what(e)} ${e.command || ""} ${e.where || ""} ${e.tier || ""}`.toLowerCase().includes(q));
+  $("log-count").textContent = !logEntries.length ? "" : q ? `${found.length} of ${logEntries.length}` : logEntries.length >= 200 ? "The newest 200" : `${logEntries.length} so far`;
+  show("log-hint", logEntries.length > 0);
+  const rows = found.map((e) => {
+    const bad = e.rc !== undefined && e.rc !== 0;
+    const lines = [e.command ? make("code", {textContent: e.command}) : make("span", {textContent: what(e)})];
+    const where = e.command ? [`On ${shareName(e.where)}`, e.what && e.what !== e.command && !/^Run on /.test(e.what) ? e.what : "", e.reason].filter(Boolean).join(" · ") : e.reason || "";
+    if (where || bad) lines.push(make("span", {className: "sub"}, where, bad ? make("span", {className: "log-bad", textContent: `${where ? " · " : ""}ended with exit code ${e.rc}`}) : null));
+    return make("tr", {},
+      make("td", {className: "muted", textContent: clock(e.t)}),
+      make("td", {textContent: word(e)}),
+      make("td", {}, ...lines),
+      make("td", {className: "hide-phone", textContent: e.by === "owner" ? "You" : "Agent"}),
+      make("td", {className: "hide-phone"}, e.tier ? make("span", {className: `tier ${e.tier}`, textContent: e.tier}) : null));
+  });
   const empty = q ? "Nothing matches the filter." : "Nothing yet. Each action the agent takes shows here before it runs.";
   $("log-rows").replaceChildren(...(rows.length ? rows : [make("tr", {}, make("td", {colSpan: 5, className: "muted", textContent: empty}))]));
 }
@@ -2202,14 +2235,18 @@ function renderPeople() {
   const others = view.people.length - 1;
   $("people-state").replaceChildren(
     ts.waits ? status("", "Waits for setup")
-      : ts.error ? status("warn", "Tailscale did not answer")
+      : ts.error ? status(ts.refused ? "bad" : "warn", ts.refused ? "Tailscale refused the saved client" : "Tailscale did not answer")
         : ts.in_place === false ? status("bad", "Changed in Tailscale")
           : status("good", "In force", others ? `${others} ${others > 1 ? "people" : "person"} besides you` : "only you"));
   show("people-waits", Boolean(ts.waits));
   $("people-waits").querySelector("span").textContent = ts.waits || "";
   show("people-drift", !ts.waits && ts.in_place === false);
   show("people-error", Boolean(ts.error));
-  $("people-error").querySelector("span").textContent = ts.error ? `${ts.error.split("; ").map(sentence).join(" ")} Who is listed here still holds. Their devices show again once Tailscale answers.` : "";
+  $("people-error-text").textContent = ts.refused
+    ? "People keep the access they have. To change it, or to see their devices, make a new OAuth client in Tailscale and paste it on the Tailscale tab."
+    : "People keep the access they have. Their devices show here again once Tailscale answers.";
+  $("people-error-why").textContent = ts.error ? sentence(ts.error) : "";
+  show("people-client", Boolean(ts.refused));
   $("people-count").textContent = `${view.limit.used} of ${view.limit.max} people on Tailscale's free plan, you included`;
   const full = view.limit.used >= view.limit.max;
   $("person-add").setAttribute("aria-disabled", full ? "true" : "false");
@@ -2419,6 +2456,10 @@ function wirePeople() {
     }
     return "Copied.";
   }));
+  $("people-client").addEventListener("click", () => {
+    location.hash = "#access/tailscale";
+    requestAnimationFrame(() => $("tailscale-client-form").querySelector("[data-unsettle]").click());
+  });
   $("people-sync").addEventListener("click", () => press($("people-sync"), "people-result", "Sending the policy to Tailscale…", async () => {
     peopleView = await peopleAsk("/api/people/sync", {});
     renderPeople();
@@ -2658,10 +2699,13 @@ function renderGuide(items) {
 }
 
 // Each count, the guide, the overview and the banner, from state and the run.
-// A runbook the page names in code, such as docs/runbooks/media.md, opens
-// as that file of the NullBill that runs here (version.docs), wherever it
-// is drawn; without a GitHub origin it stays the path it was.
+// A runbook the page names, such as docs/runbooks/media.md, opens as that
+// file of the NullBill that runs here (version.docs), wherever it is drawn:
+// in code as the path, in a sentence as "the media guide". Without a GitHub
+// origin it stays the path it was.
 const DOC_PATH = /^docs\/(?:[\w-]+\/)*[\w.-]+\.md$/;
+const DOC_IN_TEXT = /docs\/(runbooks|adr)\/(?:\d+-)?([\w-]+)\.md/;
+const docLink = (base, path) => make("a", {href: base + path, target: "_blank", rel: "noopener", title: path});
 function linkDocs(root) {
   const base = state && state.version && state.version.docs;
   if (!base || !root.querySelectorAll) return;
@@ -2669,13 +2713,27 @@ function linkDocs(root) {
   for (const code of found) {
     if (code.dataset.doc || !DOC_PATH.test(code.textContent.trim()) || code.closest("a")) continue;
     code.dataset.doc = "1";
-    const a = make("a", {href: base + code.textContent.trim(), target: "_blank", rel: "noopener"});
+    const a = docLink(base, code.textContent.trim());
     code.replaceWith(a);
     a.append(code);
   }
+  if (!DOC_IN_TEXT.test(root.textContent)) return;
+  const texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const named = [];
+  while (texts.nextNode()) if (DOC_IN_TEXT.test(texts.currentNode.data) && !texts.currentNode.parentElement.closest("a, code, pre, textarea, script")) named.push(texts.currentNode);
+  for (let text of named) {
+    for (let at = DOC_IN_TEXT.exec(text.data); at; at = DOC_IN_TEXT.exec(text.data)) {
+      const link = docLink(base, at[0]);
+      link.textContent = `${at.index ? "the" : "The"} ${at[2].replaceAll("-", " ")} ${at[1] === "adr" ? "decision" : "guide"}`;
+      const rest = text.splitText(at.index);
+      rest.data = rest.data.slice(at[0].length);
+      rest.before(link);
+      text = rest;
+    }
+  }
 }
 new MutationObserver((changes) => {
-  for (const c of changes) for (const n of c.addedNodes) if (n.nodeType === 1) linkDocs(n);
+  for (const c of changes) for (const n of c.addedNodes) if (n.nodeType === 1) linkDocs(n); else if (n.nodeType === 3 && n.parentElement) linkDocs(n.parentElement);
 }).observe(document.body, {childList: true, subtree: true});
 
 // A step that is done shows its state and one button, which brings its
@@ -6585,6 +6643,14 @@ document.addEventListener("DOMContentLoaded", () => {
       paintStates();
       return "Saved. The next setup run puts the policy in place with it.";
     }, missing || id);
+  });
+  $("notes-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const field = $("agent-notes");
+    press(submitter(event), "notes-result", "Saving…", async () => {
+      notesWere = field.value = (await api("/api/chat/notes", {notes: field.value, was: notesWere || ""})).notes;
+      return field.value.trim() ? "Saved. It knows from its next answer on." : "Saved: nothing to remember.";
+    }, field);
   });
   $("ssh-form").addEventListener("submit", (event) => {
     event.preventDefault();

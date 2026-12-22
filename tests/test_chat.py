@@ -180,7 +180,7 @@ def test_sign_in_greets_and_reads_freely(agent):
     target, command = host.ran[-1]
     assert target == "root@192.0.2.10"
     assert command.startswith("logger --socket-errors=on -t nb-cmd -- 'page-agent on host: pct list'")
-    assert [e["what"] if "what" in e else e["action"] for e in app.chat.audit_log()][:2] == ["ran", "Run on Proxmox"]
+    assert (app.chat.audit_log()[0]["what"], app.chat.audit_log()[0]["rc"]) == ("Run on Proxmox", 0)
     # The token of a finished turn opens nothing.
     assert app.chat.token is None
 
@@ -554,12 +554,30 @@ def test_updates_are_simulated_first(agent):
     assert not any("apt-get -y" in c for _, c in host.ran)
 
 
+def test_the_log_tells_how_a_command_ended_on_its_own_line(agent):
+    app, client, _ = signed_in(agent)
+    log = app.chat.audit
+    log(action="run", by="agent", command="false", where="host", what="Run on Proxmox", tier="read")
+    log(action="run", by="agent", command="true", where="host", what="Run on Proxmox", tier="read")
+    log(action="ran", where="host", rc=0, seconds=0.1, sha256=chat_module.short_digest("true"))
+    log(action="ran", where="host", rc=1, seconds=0.2, sha256=chat_module.short_digest("false"))
+    with (app.chat.dir / "audit.jsonl").open("a") as f:
+        f.write('{"t": 1, "action": "r')  # the page stopped while it wrote
+    newest, older = client.call("/api/agent-log")[1]["entries"][:2]
+    assert (newest["command"], newest["rc"]) == ("true", 0) and (older["command"], older["rc"], older["seconds"]) == ("false", 1, 0.2)
+
+
 def test_notes_and_questions_answered_in_the_chat(agent):
     app, client, host = signed_in(agent)
     view = say(client, 'CALL remember {"fact": "The owner reads the page from a phone."}\nCALL ask_owner {"question": "Keep it?"}')
     assert "phone" in client.call("/api/chat/notes")[1]["notes"]
     assert client.call("/api/chat/notes", {"notes": "- Mine now.\n"})[1]["notes"] == "- Mine now.\n"
     assert app.chat.notes() == "- Mine now.\n"
+    # What it kept while the owner was writing stays, under the owner's own text.
+    app.chat.save_notes("- Mine now.\n- It learned this.\n")
+    saved = client.call("/api/chat/notes", {"notes": "- Mine, edited.", "was": "- Mine now.\n"})[1]["notes"]
+    assert saved == app.chat.notes() == "- Mine, edited.\n- It learned this.\n"
+    assert client.call("/api/chat/notes", {"notes": "", "was": saved})[1]["notes"] == ""
     ask = kinds(view, "ask")[-1]
     view = say(client, "never mind")
     answers = [e for e in kinds(view, "answer") if e["id"] == ask["id"]]

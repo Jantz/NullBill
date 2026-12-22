@@ -91,6 +91,21 @@ def test_only_what_setup_builds_from_changes_the_setup_digest(repos):
     assert version.setup_digest(checkout) != catalog
 
 
+def test_several_files_of_one_commit_come_from_one_look(repos):
+    work, checkout = repos
+    commit(work, "body {}\n", "Page: a new colour", "src/nullbill/web/static/style.css")
+    commit(work, "ü: 1\n\n", "Forgejo: a newer release", "ansible/roles/forgejo/defaults/main.yml")
+    head = version.fetch(checkout)
+    asked = ["src/nullbill/web/static/style.css", "ansible/roles/forgejo", "docs/not there.md", "ansible/roles/forgejo/defaults/main.yml"]
+    assert version.texts(checkout, head, asked) == {
+        "src/nullbill/web/static/style.css": "body {}\n",
+        "ansible/roles/forgejo": None,
+        "docs/not there.md": None,
+        "ansible/roles/forgejo/defaults/main.yml": "ü: 1\n\n",
+    }
+    assert version.texts(checkout, "0" * 40, asked[:1]) == {asked[0]: None}
+
+
 def test_finds_the_commit_that_was_checked_out_at_a_time(repos):
     work, checkout = repos
     first = version.head(checkout)

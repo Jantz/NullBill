@@ -332,14 +332,15 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .runbox[data-state="running"] .run-mark { width: 12px; height: 12px; background: none; border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite; }
 .runbox[data-state="done"] .run-mark { background: var(--good-dot); }
 .runbox[data-state="failed"] .run-mark { background: var(--bad-dot); }
-.run-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; white-space: nowrap; }
-#run-title { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+/* What does not fit beside the title goes to a second line, which is cut off
+   whole: half a sentence says less than none. */
+.run-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; height: 20px; min-width: 0; overflow: hidden; font-size: 13px; line-height: 20px; white-space: nowrap; }
+#run-title { max-width: 100%; color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .runbox[data-state="failed"] #run-title { color: var(--bad); }
 .run-sub { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
 /* Beside the open agent panel on a laptop the run's name keeps its room. */
 @media (min-width: 1100px) and (max-width: 1279px) {
-  .shell:not(.dock-closed) .run-sub { display: none; }
   .shell:not(.dock-closed) #guide-btn .vh-phone, .shell:not(.dock-closed) .agent-btn > span:not(.count) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
 .top-feedback { position: absolute; right: 16px; top: calc(100% + 6px); z-index: 20; padding: 6px 10px; background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
@@ -583,6 +584,13 @@ input:not([type=checkbox]):not([type=radio])[readonly] { background: var(--bg-su
 .people-table .login { white-space: nowrap; }
 .people-table th:nth-child(2) { min-width: 240px; }
 #sec-people .note .btn { margin-left: auto; flex: none; }
+#people-error details { margin-top: 4px; }
+#people-error .btn { align-self: center; }
+@container main (max-width: 640px) {
+  #people-error { flex-wrap: wrap; }
+  #people-error > div { flex: 1 1 240px; }
+  #people-error .btn { margin-left: 24px; }
+}
 .disclosure { margin-top: 20px; }
 .disclosure > summary { cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 500; width: fit-content; }
 .disclosure > summary:hover { color: var(--text); }
@@ -1091,7 +1099,22 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .filter .icon { position: absolute; left: 9px; top: 50%; margin-top: -8px; color: var(--text-3); }
 .filter input { padding-left: 30px !important; }
 .log-table td:nth-child(3) { max-width: 420px; }
-.log-table code { white-space: pre-wrap; }
+.log-table code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-table .sub { white-space: normal; }
+@container main (max-width: 560px) {
+  .log-table, .log-table tbody { display: block; }
+  .log-table thead { display: none; }
+  .log-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .log-table tr:last-child { border-bottom: 0; }
+  .log-table td { height: auto; padding: 0; border: 0; }
+  .log-table td:nth-child(1) { order: 2; font-size: 12px; }
+  .log-table td:nth-child(2) { order: 1; font-weight: 500; }
+  .log-table td:nth-child(3) { order: 3; grid-column: 1 / -1; max-width: none; }
+  .log-table td:nth-child(n + 4) { display: none; }
+  .log-table td[colspan] { order: 1; grid-column: 1 / -1; }
+}
+.log-bad { color: var(--bad); }
+.log-hint { margin-top: 10px; }
 
 /* The agent */
 .dock { grid-area: dock; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); }

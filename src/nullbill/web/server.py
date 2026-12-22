@@ -86,7 +86,7 @@ from nullbill.probe import ssh_run
 from nullbill.render import strip_notes
 from nullbill.secretfile import Codec, Secrets
 from nullbill.tailnet import TAG, render_tailnet
-from nullbill.tailscale import MissingScope, Tailnet, TailscaleError
+from nullbill.tailscale import ClientRefused, MissingScope, Tailnet, TailscaleError
 from nullbill.web import backupview, chat, demand, fired, gameroom, progress, usage, versions, workloads
 from nullbill.web import review as reviewing
 from nullbill.web.kept import KeptSops, Memo, parse
@@ -576,9 +576,6 @@ class App:
     agent_cwd: Path = REPO
     # The checkout this NullBill runs from (nullbill/version.py).
     repo: Path = REPO
-    version_seen: tuple[tuple, dict, dict] | None = None
-    foreseen: tuple[tuple, dict | None] | None = None
-    update_seen: tuple[tuple, dict | None] | None = None
     checking: bool = False
     # When this page started: after the host's restart it is a new one.
     began: float = field(default_factory=time.time)
@@ -2294,7 +2291,7 @@ class App:
         try:
             found = {"devices": people.devices(api.devices()), "policy": api.policy()[0]}
         except TailscaleError as exc:
-            found = {"error": "; ".join(exc.messages)}
+            found = {"error": exc.messages[0], "refused": isinstance(exc, ClientRefused)}
         self.tailnet_seen = (time.time(), found)
         return found
 
@@ -2319,7 +2316,7 @@ class App:
             "people": rows,
             "shareable": people.shareable(model, plan),
             "limit": {"used": len(model["people"]), "max": model["tailnet"]["free_limits"]["users"]},
-            "tailscale": {"waits": wait, "in_place": in_place, "error": now.get("error")},
+            "tailscale": {"waits": wait, "in_place": in_place, "error": now.get("error"), "refused": now.get("refused", False)},
             "strangers": people.strangers(model, on_tailnet) if on_tailnet is not None else [],
             "users_page": people.USERS_PAGE,
         }
@@ -3165,6 +3162,43 @@ class App:
         _write_private(self.home / UPDATE_CHECK, json.dumps(found) + "\n")
         return found
 
+    def _version(self, head: str, newest: str | None, built: Job | None, moved: Path) -> dict:
+        """What git says of the version that runs (version_view): `view`, and
+        `then`, the pins the server was built with."""
+        ahead = bool(newest) and version.behind(self.repo, head, newest)
+        server: dict = {"built": None, "follows": None, "changes": []}
+        then: dict[str, str] = {}
+        if built is not None:
+            commit, digest = self.built_with(built)
+            server["built"] = version.describe(self.repo, commit) if commit else None
+            table = pins.table()
+            then = pins.current(version.texts(self.repo, commit, {pin["file"] for pin in table.values()}).get, table) if commit else {}
+            if digest is not None:
+                server["follows"] = digest == version.setup_digest(self.repo)
+            if server["follows"] is False and commit:
+                server["changes"] = [c for c in version.changes(self.repo, commit, head) if c["setup"]]
+        last = None
+        try:
+            record = json.loads(moved.read_text()) if moved.exists() else None
+            if record and record["to"] == head:
+                last = {"at": record["at"], "from": record["from"][:12], "changes": version.changes(self.repo, record["from"], head)}
+                # False: the checkout moved and tools/finish-upgrade did not end well.
+                last["finished"] = record.get("finished") is not False
+        except (ValueError, KeyError, TypeError):
+            last = None
+        view = {
+            "current": version.describe(self.repo, head),
+            "available": version.changes(self.repo, head, newest) if ahead else [],
+            # The versions the waiting update moves; `asks` waits for the owner.
+            "steps": self.update_steps(head, newest) if ahead else [],
+            # Pin data alone installs at night; anything else waits for Update NullBill.
+            "pins_only": not version.not_pins(self.repo, head, newest) if ahead else None,
+            "server": server,
+            "last": last,
+            "docs": version.docs(self.repo, head),
+        }
+        return {"view": view, "then": then}
+
     def version_view(self) -> dict | None:
         """Which NullBill runs here, what main holds beyond it, and whether
         the server was built with it. None when this is not a checkout."""
@@ -3175,41 +3209,8 @@ class App:
         built = self.last_setup()
         moved = self.home / upgrade.LAST
         key = (head, check.get("commit"), built.id if built else None, moved.stat().st_mtime if moved.exists() else None)
-        if self.version_seen is None or self.version_seen[0] != key:
-            newest = check.get("commit")
-            ahead = bool(newest) and version.behind(self.repo, head, newest)
-            server: dict = {"built": None, "follows": None, "changes": []}
-            then: dict[str, str] = {}
-            if built is not None:
-                commit, digest = self.built_with(built)
-                server["built"] = version.describe(self.repo, commit) if commit else None
-                then = pins.current(version.reader(self.repo, commit), pins.table()) if commit else {}
-                if digest is not None:
-                    server["follows"] = digest == version.setup_digest(self.repo)
-                if server["follows"] is False and commit:
-                    server["changes"] = [c for c in version.changes(self.repo, commit, head) if c["setup"]]
-            last = None
-            try:
-                record = json.loads(moved.read_text()) if moved.exists() else None
-                if record and record["to"] == head:
-                    last = {"at": record["at"], "from": record["from"][:12], "changes": version.changes(self.repo, record["from"], head)}
-                    # False: the checkout moved and tools/finish-upgrade did not end well.
-                    last["finished"] = record.get("finished") is not False
-            except (ValueError, KeyError, TypeError):
-                last = None
-            view = {
-                "current": version.describe(self.repo, head),
-                "available": version.changes(self.repo, head, newest) if ahead else [],
-                # The versions the waiting update moves; `asks` waits for the owner.
-                "steps": self.update_steps(head, newest) if ahead else [],
-                # Pin data alone installs at night; anything else waits for Update NullBill.
-                "pins_only": not version.not_pins(self.repo, head, newest) if ahead else None,
-                "server": server,
-                "last": last,
-                "docs": version.docs(self.repo, head),
-            }
-            self.version_seen = (key, view, then)
-        view = self.version_seen[1] | {"checked": check.get("checked"), "check_error": check.get("error")}
+        seen = self.memo.get("version", key, lambda: self._version(head, check.get("commit"), built, moved))
+        view = seen["view"] | {"checked": check.get("checked"), "check_error": check.get("error")}
         night = self.nightly()
         view["nightly"] = {
             "enabled": night["enabled"],
@@ -3232,7 +3233,7 @@ class App:
             self.config() or {},
             moved,
             own,
-            self.version_seen[2],
+            seen["then"],
             waits,
         )
         view["own"] = {
@@ -3358,42 +3359,40 @@ class App:
         runs; the server is asked nothing. None where it cannot be said."""
         # The hour too: a CI image comes due for its weekly bake by the clock.
         key = (review, int(time.time() // 3600), *self._seen(*FORESEEN_FROM))
-        if self.foreseen is None or self.foreseen[0] != key:
-            found = None
-            try:
-                ctx = self.quiet()
-                if ctx is not None:
-                    built = self.last_setup()
-                    commit = self.built_with(built)[0] if built is not None else None
-                    base = preview.Baseline(
-                        ctx.secrets.data.get("applied_key"), applied.record(self.home), (self.home / FULL_NEXT).exists(), self.repo, commit
-                    )
-                    found = preview.machines(ctx, base, guests)
-            except (NullBillError, KeyError, OSError, ValueError, TypeError):
-                # The review stands without it: guests and disks, as before.
-                found = None
-            self.foreseen = (key, found)
-        return self.foreseen[1]
+        return self.memo.get("foreseen", key, lambda: self._foresee(guests))
+
+    def _foresee(self, guests: list[dict]) -> dict | None:
+        try:
+            ctx = self.quiet()
+            if ctx is None:
+                return None
+            built = self.last_setup()
+            commit = self.built_with(built)[0] if built is not None else None
+            key = ctx.secrets.data.get("applied_key")
+            base = preview.Baseline(key, applied.record(self.home), (self.home / FULL_NEXT).exists(), self.repo, commit)
+            return preview.machines(ctx, base, guests)
+        except (NullBillError, KeyError, OSError, ValueError, TypeError):
+            # The review stands without it: guests and disks, as before.
+            return None
 
     def update_effect(self, head: str, newest: str) -> dict | None:
         """What the waiting update changes for the host and each guest, read
         from the files the two commits hold. None where git cannot say."""
         key = (head, newest, *self._seen(applied.RECORD, "plan.yaml", "config.yaml", localpins.FILE))
-        if self.update_seen is None or self.update_seen[0] != key:
-            found = None
-            try:
-                ctx = self.quiet()
-                record = applied.record(self.home)
-                ran = [(s.machine, s.playbook) for s in preview.steps(ctx)[0]] if ctx is not None else []
-                if not ran:
-                    # No plan yet: the machines the last runs wrote down.
-                    ran = [(None if m == applied.HOST else m, pb) for m, pb in (entry.split("/", 1) for entry in record)]
-                    ran = [(m, pb) for m, pb in ran if pb != applied.IMAGE]
-                found = preview.update(self.repo, head, newest, ran, record)
-            except (NullBillError, KeyError, OSError, ValueError, TypeError):
-                found = None
-            self.update_seen = (key, found)
-        return self.update_seen[1]
+        return self.memo.get("update effect", key, lambda: self._update_effect(head, newest))
+
+    def _update_effect(self, head: str, newest: str) -> dict | None:
+        try:
+            ctx = self.quiet()
+            record = applied.record(self.home)
+            ran = [(s.machine, s.playbook) for s in preview.steps(ctx)[0]] if ctx is not None else []
+            if not ran:
+                # No plan yet: the machines the last runs wrote down.
+                ran = [(None if m == applied.HOST else m, pb) for m, pb in (entry.split("/", 1) for entry in record)]
+                ran = [(m, pb) for m, pb in ran if pb != applied.IMAGE]
+            return preview.update(self.repo, head, newest, ran, record)
+        except (NullBillError, KeyError, OSError, ValueError, TypeError):
+            return None
 
     def hardware(self) -> dict | None:
         """The last probe, in a line or two."""
@@ -3906,7 +3905,7 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 if self.path == "/api/chat/settings":
                     return self.json(200, {"ok": True, **app.chat.save_settings(body)})
                 if self.path == "/api/chat/notes":
-                    notes = app.chat.save_notes(str(body.get("notes", "")))
+                    notes = app.chat.save_notes(str(body.get("notes", "")), str(body["was"]) if "was" in body else None)
                     app.chat.audit(action="notes", by="owner", chars=len(notes))
                     return self.json(200, {"ok": True, "notes": notes})
                 if self.path == "/api/agent-github":
@@ -4096,6 +4095,15 @@ def schedule(app: App, tls: ssl.SSLContext, cert: Path, key: Path) -> None:
             print(f"nullbill-web: schedule: {exc!r}", file=sys.stderr, flush=True)
 
 
+def warm(app: App) -> None:
+    """Works out the first look at the page before anyone asks for it: after
+    an update every open page reloads at once, and each waited for all of it."""
+    try:
+        app.state(True)
+    except Exception as exc:  # the page answers whoever asks, with the same error
+        print(f"nullbill-web: first look: {exc!r}", file=sys.stderr, flush=True)
+
+
 def serve(home: Path, listen: str) -> None:
     host, _, port = listen.rpartition(":")
     # This server's own pins (localpins.py) in every model the page builds.
@@ -4109,6 +4117,7 @@ def serve(home: Path, listen: str) -> None:
     print(f"nullbill web on https://{listen}, certificate SHA-256 {fingerprint(cert)}", flush=True)
 
     threading.Thread(target=schedule, args=(app, tls, cert, key), daemon=True).start()
+    threading.Thread(target=warm, args=(app,), daemon=True).start()
     try:
         serve_tools(app)
     except (OSError, KeyError) as exc:

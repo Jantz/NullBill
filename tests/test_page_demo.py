@@ -55,14 +55,14 @@ def test_the_page_shows_a_server_whose_records_are_missing_or_cut_short(demo, tm
                 record.unlink()
             else:
                 record.write_bytes(damaged)
-            app.version_seen = app.foreseen = None
+            app.memo.forget("version", "foreseen")
             state = app.state(True)
             assert state["built"] and state["options"], record.name
             record.write_bytes(whole)
     # None of them at once: built before any of these were written.
     for record in records:
         record.unlink()
-    app.version_seen = app.foreseen = None
+    app.memo.forget("version", "foreseen")
     state = app.state(True)
     assert state["built"] and state["job"]["state"] == "done" and app.status()["monitoring"] == "ok"
 

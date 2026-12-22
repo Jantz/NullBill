@@ -27,7 +27,7 @@ from conftest import direct_answers, portmap_state, tailscale_peer  # noqa: E402
 from fixturedata import fixture_config, games_config, torrents_config  # noqa: E402
 
 from nullbill import backups, direct, localpins, pins, power  # noqa: E402
-from nullbill.web import backupview, demand, usage  # noqa: E402
+from nullbill.web import backupview, chat, demand, usage  # noqa: E402
 from nullbill.web import server as web  # noqa: E402
 
 PASSWORD = "correct horse battery"
@@ -280,6 +280,7 @@ def prepare(app: web.App, home: Path, state: str) -> None:
     write_config(home, rich_config() if state != "planned" else fixture_config("large"))
     if state == "planned":
         return
+    agent_past(app)
     codec = Codec(home)
     owned = {"claude_oauth_token": "sk-ant-oat-notarealtoken", "tailscale_auth_key": "tskey-auth-notarealkey"}
     owned |= {"tailscale_client_id": "democlientid", "tailscale_client_secret": "tskey-client-notarealsecret"}
@@ -305,6 +306,31 @@ def prepare(app: web.App, home: Path, state: str) -> None:
     if state == "degraded":
         demo(home, checks=[*CHECKS, ["FAIL", "forgejo answers on its ports", "nothing answers on 443"]])
         run(app, "verify")
+
+
+def agent_past(app: web.App) -> None:
+    """What the agent did and remembers, for its log and its notes."""
+    app.chat.save_notes("- The games are for the weekend; ask before stopping them.\n- Backups go to the USB disk on the shelf.\n")
+    log = app.chat.audit
+    log(action="settings", by="owner", mode="manual", auto_fix=True, model="default", effort="default")
+    looked = "systemctl status jellyfin --no-pager"
+    log(action="run", by="agent", kind="command", what="Look at Jellyfin", tier="read", command=looked, where="jellyfin")
+    log(action="ran", where="jellyfin", rc=3, seconds=0.4, sha256=chat.short_digest(looked))
+    log(action="ask-owner", by="agent", tier="change", what="Restart Jellyfin")
+    log(action="approve", by="owner", what="Restart Jellyfin")
+    again = "systemctl restart jellyfin"
+    log(action="run", by="owner", kind="command", what="Restart Jellyfin", tier="change", command=again, where="jellyfin")
+    log(action="ran", where="jellyfin", rc=0, seconds=2.1, sha256=chat.short_digest(again))
+    log(action="metrics", by="agent", query="node_filesystem_avail_bytes")
+    log(
+        action="refused",
+        by="agent",
+        tier="blocked",
+        what="Run on Proxmox",
+        command="wipefs -a /dev/sdb",
+        where="host",
+        reason="erases a disk",
+    )
 
 
 def build(folder: Path, state: str) -> web.App:

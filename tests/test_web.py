@@ -27,6 +27,7 @@ from nullbill import applied, apply, browserca, direct, localpins, preview, rele
 from nullbill.errors import NullBillError, Refused
 from nullbill.model import build_model
 from nullbill.probe import parse
+from nullbill.tailscale import ClientRefused
 from nullbill.web import progress
 from nullbill.web import server as web
 
@@ -188,7 +189,7 @@ def restarted(app):
     the same home, serving the same clients."""
     app.jobs.clear()
     app.sessions.clear()
-    app.version_seen = None
+    app.memo.forget("version")
     app.load_jobs()
     app.load_sessions()
 
@@ -2253,7 +2254,12 @@ def test_a_person_added_before_the_first_setup_run_waits_for_it(site):
     api = with_tailscale(app, client)
     view = client.call("/api/people")[1]
     assert [p["name"] for p in view["people"]] == ["owner"] and view["limit"] == {"used": 1, "max": 6}
-    assert view["tailscale"] == {"waits": "People you add now get their access with the first setup run.", "in_place": None, "error": None}
+    assert view["tailscale"] == {
+        "waits": "People you add now get their access with the first setup run.",
+        "in_place": None,
+        "error": None,
+        "refused": False,
+    }
     assert {"forgejo", "model-gateway"} <= {s["name"] for s in view["shareable"]}
     status, saved = client.call("/api/people", FRIEND)
     assert status == 200 and saved["added"] and saved["message"] == "alex added. It takes effect with the next setup run."
@@ -2278,7 +2284,7 @@ def test_a_person_added_after_setup_is_in_force_at_once(site):
     os.utime(config, (started - 60, started - 60))
     status, saved = client.call("/api/people", FRIEND)
     assert status == 200 and saved["message"] == "alex added. In force now."
-    assert saved["tailscale"] == {"waits": None, "in_place": True, "error": None}
+    assert saved["tailscale"] == {"waits": None, "in_place": True, "error": None, "refused": False}
     # Tailscale has it, so it is no choice that waits for a setup run.
     assert client.call("/api/state")[1]["config_changed"] is False
     (policy,) = api.pushes
@@ -2395,6 +2401,10 @@ def test_a_policy_changed_in_tailscale_is_seen_and_put_back(site):
     api.devices = lambda: (_ for _ in ()).throw(web.TailscaleError("Tailscale did not answer"))
     view = client.call("/api/people?fresh=1")[1]
     assert view["tailscale"]["error"] == "Tailscale did not answer" and view["people"][0]["devices"] is None
+    assert view["tailscale"]["refused"] is False
+    # A client Tailscale no longer takes is the owner's to replace.
+    api.devices = lambda: (_ for _ in ()).throw(ClientRefused("Tailscale refused the OAuth client (401 invalid)"))
+    assert client.call("/api/people?fresh=1")[1]["tailscale"]["refused"] is True
 
 
 def test_people_and_jobs_wait_for_each_other(site, tmp_path):

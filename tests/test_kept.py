@@ -2,6 +2,7 @@
 when what it was made from changes, and never shared with a caller."""
 
 import os
+import threading
 
 import pytest
 
@@ -74,3 +75,49 @@ def test_sops_runs_once_per_change_of_the_secrets_file(tmp_path, monkeypatch):
     (tmp_path / "secrets.sops.yaml").write_text('{"ntfy_topic": "two"}')
     assert kept.KeptSops(tmp_path, memo).load() == {"ntfy_topic": "two"}
     assert runs == ["encrypt", "decrypt", "decrypt"]
+
+
+def test_who_asks_while_it_is_made_waits_for_the_same_answer():
+    memo, made, began, go = kept.Memo(), [], threading.Event(), threading.Event()
+
+    def make():
+        began.set()
+        go.wait(10)
+        made.append(1)
+        return {"n": len(made)}
+
+    got = []
+    askers = [threading.Thread(target=lambda: got.append(memo.get("x", 1, make))) for _ in range(4)]
+    for asker in askers:
+        asker.start()
+    assert began.wait(10)
+    # Another answer is made meanwhile: only the same question waits.
+    assert memo.get("x", 2, lambda: "other") == "other"
+    go.set()
+    for asker in askers:
+        asker.join(10)
+    assert got == [{"n": 1}] * 4
+
+
+def test_who_waited_for_one_that_failed_makes_it():
+    memo, began, go = kept.Memo(), threading.Event(), threading.Event()
+
+    def fails():
+        began.set()
+        go.wait(10)
+        raise ValueError("sops")
+
+    def first():
+        with pytest.raises(ValueError):
+            memo.get("x", 1, fails)
+
+    got = []
+    failing = threading.Thread(target=first)
+    failing.start()
+    assert began.wait(10)
+    waiting = threading.Thread(target=lambda: got.append(memo.get("x", 1, lambda: "made")))
+    waiting.start()
+    go.set()
+    failing.join(10)
+    waiting.join(10)
+    assert got == ["made"] and not memo.making

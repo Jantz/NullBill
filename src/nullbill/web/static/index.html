@@ -720,7 +720,9 @@
         <div id="people-drift" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
           <span>Tailscale's access policy is not the one this page made: someone changed it in Tailscale, or a change did not arrive. Until it is sent again, people may open more or less than listed here.</span>
           <button type="button" class="btn small" id="people-sync">Send to Tailscale</button></div>
-        <p id="people-error" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span></span></p>
+        <div id="people-error" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+          <div><p id="people-error-text"></p><details class="disclosure small"><summary>What Tailscale said</summary><p id="people-error-why"></p></details></div>
+          <button type="button" class="btn small" id="people-client" hidden>Replace the client</button></div>
         <div id="people-strangers"></div>
         <div class="toolbar">
           <button type="button" class="btn primary" id="person-add"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add a person</button>
@@ -772,7 +774,10 @@
         <div class="settings">
           <form id="ssh-form" class="setting" novalidate>
             <div class="setting-text"><h2>Your public keys</h2>
-              <p>One per line, as in the <code>.pub</code> file. To make one on your device, run <code>ssh-keygen -t ed25519</code>, then show it with <code>cat ~/.ssh/id_ed25519.pub</code> (on Windows, in PowerShell: <code>type $env:USERPROFILE\.ssh\id_ed25519.pub</code>).</p></div>
+              <p>One per line, as in the <code>.pub</code> file.</p>
+              <details class="disclosure small"><summary>How to make one</summary>
+                <ol class="mini-steps"><li>On your device, run <code>ssh-keygen -t ed25519</code>.</li>
+                  <li>Show the public key and paste it here:<br><code>cat ~/.ssh/id_ed25519.pub</code><br>On Windows, in PowerShell:<br><code>type $env:USERPROFILE\.ssh\id_ed25519.pub</code></li></ol></details></div>
             <div class="setting-control">
               <label class="field"><span class="label">Public keys</span><textarea id="ssh-keys" rows="4" autocomplete="off" spellcheck="false" placeholder="ssh-ed25519 AAAA… you@laptop" aria-describedby="ssh-result"></textarea></label>
               <div class="row"><button type="submit" class="btn">Save keys</button><p class="feedback" id="ssh-result" role="status"></p></div>
@@ -892,6 +897,15 @@
             </div>
           </div>
 
+          <form class="setting" id="notes-form" novalidate>
+            <div class="setting-text"><h2 id="h-notes">What it remembers</h2>
+              <p>Facts about this server that the agent takes into every conversation. Ask it to remember something, or write it here.</p></div>
+            <div class="setting-control">
+              <label class="field"><span class="label">Notes</span><textarea id="agent-notes" rows="4" maxlength="20000" placeholder="- The games are for the weekend; stop them on Mondays." aria-describedby="notes-result"></textarea></label>
+              <div class="row"><button type="submit" class="btn">Save notes</button><p class="feedback" id="notes-result" role="status"></p></div>
+            </div>
+          </form>
+
           <div class="setting" id="sec-powers">
             <div class="setting-text"><h2 id="h-powers">Operator agent</h2>
               <p id="powers-what">A second agent for long work. With root it can run any command on Proxmox, setup and updates; each is announced on your phone. Off removes its key at once.</p></div>
@@ -934,12 +948,13 @@
       <div id="agent-log" role="tabpanel" aria-labelledby="tab-log">
         <div class="toolbar">
           <label class="filter"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">Filter the log</span><input id="log-filter" type="search" placeholder="Filter" autocomplete="off"></label>
-          <p class="meta">Each action is written here before it runs. Commands on Proxmox also go to its journal as <code>nb-cmd</code>.</p>
+          <span class="meta" id="log-count"></span>
           <button type="button" id="log-refresh" class="btn small push">Refresh</button>
         </div>
         <div class="table-wrap"><table class="table log-table"><caption class="sr-only">What the agent did, newest first</caption>
-          <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">What</th><th scope="col" class="hide-phone">By</th><th scope="col" class="hide-phone">Tier</th></tr></thead>
+          <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">What</th><th scope="col" class="hide-phone">By</th><th scope="col" class="hide-phone">Kind</th></tr></thead>
           <tbody id="log-rows"></tbody></table></div>
+        <p class="hint log-hint" id="log-hint">Each action is written here before it runs. Commands on Proxmox also go to its journal as <code>nb-cmd</code>.</p>
       </div>
     </section>
   </main>
