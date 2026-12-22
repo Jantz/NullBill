@@ -2,5 +2,6 @@
 PyYAML==6.0.3
 jsonschema==4.26.0
 pytest==9.1.1
+pytest-xdist==3.9.0
 ruff==0.16.9
 shellcheck-py==0.10.0.1

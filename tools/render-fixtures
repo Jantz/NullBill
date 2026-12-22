@@ -18,12 +18,21 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
-from fixturedata import CLASSES, custom_config, desktop_config, fixture_config, games_config, legacy_config, torrents_config, write_raw  # noqa: E402
+from fixturedata import (
+    CLASSES,
+    custom_config,
+    desktop_config,
+    fixture_config,
+    games_config,
+    legacy_config,
+    torrents_config,
+    write_raw,
+)
 
-from nullbill.artifacts import render_all, write_build  # noqa: E402
-from nullbill.model import build_model  # noqa: E402
-from nullbill.plan import build_plan  # noqa: E402
-from nullbill.probe import parse  # noqa: E402
+from nullbill.artifacts import render_all, write_build
+from nullbill.model import build_model
+from nullbill.plan import build_plan
+from nullbill.probe import parse
 
 out = Path(sys.argv[1])
 variants = [(cls, cls, fixture_config(cls)) for cls in CLASSES]

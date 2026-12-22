@@ -15,8 +15,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from nullbill import mods  # noqa: E402
-from nullbill.model import build_model  # noqa: E402
+from nullbill import mods
+from nullbill.model import build_model
 
 OUT = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "modrinth.json"
 # Per kind: what is searched for, then what is added, in this order, and

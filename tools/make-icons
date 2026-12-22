@@ -20,7 +20,7 @@ MINT, VIOLET = (0x39, 0xE6, 0xA3), (0x9B, 0x8C, 0xFF)
 
 
 def mix(a: tuple, b: tuple, t: float) -> tuple:
-    return tuple(x + (y - x) * t for x, y in zip(a, b))
+    return tuple(x + (y - x) * t for x, y in zip(a, b, strict=True))
 
 
 def seg_distance(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
@@ -78,7 +78,7 @@ SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 <circle cx="16" cy="16" r="9.5"/><path d="M7 25L25 7"/>
 </g>
 </svg>
-"""
+"""  # noqa: E501
 
 
 def main() -> int:
