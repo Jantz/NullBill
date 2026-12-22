@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import stat
@@ -142,6 +143,7 @@ def site(tmp_path, monkeypatch):
     app, client, server = start_site(tmp_path, monkeypatch)
     yield app, client
     server.shutdown()
+    end_jobs(app)
 
 
 @pytest.fixture
@@ -154,6 +156,31 @@ def installed(tmp_path, monkeypatch):
     app, client, server = start_site(tmp_path, monkeypatch, repo=checkout)
     yield app, client, work
     server.shutdown()
+    end_jobs(app)
+
+
+def end_jobs(app):
+    """What a test that failed half way left running: some wait for a file
+    that only the rest of their test would have written."""
+    for job in app.jobs.values():
+        if job.process is not None and job.process.poll() is None:
+            for pid in [*web.descendants(job.process.pid), job.process.pid]:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            job.process.wait(10)
+
+
+def until(check, what="it", seconds=60):
+    """check()'s answer once it has one. By the clock, as wait."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = check()
+        if found:
+            return found
+        real_sleep(0.02)
+    raise AssertionError(f"{what} did not happen in {seconds} seconds")
 
 
 def restarted(app):
@@ -382,7 +409,7 @@ def test_parallel_sign_ins_get_no_more_guesses_and_two_password_checks_at_once(s
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(60)
     assert seen["calls"] <= web.LOCKOUT_FAILURES and seen["most"] <= web.PASSWORD_CHECKS
     assert outcomes.count(None) == seen["calls"] and len(app.failures["192.168.1.40"]) == seen["calls"]
     assert all("paused" in o or "busy" in o for o in outcomes if o is not None)
@@ -412,7 +439,7 @@ def test_a_sign_in_waiting_for_a_password_check_is_told_to_try_again(site, monke
     assert not app.failures.get("127.0.0.1")
     go.set()
     for thread in held:
-        thread.join()
+        thread.join(60)
     assert len(app.failures["192.168.1.50"]) == web.PASSWORD_CHECKS
 
 
@@ -1032,8 +1059,7 @@ def test_a_hung_run_is_stopped_with_everything_under_it(site, tmp_path, monkeypa
     app.command = [sys.executable, str(hung)]
     monkeypatch.setattr(web, "STOP_WAIT_S", 1)
     job = setup(client)[1]
-    while not pids.exists() or not pids.read_text():
-        time.sleep(0.05)
+    until(lambda: pids.exists() and pids.read_text(), "the run's child")
     grandchild = int(pids.read_text())
     status, view = client.call(f"/api/jobs/{job['id']}/stop", {})
     assert status == 200
@@ -1600,7 +1626,7 @@ def test_the_ci_images_are_baked_again_each_sunday_night(site, tmp_path):
     assert app.scheduled(sunday - 3600) is None
     job = app.scheduled(sunday)
     assert job.action == "rebake-ci" and job.args == ["apply", "--stage", "ci"]
-    job.process.wait()
+    job.process.wait(60)
     # Once a week, and not while another job runs.
     assert app.scheduled(sunday + 600) is None
     next_week = sunday + 7 * 86400
@@ -1610,7 +1636,7 @@ def test_the_ci_images_are_baked_again_each_sunday_night(site, tmp_path):
     busy = app.start("verify")
     assert app.scheduled(next_week) is None
     busy.process.kill()
-    busy.process.wait()
+    busy.process.wait(60)
     app.command = command
     assert app.scheduled(next_week + 1800).args == ["apply", "--stage", "ci"]
 
@@ -1674,8 +1700,7 @@ def test_a_remote_agent_gets_the_same_verify_only_api_through_the_vpn_guest(site
     agent.bearer = made["token"]
     status, job = agent.call("/api/agent/verify", {})
     assert status == 200 and job["args"] == ["verify"]
-    while agent.call(f"/api/agent/jobs/{job['id']}")[1]["state"] == "running":
-        time.sleep(0.05)
+    until(lambda: agent.call(f"/api/agent/jobs/{job['id']}")[1]["state"] != "running", "the end of verify")
     assert json.loads((app.home / "jobs" / f"{job['id']}.json").read_text())["by"] == "remote:laptop"
     # Verify only, as for the operator.
     assert agent.call("/api/jobs", {"action": "apply"})[0] == 401
@@ -1702,8 +1727,7 @@ def test_a_job_outlives_a_restart_of_the_page_and_shows_again(tmp_path):
     slow = [sys.executable, "-c", "import sys, time; time.sleep(2 if '--stage' in sys.argv else 0); print('ran')"]
     first = web.App(home, command=slow)
     done = first.start("verify")
-    while done.state() == "running":
-        time.sleep(0.05)
+    until(lambda: done.state() != "running", "the end of the run")
     running = first.start("apply", stage="verify")
     # A new server, as after a restart: it finds both jobs from their files.
     again = web.App(home, command=slow)
@@ -1712,10 +1736,9 @@ def test_a_job_outlives_a_restart_of_the_page_and_shows_again(tmp_path):
     assert again.jobs[running.id].state() == "running"
     with pytest.raises(web.NullBillError, match="still running"):
         again.start("verify")
-    while again.jobs[running.id].state() == "running":
-        time.sleep(0.05)
+    until(lambda: again.jobs[running.id].state() != "running", "the end of the other run")
     assert again.jobs[running.id].rc == 0 and "ran" in again.job_view(again.jobs[running.id])["text"]
-    running.process.wait()
+    running.process.wait(60)
     # A job whose process is gone without a recorded exit code shows as failed.
     (home / "jobs" / f"{done.id}.rc").unlink()
     lost = web.App(home, command=slow)

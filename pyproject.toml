@@ -22,6 +22,10 @@ nullbill = ["data/*.yaml", "data/nb-release-upgrade", "data/nb-host-update", "da
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# A test that hangs ends the run with every thread's stack instead of
+# holding it for good. The slowest one takes well under a minute.
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 line-length = 140

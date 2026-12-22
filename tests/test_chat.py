@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from test_web import FAKE_PROBE, Client, MemoryCodec, Sent, sign_in
+from test_web import FAKE_PROBE, Client, MemoryCodec, Sent, sign_in, until
 
 from nullbill import agenttools
 from nullbill.errors import NullBillError
@@ -425,15 +425,6 @@ def test_a_file_is_never_written_through_a_link_or_over_a_folder(tmp_path):
     # What does not pack small enough is refused in words, not by the kernel.
     with pytest.raises(NullBillError, match="too large to send in one go"):
         chat_module.write_script("/etc/x", os.urandom(90_000).hex(), "/var/lib/x/y")
-
-
-def until(check, what="it"):
-    for _ in range(400):
-        found = check()
-        if found:
-            return found
-        time.sleep(0.02)
-    raise AssertionError(f"{what} did not happen")
 
 
 def test_the_owner_reads_along_while_the_agent_writes(agent):
