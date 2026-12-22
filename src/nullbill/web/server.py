@@ -56,6 +56,7 @@ from nullbill import (
     hostroot,
     lan,
     legacy,
+    lifeline,
     llm,
     localpins,
     mods,
@@ -505,6 +506,14 @@ def raised_apart(message: str, model: dict | None) -> dict:
     return {"text": text, "items": items}
 
 
+# What the home network reads once the owner closed it.
+CLOSED_HERE = f"""NullBill is closed to this network; open it over Tailscale.
+
+If Tailscale is down on the server, it tries to repair that and then opens this page here by itself.
+To open it here at once, sign in at the server's own keyboard and run {lifeline.OPEN_COMMAND}.
+""".encode()
+
+
 @dataclass
 class App:
     home: Path
@@ -529,6 +538,7 @@ class App:
     # Worlds: making one takes minutes, and a world file is bytes, not text.
     host_long: Callable[[str, str], tuple[int, str, str]] = functools.partial(ssh_run, timeout=GAME_TIMEOUT_S)
     host_pipe: Callable[[str, str], subprocess.Popen] = ssh_pipe
+    home_mark: Path = lan.OPENED
     # Modrinth's list of plugins and mods (nullbill/mods.py).
     modrinth: Callable[..., object] = mods.fetch
     game_seen: dict[str, tuple[float, dict]] = field(default_factory=dict)
@@ -2371,8 +2381,10 @@ class App:
 
     def refused(self, client: str) -> bool:
         """Once the LAN is closed, the page answers only inside the NullBill
-        network: over Tailscale, through the vpn guest, or the on-site screen."""
-        if lan.state(self.home) != lan.CLOSED:
+        network: over Tailscale, through the vpn guest, or the on-site screen.
+        The home network too while the host opened it for now, since
+        Tailscale is down (lifeline.py)."""
+        if lan.state(self.home) != lan.CLOSED or lan.opened_at_home(self.home_mark) is not None:
             return False
         base, _ = self.network()
         return base is not None and not lan.inside(client, base)
@@ -3558,7 +3570,7 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
         def closed(self) -> bool:
             if not app.refused(self.client()):
                 return False
-            self.send(403, b"NullBill is closed to this network; open it over Tailscale.\n", "text/plain; charset=utf-8")
+            self.send(403, CLOSED_HERE, "text/plain; charset=utf-8")
             return True
 
         def do_GET(self) -> None:

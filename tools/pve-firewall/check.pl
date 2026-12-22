@@ -16,7 +16,9 @@ sub parse {
     return $conf;
 }
 
-for my $cluster_file ("$dir/cluster.fw", "$dir/cluster-lan-open.fw") {
+# cluster-home.fw is cluster.fw as the host's nb-lifeline writes it while
+# Tailscale is down (tools/check-firewall makes it with nb-lifeline itself).
+for my $cluster_file ("$dir/cluster.fw", "$dir/cluster-lan-open.fw", "$dir/cluster-home.fw") {
     my $cluster = parse($cluster_file, undef,
         { rules => [], options => {}, aliases => {}, groups => {}, group_comments => {}, ipset => {}, ipset_comments => {} },
         'cluster');
@@ -35,15 +37,17 @@ print "pve-firewall parser: no problems\n";
 
 # Compile each variant with the stock compiler, as on a host whose LAN is
 # $lan, and send packets through it with PVE's own simulator: the closed
-# variant must drop the LAN at 8006 and 22 and admit the vpn guest; both
-# must admit the controller (host.fw) at the host's mgmt address.
+# variant must drop the LAN at 8006 and 22, the one for home while Tailscale
+# is down must admit it at 8006 alone, and all must admit the vpn guest, and
+# the controller (host.fw) at the host's mgmt address.
 use File::Temp qw(tempdir);
 use File::Copy qw(copy);
 use PVE::FirewallSimulator;
 
 my $lan = '192.168.1.0/24';
 my ($lan_client, $lan_host) = ('192.168.1.50', '192.168.1.2');
-my %expect_lan = ('cluster.fw' => 'DROP', 'cluster-lan-open.fw' => 'ACCEPT');
+my $elsewhere = '192.168.9.50';
+my %expect_lan = ('cluster.fw' => ['DROP', 'DROP'], 'cluster-lan-open.fw' => ['ACCEPT', 'ACCEPT'], 'cluster-home.fw' => ['ACCEPT', 'DROP']);
 my $failed = 0;
 for my $variant (sort keys %expect_lan) {
     my $tmp = tempdir(CLEANUP => 1);
@@ -56,8 +60,9 @@ for my $variant (sort keys %expect_lan) {
     my $first = sub { my $set = $cluster->{ipset}->{ $_[0] } or die "no ipset $_[0]\n"; $set->[0]->{cidr} };
     my ($vpn, $controller, $mgmt_host) = map { $first->($_) } qw(nb-svc-vpn nb-svc-nullbill nb-host);
     my @cases = (
-        [ "LAN to 8006", $lan_client, $lan_host, 8006, $expect_lan{$variant} ],
-        [ "LAN to 22", $lan_client, $lan_host, 22, $expect_lan{$variant} ],
+        [ "LAN to 8006", $lan_client, $lan_host, 8006, $expect_lan{$variant}->[0] ],
+        [ "LAN to 22", $lan_client, $lan_host, 22, $expect_lan{$variant}->[1] ],
+        [ "another network to 8006", $elsewhere, $lan_host, 8006, 'DROP' ],
         [ "vpn guest to 8006", $vpn, $mgmt_host, 8006, 'ACCEPT' ],
         [ "controller to 22 at the mgmt address", $controller, $mgmt_host, 22, 'ACCEPT' ],
         [ "controller to 8006 at the mgmt address", $controller, $mgmt_host, 8006, 'ACCEPT' ],
@@ -73,4 +78,4 @@ for my $variant (sort keys %expect_lan) {
     }
 }
 exit 1 if $failed;
-print "pve-firewall compiler: the LAN reaches 8006 and 22 only while open; the vpn guest and the controller always\n";
+print "pve-firewall compiler: the LAN reaches 8006 and 22 only while open, and 8006 alone while Tailscale is down; the vpn guest and the controller always\n";

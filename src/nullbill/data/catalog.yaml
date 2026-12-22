@@ -834,6 +834,12 @@ tailnet:
   # forward the port on the home router by hand (docs/runbooks/vpn.md), or
   # those devices stay on the relays.
   port_mapping: true
+  # Once the home network is closed, Tailscale is the only way in. When it has
+  # been down for this many minutes and the host could not repair it, the host
+  # opens the page and Proxmox's web page on the home network, both behind
+  # their sign-in, and closes them once Tailscale is back (lifeline.py).
+  # 0: never; then the way in is the server's own keyboard (nb-open-lan).
+  home_fallback_minutes: 30
 
 # People are listed in config.yaml with their Tailscale login; the catalog
 # ships none. The page's Access, People tab adds and removes everyone but

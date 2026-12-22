@@ -68,6 +68,18 @@ test -x /usr/local/sbin/nb-agent-command || fail "nb-agent-command is not instal
 cmp -s /usr/local/sbin/nb-agent-command /ansible/roles/agent_ssh/files/nb-agent-command || fail "nb-agent-command differs from agent_ssh's"
 echo "ok   the agent command recorder is in place"
 
+# The way in (src/nullbill/lifeline.py). A container has no guests: without
+# settings it does nothing, by hand and by its timer.
+units=(/etc/systemd/system/nb-lifeline.service /etc/systemd/system/nb-lifeline.timer)
+said=$(systemd-analyze verify "${units[@]}" 2>&1) || fail "systemd refuses the way-in units: $said"
+grep -q nb-lifeline <<<"$said" && fail "systemd warns about the way-in units: $said"
+nb-lifeline tick || fail "nb-lifeline without settings"
+said=$(nb-open-lan 2>&1) && fail "nb-open-lan opened something without settings"
+grep -q "run setup" <<<"$said" || fail "nb-open-lan without settings: $said"
+[ "$(stat -c '%U %a' /etc/nullbill/lifeline-ntfy)" = "root 600" ] || fail "the ntfy topic is root's alone"
+grep -q nb-open-lan /etc/issue.d/nullbill.issue || fail "the console names nb-open-lan"
+echo "ok   the host watches the way in, and its console says how to open the page at home"
+
 effective=$(/usr/sbin/sshd -T)
 for want in "passwordauthentication no" "kbdinteractiveauthentication no" "permitrootlogin without-password"; do
   grep -qx "$want" <<<"$effective" || fail "sshd: $want"

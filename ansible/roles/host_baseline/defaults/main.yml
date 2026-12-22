@@ -23,6 +23,12 @@ host_baseline_ntfs: false
 # plan). The default is no rules: everything always runs.
 host_baseline_power: '{"groups": {}, "headroom_mib": 0}'
 
+# What nb-lifeline watches, as JSON text (src/nullbill/lifeline.py renders
+# it from the plan), and the ntfy address it tells the owner at. Empty
+# settings: it does nothing.
+host_baseline_lifeline: "{}"
+host_baseline_ntfy_url: ""
+
 # The desktop borrows a graphics card (docs/adr/0023-desktop.md): load
 # VFIO's modules, which PVE binds the card to when the desktop starts, and
 # for an NVIDIA card keep nouveau off it. apply sets them only then.

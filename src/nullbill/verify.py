@@ -38,6 +38,7 @@ from nullbill import (
     hostroot,
     lan,
     legacy,
+    lifeline,
     llm,
     media,
     names,
@@ -231,7 +232,9 @@ def _judge(probe: Probe, rc: int, out: str, err: str) -> Result:
     return Result("FAIL", probe.name, "connected" if state == "open" else "reached the destination (refused, not dropped)")
 
 
-def _lan(host: str, connect: Connect) -> list[Result]:
+def _lan(host: str, connect: Connect, at_home: bool = False) -> list[Result]:
+    """at_home: the host itself opened Proxmox's web page there for now
+    (lifeline.py), and nothing else."""
     results = []
     for port in HOST_PORTS:
         name = f"LAN is refused the PVE host tcp/{port}"
@@ -241,6 +244,8 @@ def _lan(host: str, connect: Connect) -> list[Result]:
         elif state.startswith("error"):
             # No route, no address: nothing reached the firewall, so nothing was shown.
             results.append(Result("SKIP", name, f"could not test from here: {state.removeprefix('error: ')}"))
+        elif at_home and port == lifeline.PROXMOX_PORT:
+            results.append(Result("DEGRADED", name, "open for now, by the host itself"))
         else:
             results.append(Result("FAIL", name, "connected" if state == "open" else "refused, not dropped"))
     return results
@@ -349,6 +354,7 @@ def run_verify(
             *skipped,
             *[Result("SKIP", p.name, reason) for p in planned],
             *[Result("SKIP", f"LAN is refused the PVE host tcp/{port}", reason) for port in HOST_PORTS],
+            *lifeline.skipped(reason),
             *backups.skipped(plan, reason),
             *agent.skipped(plan, reason),
             *forge.skipped(plan, reason),
@@ -412,10 +418,12 @@ def run_verify(
             add(done[probe.vmid].result()[told[probe.vmid]])
             told[probe.vmid] += 1
     add(*skipped)
+    way = lifeline.check(target, run)
     if lan_state == lan.OPEN:
         add(Result("DEGRADED", "LAN is refused the PVE host", "open until you close it over Tailscale (docs/runbooks/vpn.md)"))
     else:
-        add(*_lan(lan_host or target.rpartition("@")[2], connect))
+        add(*_lan(lan_host or target.rpartition("@")[2], connect, any(r.name == lifeline.AT_HOME for r in way)))
+    add(*way)
     add(*backups.check(plan, target, run, now))
     if "operator" in bare["guests"]:
         add(_agent_root(target, run, hostroot.public_key(home) if home else None))

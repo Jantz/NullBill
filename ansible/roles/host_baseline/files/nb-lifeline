@@ -1,0 +1,886 @@
+#!/usr/bin/python3
+"""Installed by nullbill. Watches the server's way in, Tailscale, from the
+one machine that needs no other to work: the Proxmox host.
+
+The way in is up while the vpn guest is connected to Tailscale and reaches
+the page or Proxmox through the router. `tick` runs every two minutes
+(nb-lifeline.timer). While the way in is down it
+
+- repairs in steps (STEPS), the small things first: starts a guest that is
+  off, restarts the unit that is not running, then Tailscale, and only after
+  20 minutes restarts the router and the vpn guest. It restarts no machine
+  while the internet at home is out, since that would mend nothing;
+- tells the owner's phone through ntfy, straight from the host: the
+  server's own alerts leave through the router;
+- after home_after_min minutes opens the page and Proxmox's web page on the
+  home network, both behind their sign-in, and closes them again once the
+  way in has been up for CLOSE_AFTER_S.
+
+It repairs nothing while setup, an update or a backup has its hands on a
+guest, and nothing on a server whose Tailscale never worked: that one is
+still being set up.
+
+Minutes down are added up tick by tick, so neither a wrong clock nor a
+night switched off counts as an outage.
+
+Usage: nb-lifeline tick
+       nb-lifeline status [--json]     what the last look found
+       nb-lifeline look [--json]       look now, every part, change nothing
+       nb-lifeline open [HOURS]        open at home now, for 24 hours
+       nb-lifeline close               close again now
+`nb-open-lan` is `nb-lifeline open`, for the server's own keyboard.
+
+--json answers one object (`look` fills router, vpn and page anew; `status`
+has them from the last full look, at most ten minutes old while all is well):
+  at        when a tick last ran, or null
+  up        whether the way in works; null without a vpn guest
+  watching  false until Tailscale has worked once: nothing is repaired before
+  down_s, cause, tried, held
+            an outage: its length in seconds, why as far as the host can
+            tell, what was done about it (words), and why nothing is done
+            now (words) or null; 0, null, [], null while there is none
+  home      null, or {since, why: "tailscale" or "by hand", until (by hand
+            only), proxmox: the host's own address at home}
+  router    {running, answers, uplink: its address at home, faults: [words]}
+  vpn       {running, backend: Tailscale's own word, online, reaches: [..]}
+  page      {running, answers, busy, home: the page's address at home}
+  events    the last twenty things it did or saw end: [{at, text}]
+"""
+
+import argparse
+import contextlib
+import fcntl
+import ipaddress
+import json
+import os
+import re
+import shlex
+import socket
+import ssl
+import subprocess
+import sys
+import syslog
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+SETTINGS = Path(os.environ.get("NB_LIFELINE_SETTINGS", "/etc/nullbill/lifeline.json"))
+NTFY = Path(os.environ.get("NB_LIFELINE_NTFY", "/etc/nullbill/lifeline-ntfy"))
+STATE_DIR = Path(os.environ.get("NB_STATE_DIR", "/var/lib/nullbill"))
+STATE = STATE_DIR / "lifeline.json"
+LOCK = STATE_DIR / "lifeline.lock"
+TEXTFILE = Path(os.environ.get("NB_TEXTFILE_DIR", "/var/lib/prometheus/node-exporter"))
+METRICS = "nullbill-lifeline.prom"
+CLUSTER_FW = Path(os.environ.get("NB_CLUSTER_FW", "/etc/pve/firewall/cluster.fw"))
+# lan.py's: the firewall file that leaves the home network open, and the
+# marker of a close nobody confirmed yet, which has a timer of its own.
+OPEN_FW = Path(os.environ.get("NB_OPEN_FW", "/root/nullbill/cluster-lan-open.fw"))
+CLOSING = Path(os.environ.get("NB_CLOSING", "/root/nullbill/lan-closing"))
+# In the nullbill container: the page answers the home network while this
+# file's `until` is ahead (lan.py's opened). Written anew at every tick, so
+# the page closes by itself when this script stops.
+PAGE_MARK = "/run/nullbill-home-open"
+PAGE_MARK_S = 10 * 60
+
+TICK_S = 120
+# At most this much is added to an outage per tick (see above).
+MOST_PER_TICK_S = 300
+# A server that just started gets this long before anything counts.
+AFTER_BOOT_S = 240
+# When each step of the repair is due, in seconds of outage; after the last,
+# every LATER_S.
+STEPS = (240, 600, 1200, 3600, 3 * 3600, 12 * 3600)
+LATER_S = 12 * 3600
+# Between two steps, so that the one before can show what it did.
+APART_S = 240
+TELL_AFTER_S = 15 * 60
+CLOSE_AFTER_S = 10 * 60
+BY_HAND_H = 24
+# A setup run older than this has hung, and holds nothing back any more.
+SETUP_MAX_S = 4 * 3600
+# Every part is looked at only this often while all is well.
+FULL_LOOK_S = 600
+OUTSIDE = ("controlplane.tailscale.com", 443)
+HOME_LINE = "# NullBill opened this for the home network by itself (nb-lifeline); it closes it again."
+
+
+class Failed(Exception):
+    pass
+
+
+def run(argv: list[str], timeout: float = 60) -> tuple[int, str]:
+    """(exit status, what it printed); 124 when it hung or is not there."""
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 124, str(e)
+    return done.returncode, done.stdout
+
+
+def save(path: Path, text: str, mode: int = 0o600) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        os.write(fd, text.encode())
+        os.fchmod(fd, mode)
+        os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def load(path: Path, otherwise: dict) -> dict:
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return otherwise
+    return found if isinstance(found, dict) else otherwise
+
+
+@contextlib.contextmanager
+def locked(wait: bool):
+    STATE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
+    with LOCK.open("w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not wait:
+                yield False
+                return
+            print("The host is looking at the way in right now; this waits for it, a few minutes at most.", flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield True
+
+
+def uptime_s() -> float:
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 1e9
+
+
+# --- looking ---------------------------------------------------------------
+
+
+def guest(kind: str, vmid: int) -> dict:
+    """`running`, and `locked` while Proxmox itself works on it (a backup,
+    a snapshot, a move)."""
+    rc, status = run([kind, "status", str(vmid)])
+    rc2, config = run([kind, "config", str(vmid)])
+    return {
+        "there": rc == 0,
+        "running": rc == 0 and "running" in status,
+        "locked": rc2 == 0 and any(line.startswith("lock:") for line in config.splitlines()),
+    }
+
+
+# What each guest is asked, as one script, since each `pct exec` or
+# `qm guest exec` costs about a second. APT: a package manager at work.
+APT = r"ps -eo args= | grep -qE '(^|[ /])(apt-get|apt|dpkg|unattended-upgrade|apt\.systemd\.daily)( |$)' && echo busy-packages"
+
+
+def inside(vmid: int, script: str, timeout: int = 30) -> str | None:
+    rc, out = run(["pct", "exec", str(vmid), "--", "/bin/bash", "-c", script], timeout=timeout + 10)
+    return out if rc == 0 else None
+
+
+def plain(text: str) -> str:
+    """A guest's own word, which may end up in a message to the owner:
+    short, and nothing but a name's characters."""
+    return re.sub(r"[^\w@.:-]", "", text)[:60]
+
+
+def reach(name: str, address: str, port: int) -> str:
+    return f"timeout 5 bash -c '</dev/tcp/{address}/{port}' 2>/dev/null && echo 'reach {name}'"
+
+
+def look_vpn(settings: dict) -> dict:
+    """Whether the vpn guest is connected to Tailscale, and what it reaches
+    through the router."""
+    vpn = settings["vpn"]
+    found = guest("pct", vpn["vmid"]) | {"backend": None, "online": False, "reaches": []}
+    if not found["running"]:
+        return found
+    script = "\n".join(
+        [
+            "timeout 10 tailscale status --json --peers=false 2>/dev/null | tr -d '\\n'; echo",
+            *(reach(name, *place) for name, place in sorted(vpn["reaches"].items())),
+            APT,
+            "true",
+        ]
+    )
+    out = inside(vpn["vmid"], script)
+    if out is None:
+        return found
+    first, _, rest = out.partition("\n")
+    with contextlib.suppress(ValueError):
+        status = json.loads(first)
+        found["backend"] = status.get("BackendState")
+        found["online"] = found["backend"] == "Running" and bool((status.get("Self") or {}).get("Online"))
+    lines = rest.splitlines()
+    found["reaches"] = [line.split()[1] for line in lines if line.startswith("reach ")]
+    found["locked"] = found["locked"] or "busy-packages" in lines
+    return found
+
+
+def way_in(vpn: dict) -> bool:
+    return vpn["online"] and bool(vpn["reaches"])
+
+
+# The router's own units beside those the settings name: what brings its legs
+# up, and NullBill's. Another failed unit there is no fault of the way in.
+ITS_UNITS = re.compile(r"(networking|ifup@nb-|nullbill-)")
+
+
+def in_router(settings: dict, argv: list[str], timeout: int = 30) -> str | None:
+    """What a command printed inside the router, through its guest agent;
+    None when it failed or the agent did not answer."""
+    vmid = str(settings["router"]["vmid"])
+    rc, out = run(["qm", "guest", "exec", vmid, "--timeout", str(timeout), "--", *argv], timeout=timeout + 15)
+    try:
+        said = json.loads(out) if rc == 0 else {}
+    except ValueError:
+        return None
+    return said.get("out-data", "") if said.get("exitcode") == 0 else None
+
+
+def look_router(settings: dict) -> dict:
+    """The router's cards, addresses and units, read inside it by the guest
+    agent. `answers` is False while the agent says nothing."""
+    router = settings["router"]
+    found = guest("qm", router["vmid"]) | {"answers": False, "faults": [], "restart": [], "legs_down": [], "uplink": None}
+    if not found["running"]:
+        return found
+    script = "\n".join(
+        [
+            "echo addresses $(ip -4 -j addr | tr -d '\\n')",
+            "echo links $(ip -j link | tr -d '\\n')",
+            *(f"echo unit {u} $(systemctl is-active {u})" for u in router["units"]),
+            "echo failed $(systemctl list-units --failed --plain --no-legend | cut -d' ' -f1)",
+            APT,
+            "true",
+        ]
+    )
+    out = in_router(settings, ["/bin/sh", "-c", script])
+    if out is None:
+        return found
+    found["answers"] = True
+    lines = [line.split(" ", 1) for line in out.splitlines()]
+    read = {key: rest for key, rest in (x for x in lines if len(x) == 2) if key in ("addresses", "links", "failed")}
+    units = dict(rest.split(" ", 1) for key, rest in (x for x in lines if len(x) == 2) if key == "unit" and " " in rest)
+    found["locked"] = found["locked"] or ["busy-packages"] in lines
+    try:
+        addresses = {i["ifname"]: [a["local"] for a in i.get("addr_info", [])] for i in json.loads(read["addresses"]) if i.get("ifname")}
+        cards = {i["ifname"] for i in json.loads(read["links"]) if i.get("ifname")}
+    except (KeyError, ValueError, TypeError):
+        found["answers"] = False
+        return found
+    found["uplink"] = next(iter(addresses.get(router["uplink"], [])), None)
+    for unit in router["units"]:
+        if units.get(unit) not in ("active", "activating", "reloading"):
+            found["restart"].append(unit)
+            found["faults"].append(f"{unit} is {plain(units.get(unit, '')) or 'not there'}")
+    if router["uplink"] not in cards:
+        found["faults"].append(f"no network card for {router['uplink']}")
+    elif found["uplink"] is None:
+        found["restart"].append(router["uplink_unit"])
+        found["faults"].append("no address from the home router")
+    for leg, address in sorted(router["legs"].items()):
+        if leg not in cards:
+            found["faults"].append(f"no network card for {leg}: run setup in full")
+        elif address not in addresses.get(leg, []):
+            found["legs_down"].append(leg)
+            found["faults"].append(f"{leg} has no address")
+    for unit in read.get("failed", "").split():
+        if ITS_UNITS.match(unit) and unit.removesuffix(".service") not in router["units"]:
+            found["faults"].append(f"{plain(unit)} failed")
+    found["restart"] = list(dict.fromkeys(found["restart"]))
+    return found
+
+
+def look_page(settings: dict) -> dict:
+    """Whether the page answers the host, and what the nullbill container is
+    busy with."""
+    ours = settings["controller"]
+    found = guest("pct", ours["vmid"]) | {"answers": False, "busy": None, "home": None}
+    if not found["running"]:
+        return found
+    # The certificate is NullBill's own and not in the host's store; nothing
+    # is sent and nothing read but that something answers.
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    try:
+        with urllib.request.urlopen(f"https://{ours['ip']}:{ours['port']}/manifest.webmanifest", timeout=10, context=context):
+            found["answers"] = True
+    except urllib.error.HTTPError:
+        found["answers"] = True
+    except OSError:
+        pass
+    script = "\n".join(
+        [
+            "echo home $(ip -4 -j addr show dev eth0 | tr -d '\\n')",
+            "ps -eo etimes=,args= | sed 's/^ */ps /'",
+            APT,
+            "true",
+        ]
+    )
+    out = inside(ours["vmid"], script)
+    if out is None:
+        return found
+    for line in out.splitlines():
+        if line == "busy-packages":
+            found["busy"] = found["busy"] or "installing packages"
+        elif line.startswith("home "):
+            with contextlib.suppress(ValueError, KeyError, IndexError, TypeError):
+                home = next(a["local"] for i in json.loads(line[5:]) for a in i.get("addr_info", []) if a.get("local"))
+                found["home"] = str(ipaddress.ip_address(home))
+        elif line.startswith("ps "):
+            _, age, *args = line.split(" ", 2)
+            if args and age.isdigit() and int(age) < SETUP_MAX_S and SETUP.search(args[0]):
+                found["busy"] = "a setup run or an update is at work"
+    return found
+
+
+# The nullbill CLI's commands that change guests, and the scripts an update
+# of NullBill or of its container's Debian runs. Not `bash -c "... nullbill
+# apply"`: the shell around a run may outlive it.
+SETUP = re.compile(
+    r"^\S*python\S* (-m |\S*/)nullbill (apply|upgrade|nightly|remove-guests)\b"
+    r"|/tools/(finish-upgrade|upgrade-controller|setup-controller)\b"
+)
+HOST_WORK = "nb-host-update.service"
+# There while the nightly update copies, updates and restarts guests
+# (src/nullbill/nightly.py makes and removes it; a restart clears it).
+NIGHTLY = Path(os.environ.get("NB_NIGHTLY_MARK", "/run/nullbill-nightly"))
+
+
+def host_busy() -> bool:
+    with contextlib.suppress(OSError):
+        if time.time() - NIGHTLY.stat().st_mtime < SETUP_MAX_S:
+            return True
+    return run(["systemctl", "is-active", "--quiet", HOST_WORK])[0] == 0
+
+
+def internet() -> bool:
+    try:
+        with socket.create_connection(OUTSIDE, timeout=8):
+            return True
+    except OSError:
+        return False
+
+
+def route_there(settings: dict) -> bool:
+    rc, out = run(["ip", "-4", "-j", "route", "show", settings["base"]])
+    try:
+        return rc != 0 or bool(json.loads(out or "[]"))
+    except ValueError:
+        return True
+
+
+# --- the home network ------------------------------------------------------
+
+
+def lan_closed() -> bool:
+    """Whether the owner closed the home network and confirmed it. While a
+    close waits to be confirmed, lan.py's own timer opens it again."""
+    if CLOSING.exists() or not CLUSTER_FW.exists() or not OPEN_FW.exists():
+        return False
+    return CLUSTER_FW.read_text() != OPEN_FW.read_text()
+
+
+def home_networks(settings: dict) -> tuple[list[str], str | None]:
+    """The networks on the card the host's default route uses, and the
+    host's own address there."""
+    rc, out = run(["ip", "-4", "-j", "route", "show", "default"])
+    try:
+        device = json.loads(out)[0]["dev"] if rc == 0 else None
+    except (ValueError, KeyError, IndexError, TypeError):
+        device = None
+    if device is None:
+        return [], None
+    ours = ipaddress.ip_network(settings["base"])
+    networks, address = [], None
+    rc, out = run(["ip", "-4", "-j", "addr", "show", "dev", device])
+    with contextlib.suppress(ValueError, KeyError, TypeError):
+        for info in (a for i in json.loads(out) for a in i.get("addr_info", [])):
+            network = ipaddress.ip_interface(f"{info['local']}/{info['prefixlen']}").network
+            if not network.overlaps(ours):
+                networks.append(str(network))
+                address = address or info["local"]
+    return sorted(set(networks)), address
+
+
+def opened(closed: str, networks: list[str]) -> str:
+    """The closed firewall file, with Proxmox's web page open to the home
+    network and nothing else: SSH stays closed there, since the web page has
+    a shell behind its sign-in."""
+    rules = "".join(f"IN ACCEPT -source {n} -p tcp -dport 8006\n" for n in networks)
+    return f"{without(closed).rstrip()}\n\n{HOME_LINE}\n[RULES]\n{rules}"
+
+
+def without(text: str) -> str:
+    """The same file as NullBill wrote it."""
+    return text.partition(f"\n{HOME_LINE}\n")[0].rstrip() + "\n"
+
+
+def write_firewall(text: str) -> None:
+    """/etc/pve is a file system in Proxmox's database: written beside and
+    renamed, as PVE does, so the firewall never reads half a file."""
+    tmp = CLUSTER_FW.with_name(CLUSTER_FW.name + ".nb-lifeline")
+    tmp.write_text(text)
+    os.replace(tmp, CLUSTER_FW)
+
+
+def open_home(settings: dict, state: dict, now: float) -> None:
+    """Open, or keep open: apply writes the closed file again when it runs,
+    and the page's mark runs out."""
+    networks, state["home"]["proxmox"] = home_networks(settings)
+    if networks and lan_closed():
+        text = CLUSTER_FW.read_text()
+        if opened(text, networks) != text:
+            write_firewall(opened(text, networks))
+    mark = json.dumps({"since": state["home"]["since"], "until": int(now + PAGE_MARK_S), "why": state["home"]["why"]})
+    inside(settings["controller"]["vmid"], f"printf '%s\\n' {shlex.quote(mark)} > {PAGE_MARK}")
+
+
+def close_home(settings: dict, state: dict) -> None:
+    if CLUSTER_FW.exists():
+        text = CLUSTER_FW.read_text()
+        if HOME_LINE in text:
+            write_firewall(without(text))
+    inside(settings["controller"]["vmid"], f"rm -f {PAGE_MARK}")
+    state.pop("home", None)
+
+
+def addresses_at_home(state: dict, page: dict | None) -> list[str]:
+    ours = page or {}
+    out = [f"NullBill: https://{ours['home']}:{state['port']}"] if ours.get("home") else []
+    if (state.get("home") or {}).get("proxmox"):
+        out.append(f"Proxmox: https://{state['home']['proxmox']}:8006")
+    return out
+
+
+# --- repairing -------------------------------------------------------------
+
+
+def reboot(kind: str, vmid: int) -> bool:
+    """Shut down and start; a guest that does not shut down is stopped."""
+    if run([kind, "reboot", str(vmid), "--timeout", "90"], timeout=240)[0] == 0:
+        return True
+    run([kind, "stop", str(vmid)], timeout=120)
+    return run([kind, "start", str(vmid)], timeout=120)[0] == 0
+
+
+def repairs(settings: dict, vpn: dict, router: dict, online: bool, step: int) -> list[tuple[str, object]]:
+    """What to do about a way in that is down, as (words, call), for the
+    step-th time. The first thing in the chain that is off goes first and
+    alone: what comes after it cannot work yet."""
+    r, v = settings["router"]["vmid"], settings["vpn"]["vmid"]
+    if not router["there"]:
+        return []
+    if not router["running"]:
+        return [("started the router, which was off", lambda: run(["qm", "start", str(r)], timeout=120)[0] == 0)]
+    small: list[tuple[str, object]] = []
+    for unit in router["restart"]:
+        argv = ["systemctl", "restart", unit]
+        small.append((f"restarted {unit} on the router", lambda argv=argv: in_router(settings, argv, 60) is not None))
+    for leg in router["legs_down"]:
+        argv = ["ifup", "--force", leg]
+        small.append((f"brought the router's {leg} up", lambda argv=argv: in_router(settings, argv) is not None))
+    if not vpn["running"]:
+        return [*small, ("started the vpn guest, which was off", lambda: run(["pct", "start", str(v)], timeout=120)[0] == 0)]
+    # Signed out or switched off by hand: only the owner can sign it in.
+    if vpn["backend"] in ("NeedsLogin", "NeedsMachineAuth", "Stopped"):
+        return small
+    if step < 2:
+        if online and (step > 0 or not small):
+            command = ["pct", "exec", str(v), "--", "systemctl", "restart", "tailscaled"]
+            small.append(("restarted Tailscale", lambda: run(command, timeout=90)[0] == 0))
+        return small
+    # A machine is restarted only when that can help: never because the
+    # internet at home is out, or because the home router gives no address.
+    broken = not router["answers"] or bool(set(router["restart"]) - {settings["router"]["uplink_unit"]})
+    if online or broken:
+        return [
+            ("restarted the router", lambda: reboot("qm", r)),
+            ("restarted the vpn guest", lambda: reboot("pct", v)),
+        ]
+    return small
+
+
+def due(step: int) -> int:
+    return STEPS[step] if step < len(STEPS) else STEPS[-1] + (step - len(STEPS) + 1) * LATER_S
+
+
+def repair(settings: dict, state: dict, seen: dict, now: float) -> None:
+    outage = state["outage"]
+    step = outage["step"]
+    if outage["s"] < due(step) or outage["s"] - outage.get("last_step_s", -APART_S) < APART_S:
+        return
+    outage["step"], outage["last_step_s"] = step + 1, outage["s"]
+    for words, call in repairs(settings, seen["vpn"], seen["router"], seen["internet"], step):
+        well = bool(call())
+        note(state, now, words if well else f"tried and failed: {words}")
+        outage["tried"] = [*outage.get("tried", []), words][-6:]
+        if well:
+            state["repairs"] = state.get("repairs", 0) + 1
+
+
+def held(seen: dict) -> str | None:
+    """Why nothing is to be repaired now."""
+    if seen["page"]["busy"]:
+        return seen["page"]["busy"]
+    for name in ("router", "vpn"):
+        if seen[name]["locked"]:
+            return f"Proxmox or an update is at work on the {name} guest"
+    return "the server's nightly update is at work" if host_busy() else None
+
+
+def cause(seen: dict) -> str:
+    """Why the way in is down, as far as the host can tell."""
+    vpn, router = seen["vpn"], seen["router"]
+    if not router["there"]:
+        return "the router is not there"
+    if not router["running"]:
+        return "the router is off"
+    if router["faults"]:
+        return f"on the router, {'; '.join(router['faults'][:3])}"
+    if not seen["internet"]:
+        return "the internet at home, or Tailscale, does not answer"
+    if not router["answers"]:
+        return "the router does not answer"
+    if not vpn["running"]:
+        return "the vpn guest is off"
+    if vpn["backend"] in ("NeedsLogin", "NeedsMachineAuth"):
+        return "Tailscale signed the server out: paste a new auth key on the page (Access, Tailscale) and run setup"
+    if vpn["backend"] == "Stopped":
+        return "Tailscale is switched off on the vpn guest"
+    if vpn["online"]:
+        return "Tailscale is connected, but the vpn guest reaches neither the page nor Proxmox through the router"
+    return "the vpn guest cannot connect to Tailscale"
+
+
+# --- telling ---------------------------------------------------------------
+
+
+def note(state: dict, now: float, text: str) -> None:
+    syslog.syslog(text)
+    state["events"] = [*state.get("events", []), {"at": int(now), "text": text}][-20:]
+
+
+def tell(state: dict, now: float, title: str, text: str, priority: str = "high") -> None:
+    note(state, now, title)
+    state["outbox"] = [*state.get("outbox", []), {"at": int(now), "title": title, "text": text, "priority": priority}][-4:]
+
+
+def send(state: dict) -> None:
+    """What waits for the phone. The internet may be what is out, so what
+    does not go now goes at a later tick."""
+    try:
+        url = NTFY.read_text().strip()
+    except OSError:
+        url = ""
+    while state.get("outbox"):
+        if url:
+            message = state["outbox"][0]
+            headers = {"Title": message["title"], "Priority": message["priority"], "Tags": "satellite"}
+            request = urllib.request.Request(url, data=message["text"].encode(), headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=15) as answer:
+                    answer.read()
+            except (OSError, ValueError):
+                return
+        state["outbox"].pop(0)
+
+
+def minutes(seconds: float) -> str:
+    n = round(seconds / 60)
+    if n < 120:
+        return f"{n} minute{'' if n == 1 else 's'}"
+    return f"{round(n / 60)} hours"
+
+
+# --- a tick ----------------------------------------------------------------
+
+
+def survey(settings: dict, full: bool) -> dict:
+    """What each part does now. A quick one asks the vpn guest alone, which
+    sees Tailscale, the router and what is behind it; when that finds the way
+    in down, or `full`, everything is looked at."""
+    seen: dict = {"full": full}
+    if settings.get("vpn"):
+        seen["vpn"] = look_vpn(settings)
+        seen["up"] = way_in(seen["vpn"])
+        seen["full"] = full or not seen["up"]
+    else:
+        seen["up"] = None  # no vpn guest: there is no way in to watch
+    if seen["full"]:
+        seen["router"] = look_router(settings)
+        seen["page"] = look_page(settings)
+        seen["internet"] = bool(seen["up"]) or internet()
+        seen["route"] = route_there(settings)
+    return seen
+
+
+def outage_ended(state: dict, now: float) -> None:
+    outage = state.pop("outage")
+    # What was never sent is no news any more.
+    state["outbox"] = [m for m in state.get("outbox", []) if not m.get("outage")]
+    if outage["s"] < TELL_AFTER_S:
+        if outage.get("tried"):
+            note(state, now, f"the way in is back after {minutes(outage['s'])}")
+        return
+    text = f"It was down for {minutes(outage['s'])}. The cause, as the server saw it: {outage.get('cause', 'not known')}."
+    if state.get("home"):
+        text += f" The page and Proxmox close at home again in {minutes(CLOSE_AFTER_S)}."
+    tell(state, now, "NullBill: Tailscale is back", text, "default")
+
+
+def mark_outage(state: dict) -> None:
+    state["outbox"][-1]["outage"] = True
+
+
+def judge(settings: dict, state: dict, seen: dict, now: float, passed: float) -> None:
+    """What this look changes: the outage and its repairs, and the home
+    network opened or closed."""
+    if seen["up"]:
+        state["armed"] = True
+        if state.get("outage"):
+            outage_ended(state, now)
+        state["up_s"] = state.get("up_s", 0) + passed
+    elif state.get("armed"):
+        outage = state.setdefault("outage", {"s": 0, "step": 0, "since": int(now)})
+        outage["s"] += passed
+        outage["cause"] = cause(seen)
+        state["up_s"] = 0
+        state["held"] = held(seen)
+        if state["held"] is None:
+            repair(settings, state, seen, now)
+        if outage["s"] >= TELL_AFTER_S and not outage.get("told"):
+            outage["told"] = True
+            tried = f" Tried so far: {', '.join(outage['tried'])}." if outage.get("tried") else ""
+            title = f"NullBill: Tailscale has been down for {minutes(outage['s'])}"
+            tell(state, now, title, f"The server sees this: {outage['cause']}.{tried}")
+            mark_outage(state)
+    wanted(settings, state, seen, now)
+
+
+def wanted(settings: dict, state: dict, seen: dict, now: float) -> None:
+    """Open at home, or not."""
+    home, outage, after = state.get("home"), state.get("outage"), settings.get("home_after_min", 0) * 60
+    due_now = bool(after and outage and outage["s"] >= after)
+    if home:
+        # Once open: by hand until its time, else until the way in has been
+        # up for a while, so that a shaky one does not open and close it.
+        shaky = bool(after) and state.get("up_s", 0) < CLOSE_AFTER_S
+        if home.get("until", 0) > now or due_now or shaky:
+            open_home(settings, state, now)
+        else:
+            close_home(settings, state)
+            note(state, now, "closed at home again")
+    elif due_now and lan_closed():
+        state["home"] = {"since": int(now), "why": "tailscale"}
+        open_home(settings, state, now)
+        places = addresses_at_home(state, seen.get("page"))
+        text = "\n".join(
+            [
+                f"Tailscale has been down for {minutes(outage['s'])}: {outage['cause']}.",
+                "On your home network, open",
+                *places,
+                "Your browser warns about the certificate there; go on past it. Both close by themselves once Tailscale is back.",
+            ]
+        )
+        tell(state, now, "NullBill: open on your home network for now", text)
+        mark_outage(state)
+
+
+def mend_page(settings: dict, state: dict, seen: dict, now: float, passed: float) -> None:
+    """The page itself, when Tailscale is up and it alone does not answer
+    there, or does not answer the host: started or restarted after some
+    minutes, at the repair's own steps. With it the container's route to the
+    zones, without which its answers to the vpn guest go out the wrong leg."""
+    page = seen.get("page")
+    away = bool(seen["up"]) and "page" not in seen["vpn"]["reaches"]
+    if page is None and not away:
+        return
+    if page is not None and (not page["there"] or (page["answers"] and not away)):
+        state.pop("page", None)
+        return
+    down = state.setdefault("page", {"s": 0, "step": 0})
+    down["s"] += passed
+    # Without a full look, the next tick has one: the record above asks for it.
+    if page is None or page["busy"] or page["locked"] or down["s"] < due(down["step"]) or host_busy():
+        return
+    down["step"] += 1
+    vmid = str(settings["controller"]["vmid"])
+    if page["running"]:
+        again = "systemctl try-restart nullbill-routes; systemctl restart nullbill-web"
+        words, argv = "restarted the page, which did not answer", ["pct", "exec", vmid, "--", "/bin/sh", "-c", again]
+    else:
+        words, argv = "started the nullbill container, which was off", ["pct", "start", vmid]
+    note(state, now, words if run(argv, timeout=120)[0] == 0 else f"tried and failed: {words}")
+
+
+def tick() -> int:
+    with locked(wait=False) as mine:
+        if not mine:
+            return 0
+        settings, state, now = load(SETTINGS, {}), load(STATE, {}), time.time()
+        if not settings:
+            return 0
+        since_boot = uptime_s() - AFTER_BOOT_S
+        if since_boot < 0:
+            return 0
+        passed = min(max(now - state.get("ticked", now), 0), MOST_PER_TICK_S, since_boot)
+        full = now - state.get("full_at", 0) >= FULL_LOOK_S or bool(state.get("outage") or state.get("page"))
+        seen = survey(settings, full)
+        state["port"] = settings["controller"]["port"]
+        if seen["full"]:
+            state["full_at"] = int(now)
+            state["seen"] = seen
+            if not seen["route"]:
+                run(["systemctl", "restart", "nullbill-routes.service"])
+                note(state, now, f"put the host's route to {settings['base']} back")
+        if seen["up"] is not None:
+            judge(settings, state, seen, now, passed)
+        mend_page(settings, state, seen, now, passed)
+        state["up"], state["ticked"] = seen["up"], int(now)
+        send(state)
+        save(STATE, json.dumps(state))
+        save(TEXTFILE / METRICS, metrics(state), 0o644)
+    return 0
+
+
+def metrics(state: dict) -> str:
+    router = (state.get("seen") or {}).get("router") or {}
+    down_s = int((state.get("outage") or {}).get("s", 0))
+    faults = len(router.get("faults", [])) + (0 if router.get("running", True) else 1)
+    rows = [
+        ("nb_lifeline_last_run_timestamp_seconds", "When the host last looked at the server's way in.", state["ticked"]),
+        ("nb_lifeline_way_in_down_seconds", "How long Tailscale into the server has been down.", down_s),
+        ("nb_lifeline_router_faults", "Cards, addresses and units the router lacks.", faults),
+        ("nb_lifeline_open_at_home", "1 while the page and Proxmox are open at home because of it.", int(bool(state.get("home")))),
+    ]
+    out = "".join(f"# HELP {name} {text}\n# TYPE {name} gauge\n{name} {value}\n" for name, text, value in rows)
+    name = "nb_lifeline_repairs_total"
+    return out + f"# HELP {name} Repairs of the way in that ran.\n# TYPE {name} counter\n{name} {state.get('repairs', 0)}\n"
+
+
+# --- by hand ---------------------------------------------------------------
+
+
+def view(state: dict) -> dict:
+    """What `status` and `look` answer: for verify, the page and the owner."""
+    seen, outage, home = state.get("seen") or {}, state.get("outage"), state.get("home")
+    return {
+        "at": state.get("ticked"),
+        "up": state.get("up"),
+        "watching": bool(state.get("armed")),
+        "down_s": int(outage["s"]) if outage else 0,
+        "cause": outage.get("cause") if outage else None,
+        "held": state.get("held") if outage else None,
+        "tried": outage.get("tried", []) if outage else [],
+        "home": home,
+        "router": seen.get("router"),
+        "vpn": seen.get("vpn"),
+        "page": seen.get("page"),
+        "events": state.get("events", []),
+    }
+
+
+def words(found: dict) -> str:
+    router, lines = found["router"] or {}, []
+    if found["up"] is None:
+        lines.append("Tailscale: not part of this server")
+    elif found["up"]:
+        lines.append("Tailscale: up, and it reaches the page or Proxmox")
+    else:
+        lines.append(f"Tailscale: down for {minutes(found['down_s'])}: {found['cause'] or 'not known yet'}")
+    if not found["watching"] and found["up"] is False:
+        lines.append("Nothing is repaired: Tailscale has never been up on this server")
+    lines += [f"Tried: {t}" for t in found["tried"]]
+    if found["held"]:
+        lines.append(f"Waiting: {found['held']}")
+    if router:
+        state = "fine" if router["answers"] else "no answer" if router["running"] else "off"
+        lines.append(f"Router: {'; '.join(router['faults']) or state}")
+    lines.append("Home network: open for now" if found["home"] else "Home network: as you set it")
+    return "\n".join(lines)
+
+
+def cmd_look(as_json: bool) -> int:
+    settings = load(SETTINGS, {})
+    if not settings:
+        raise Failed(f"{SETTINGS} is missing; run setup")
+    state, seen = load(STATE, {}), survey(settings, True)
+    state |= {"seen": seen, "up": seen["up"], "ticked": state.get("ticked")}
+    found = view(state)
+    if seen["up"] is False and found["cause"] is None:
+        found["cause"] = cause(seen)
+    print(json.dumps(found) if as_json else words(found))
+    return 0
+
+
+def cmd_open(hours: int) -> int:
+    with locked(wait=True):
+        settings, state, now = load(SETTINGS, {}), load(STATE, {}), time.time()
+        if not settings:
+            raise Failed(f"{SETTINGS} is missing; run setup")
+        page = look_page(settings)
+        state["port"] = settings["controller"]["port"]
+        was_open = not lan_closed()
+        state["home"] = {"since": int(now), "why": "by hand", "until": int(now + hours * 3600)}
+        open_home(settings, state, now)
+        note(state, now, f"opened at home by hand for {hours} hours")
+        save(STATE, json.dumps(state))
+    print("The home network was open already." if was_open else f"Open on the home network for {hours} hours:")
+    print("\n".join(addresses_at_home(state, page)))
+    print("The browser warns about the certificate there; go on past it.")
+    print("To close it sooner: nb-lifeline close")
+    return 0
+
+
+def cmd_close() -> int:
+    with locked(wait=True):
+        settings, state = load(SETTINGS, {}), load(STATE, {})
+        close_home(settings, state)
+        note(state, time.time(), "closed at home by hand")
+        save(STATE, json.dumps(state))
+    print("Closed. It opens again by itself if Tailscale stays down.")
+    return 0
+
+
+def main() -> int:
+    syslog.openlog("nb-lifeline")
+    if Path(sys.argv[0]).name == "nb-open-lan":
+        sys.argv.insert(1, "open")
+    parser = argparse.ArgumentParser(prog="nb-lifeline", description="Watch and repair the server's way in.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("tick")
+    for name in ("status", "look"):
+        sub.add_parser(name).add_argument("--json", action="store_true")
+    sub.add_parser("open").add_argument("hours", nargs="?", type=int, choices=range(1, 24 * 7 + 1), metavar="HOURS", default=BY_HAND_H)
+    sub.add_parser("close")
+    args = parser.parse_args()
+    if args.command == "tick":
+        return tick()
+    if args.command == "look":
+        return cmd_look(args.json)
+    if args.command == "open":
+        return cmd_open(args.hours)
+    if args.command == "close":
+        return cmd_close()
+    found = view(load(STATE, {}))
+    print(json.dumps(found) if args.json else words(found))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failed as e:
+        print(f"nb-lifeline: {e}", file=sys.stderr)
+        sys.exit(1)

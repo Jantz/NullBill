@@ -275,6 +275,7 @@ $defs:
             groups: {type: integer, minimum: 1}
             tagged_devices: {type: integer, minimum: 1}
         port_mapping: {type: boolean}
+        home_fallback_minutes: {type: integer, minimum: 0, maximum: 1440}
     verify:
       type: object
       additionalProperties: false

@@ -1518,6 +1518,13 @@ def test_closing_the_lan_needs_the_page_over_tailscale_and_then_shuts_the_lan_ou
     status, body = client.call("/")
     assert status == 403 and "open it over Tailscale" in body
     assert client.call("/api/login", {"secret": "x"})[0] == 403
+    # Tailscale is down and the host opened it here for now (lifeline.py):
+    # the page asks for the password as ever, until the host's mark runs out.
+    app.home_mark = app.home / "nullbill-home-open"
+    app.home_mark.write_text(json.dumps({"since": 0, "until": time.time() + 60, "why": "tailscale"}))
+    assert client.call("/")[0] == 200 and client.call("/api/login", {"secret": "x"})[0] == 401
+    app.home_mark.write_text(json.dumps({"since": 0, "until": time.time() - 1, "why": "tailscale"}))
+    assert client.call("/")[0] == 403
     monkeypatch.setattr(app, "network", lambda: ("127.0.0.0/8", "127.0.0.1"))
     assert client.call("/api/state")[1]["lan"]["state"] == "closed"
 
