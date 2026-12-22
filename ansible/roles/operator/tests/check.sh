@@ -229,8 +229,19 @@ sed -i 's/^127.0.0.1 ssh-ed25519 .*/127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AA
 switch on
 if su - agent -c 'ssh -o BatchMode=yes pve true' 2>/dev/null; then fail "ssh pve trusted a host key that is not the pinned one"; fi
 switch off
-converge operator.yml -e "@$vars"
 pass "with the switch on the agent runs one recorded command at a time as root on the pinned host, no tunnels; off ends what it kept open"
+
+# What earlier pins left goes, but for a version a session still runs from.
+mkdir -p /opt/claude-code/0.0.1 /opt/claude-code/0.0.2 /opt/gitleaks/0.0.1
+cp /usr/bin/sleep /opt/claude-code/0.0.2/claude
+/opt/claude-code/0.0.2/claude 600 &
+session=$!
+converge operator.yml -e "@$vars"
+if [ -e /opt/claude-code/0.0.1 ] || [ -e /opt/gitleaks/0.0.1 ]; then ls /opt/claude-code /opt/gitleaks; fail "earlier versions are removed"; fi
+[ -x /opt/claude-code/0.0.2/claude ] || fail "a version still in use stays"
+claude --version >/dev/null || fail "the pinned version stays"
+kill "$session"
+pass "earlier versions of the agent CLI and gitleaks are removed, but for one a session still runs from"
 
 test "$(su - agent -c 'git config user.email')" = "1000+owner-a@users.noreply.github.com" || fail "the agent's git identity"
 printf 'protocol=https\nhost=github.com\n\n' | su - agent -c 'git credential fill' | grep -qx 'password=github_pat_throwaway' ||

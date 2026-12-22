@@ -217,3 +217,19 @@
       (its health check answered {{ inference_health.status }}). In the inference container,
       journalctl -u llama-server -n 50 shows why.
   when: inference_manage_services | bool
+
+- name: Earlier llama.cpp builds go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/llama.cpp
+    downloads_prune_keep: ["{{ inference_llama_tag }}"]
+
+- name: Earlier NVIDIA installers go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /var/cache/nullbill
+    downloads_prune_keep: ["NVIDIA-Linux-x86_64-{{ inference_nvidia_version }}.run"]

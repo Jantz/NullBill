@@ -260,3 +260,20 @@
     src: "/opt/gitleaks/{{ operator_gitleaks_version }}/gitleaks"
     dest: /usr/local/bin/gitleaks
     state: link
+
+# The agent CLI's pin moves almost every day.
+- name: Earlier agent CLIs go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/claude-code
+    downloads_prune_keep: ["{{ operator_claude_code_version }}"]
+
+- name: Earlier gitleaks go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/gitleaks
+    downloads_prune_keep: ["{{ operator_gitleaks_version }}"]

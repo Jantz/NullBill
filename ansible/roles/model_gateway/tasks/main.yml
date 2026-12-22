@@ -199,3 +199,14 @@
     daemon_reload: true
   loop: [litellm, nginx]
   when: model_gateway_manage_services | bool
+
+- name: LiteLLM restarts if anything above changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Earlier LiteLLMs go
+  ansible.builtin.include_role:
+    name: downloads
+    tasks_from: prune
+  vars:
+    downloads_prune_dir: /opt/litellm
+    downloads_prune_keep: ["{{ model_gateway_venv | basename }}", "requirements-{{ model_gateway_version }}.txt"]
