@@ -162,6 +162,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.minimum_version = ssl.TLSVersion.TLSv1_2
 tls.load_cert_chain(CERT, KEY)
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 8006), Handler)
 server.socket = tls.wrap_socket(server.socket, server_side=True)

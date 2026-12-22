@@ -1124,7 +1124,7 @@ def test_alerts_topic_is_made_with_the_password_and_tested(site):
     assert alerts["ntfy_url"].startswith("https://ntfy.sh/nullbill-") and len(alerts["ntfy_url"]) > 40
     assert alerts["healthchecks_url"] == ""
     bad = client.call("/api/alerts", {"healthchecks_url": "https://example.com/ping"})
-    assert bad[0] == 400 and "hc-ping.com" in bad[1]["error"]
+    assert bad[0] == 400 and bad[1]["error"].startswith("paste the ping URL from your Healthchecks.io check, like https://hc-ping.com/")
     ping = "https://hc-ping.com/0f4b3c9e-0000-4000-8000-000000000000"
     status, data = client.call("/api/alerts", {"healthchecks_url": ping})
     assert status == 200 and data["alerts"] == {"ntfy_url": alerts["ntfy_url"], "healthchecks_url": ping, "heard": None}

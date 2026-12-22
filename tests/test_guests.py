@@ -161,8 +161,8 @@ def test_every_proxied_guest_reaches_smallsteps_repository_and_its_redirect(fact
     # tls_cert installs step-cli from it on monitoring, pbs and the rest.
     plan, model = planned(facts, "mid")
     conf = render_proxy(plan, model)["etc/squid/squid.conf"]
-    allowed = re.search(r"^acl allowed dstdomain .+$", conf, re.M)[0].split()
-    assert "packages.smallstep.com" in allowed and "pkgs.infra.smallstep.com" in allowed
+    allowed = set(re.search(r"^acl allowed dstdomain .+$", conf, re.M)[0].split())
+    assert {"packages.smallstep.com", "pkgs.infra.smallstep.com"} <= allowed
     with pytest.raises(NullBillError) as exc:
         planned(facts, "small", proxy={"allow": [".debian.org", "packages.smallstep.com"]})
     missing = "proxy.allow: pkgs.infra.smallstep.com is missing; guests behind the proxy install step-ca and step-cli from it"

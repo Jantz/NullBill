@@ -429,7 +429,7 @@ services:
     zone: inference
     workload: inference
     description: LiteLLM, one OpenAI-compatible API in front of the local model.
-    # LiteLLM alone holds about 330 MiB; with nginx, the certificate renewer
+    # LiteLLM alone holds about 500 MiB; with nginx, the certificate renewer
     # and the hourly apt jobs a 512 MiB container sat full and stopped
     # answering.
     floor: {cores: 1, memory_mib: 1024, disk_gib: 8}
