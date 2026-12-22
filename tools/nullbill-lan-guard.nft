@@ -1,0 +1,19 @@
+# What the home network reaches of the nullbill container: the page, and
+# nothing else (tools/setup-controller loads this as nullbill-lan-guard).
+# eth0 is install.sh's leg on the home network, which no pve-firewall file
+# covers; eth1, in NullBill's own network, has one. The page itself refuses
+# the home network once the owner closed it.
+table inet nullbill_lan
+delete table inet nullbill_lan
+table inet nullbill_lan {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname != "eth0" accept
+        ct state established,related accept
+        meta l4proto { icmp, ipv6-icmp } accept
+        udp sport 67 udp dport 68 accept
+        udp sport 547 udp dport 546 accept
+        tcp dport 8443 accept
+        drop
+    }
+}
