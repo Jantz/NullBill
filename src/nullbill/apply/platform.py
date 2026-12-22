@@ -5,7 +5,7 @@ import json
 import shlex
 
 from nullbill import backups, llm
-from nullbill.apply.certs import BROWSER_CERT, both_roots, browser_cert, ca_root, shipper_ca, shipper_cert
+from nullbill.apply.certs import BROWSER_CERT, both_roots, browser_cert, ca_root, page_url, shipper_ca, shipper_cert
 from nullbill.apply.core import (
     NTFY,
     ApplyError,
@@ -27,6 +27,13 @@ from nullbill.apply.provision import PBS_VARS, run_tofu
 from nullbill.flows import PROXIED
 from nullbill.model import NODE_EXPORTER, debian_guest, node_exporter_guest
 from nullbill.proxy import PROXY, proxy_port
+
+# What the updates role takes when it is told nothing (its defaults; a test
+# keeps the two equal).
+DEBIAN_ORIGINS = [
+    "origin=Debian,codename=${distro_codename}-security,label=Debian-Security",
+    "origin=Debian,codename=${distro_codename},label=Debian",
+]
 
 # The first backup of every guest, from the controller's side of one SSH call.
 FIRST_BACKUP_S = 3 * 3600
@@ -51,6 +58,11 @@ def update_guests(ctx: Context) -> dict[str | None, dict]:
             "updates_keep_host_keys": guest["kind"] == "vm",
             "updates_busy_ports": busy_ports(ctx, name),
         }
+    # Nothing else brings Proxmox Backup Server its fixes: no pin names its
+    # version, and its repository is not Debian's. The repository holds the
+    # major made for this Debian only.
+    if "pbs" in guests:
+        guests["pbs"]["updates_origins"] = [*DEBIAN_ORIGINS, "origin=Proxmox,codename=${distro_codename}"]
     return guests
 
 
@@ -121,6 +133,7 @@ def monitoring_inputs(ctx: Context) -> dict:
         "monitoring_tls_name": fqdn(ctx, "monitoring"),
         "monitoring_ntfy_url": NTFY + topic if topic else "",
         "monitoring_healthchecks_url": ctx.secrets.data.get("healthchecks_url", ""),
+        "monitoring_page_url": f"{page_url(ctx)}#alerts",
         "monitoring_https_proxy": proxy_url(ctx, "monitoring"),
         # Who may query Loki through the gate: the operator's agent (its
         # rules point it there). Grafana and verify ask Loki on localhost.

@@ -2490,14 +2490,21 @@ class App:
             return False
         return read or action in POWER_ACTIONS
 
-    def tell(self, message: str, tag: str, title: str = "NullBill agent", at: float | None = None) -> None:
-        """One message to the owner's ntfy topic, or NullBillError. at: when
-        ntfy delivers it, for what need not wake anyone."""
+    def tell(self, message: str, tag: str, title: str = "NullBill agent", at: float | None = None, page: str = "") -> None:
+        """One message to the owner's ntfy topic, or NullBillError; a tap on
+        it opens `page`, one of the page's own. at: when ntfy delivers it, for
+        what need not wake anyone."""
         topic = Secrets(self.codec(self.home)).data.get("ntfy_topic")
         if not topic:
             raise NullBillError("the owner has no ntfy topic yet, so they could not be told; set a password on the page first")
         try:
-            self.send(NTFY + topic, message, {"Title": title, "Tags": tag} | ({"At": str(int(at))} if at else {}))
+            headers = {"Title": title, "Tags": tag}
+            address = self.guest_ip("nullbill") if page else None
+            if address:
+                headers["Click"] = f"https://{address}:8443/#{page}"
+            if at:
+                headers["At"] = str(int(at))
+            self.send(NTFY + topic, message, headers)
         except OSError as exc:
             raise NullBillError(f"could not tell the owner through ntfy ({exc}); nothing started") from exc
 
@@ -2937,7 +2944,7 @@ class App:
                 late = here.tm_hour >= MORNING_HOUR
                 at = None if late else time.mktime((*here[:3], MORNING_HOUR, 0, 0, 0, 0, -1))
                 try:
-                    self.tell(said, "warning" if how == "failed" else "arrows_counterclockwise", "NullBill updates", at=at)
+                    self.tell(said, "warning" if how == "failed" else "arrows_counterclockwise", "NullBill updates", at=at, page="updates")
                 except NullBillError as exc:
                     print(f"nullbill-web: {exc}", file=sys.stderr, flush=True)
         return None

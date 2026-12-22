@@ -150,9 +150,11 @@ STAGES: list[Stage] = [
 BEFORE_RELEASE = ("render", "tailnet", "host", "tofu", "release", "verify")
 
 
-def run_apply(ctx: Context, stages: list[Stage] = STAGES, only: str | set[str] | None = None) -> None:
+def run_apply(ctx: Context, stages: list[Stage] = STAGES, only: str | set[str] | None = None, hold: bool = False) -> None:
     """only: one stage, or several (the nightly's own pins run the stages
-    whose pins moved), each in apply's order."""
+    whose pins moved), each in apply's order. hold: leave the guests on
+    demand that were started for it running, for the checks after it; the
+    caller ends that (end_hold)."""
     names = [n for n, _ in stages]
     chosen = None if only is None else {only} if isinstance(only, str) else set(only)
     unknown = sorted((chosen or set()) - set(names))
@@ -176,4 +178,5 @@ def run_apply(ctx: Context, stages: list[Stage] = STAGES, only: str | set[str] |
         if only is None and stages is STAGES:
             controller_release(ctx)
     finally:
-        end_hold(ctx)
+        if not hold:
+            end_hold(ctx)

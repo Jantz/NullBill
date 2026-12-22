@@ -2989,7 +2989,7 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": told.append(text))
     # Nothing is built: the night does nothing.
     assert app.scheduled(night(1)) is None and "day" not in app.nightly()
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
@@ -3053,11 +3053,26 @@ def test_each_night_the_page_installs_what_is_new_and_a_big_step_waits_for_the_o
     assert app.version_view()["server"]["follows"] is False
 
 
+def test_the_nights_message_comes_in_the_morning_and_opens_updates(installed, monkeypatch):
+    app, client, work = installed
+    sign_in(app, client)
+    wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
+    client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
+    wait(client, setup(client)[1]["id"])
+    sent = []
+    monkeypatch.setattr(app, "send", lambda url, body, headers: sent.append(headers))
+    owners_pins(app, client, work, install=False)
+    a_night(app, client, night(1))
+    (headers,) = sent
+    assert time.localtime(int(headers["At"]))[:5] == (*time.localtime(night(1))[:3], web.MORNING_HOUR, 0)
+    assert headers["Click"] == f"https://{app.guest_ip('nullbill')}:8443/#updates" and headers["Title"] == "NullBill updates"
+
+
 def test_a_night_installs_nothing_but_pin_data_by_itself(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": told.append(text))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3082,7 +3097,7 @@ def test_a_night_whose_setup_run_fails_tells_the_owner(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append(text))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": told.append(text))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3111,7 +3126,7 @@ def test_a_night_whose_setup_run_fails_tells_the_owner(installed, monkeypatch):
 def test_the_night_sets_up_only_what_the_night_installed(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: None)
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": None)
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3135,7 +3150,7 @@ def test_the_night_sets_up_only_what_the_night_installed(installed, monkeypatch)
 def test_an_update_that_did_not_finish_is_said_and_finished_by_the_next_try(installed, monkeypatch):
     app, client, work = installed
     sign_in(app, client)
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: None)
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": None)
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])
@@ -3262,7 +3277,7 @@ def test_the_morning_says_what_the_servers_own_parts_did(installed, monkeypatch)
     app, client, work = installed
     sign_in(app, client)
     told = []
-    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None: told.append((text, title)))
+    monkeypatch.setattr(app, "tell", lambda text, tag, title="", at=None, page="": told.append((text, title)))
     wait(client, client.call("/api/jobs", {"action": "probe"})[1]["id"])
     client.call("/api/choices", {"workloads": ["agents"], "backups": False, "owner_login": "owner-a@example.internal"})
     wait(client, setup(client)[1]["id"])

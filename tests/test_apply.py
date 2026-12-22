@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import HOME_PUBLIC, ROUTER_CLOCK, FakeTailnet, fixture_config, guest_exec, portmap_state, tailscale_status
 from fixturedata import games_config
 from pinned import FACTORIO, MINECRAFT, TERRARIA
@@ -1045,6 +1046,7 @@ def test_monitoring_stage_watches_every_guest_and_alerts_the_owner(ctx):
     assert apply.ca_root(c, "monitoring").strip() in variables["monitoring_probe_ca"]
     assert variables["monitoring_ntfy_url"] == "https://ntfy.sh/nullbill-topic"
     assert variables["monitoring_healthchecks_url"] == "https://hc-ping.com/example-check"
+    assert variables["monitoring_page_url"] == f"https://{c.bare['guests']['nullbill']['ip']}:8443/#alerts"
     assert variables["monitoring_https_proxy"] == "http://10.42.2.10:3128"
     assert variables["monitoring_shipper_ca"] == (c.home / "shipper-ca" / "ca.crt").read_text()
     # Every zone may push to Loki's gate; only the operator may read through it.
@@ -3314,6 +3316,23 @@ def test_each_guest_reports_use_of_its_own_ports(ctx):
     assert guests["model-gateway"]["updates_busy_ports"] == [4000]
     assert guests["workspace"]["updates_busy_ports"] == []
     assert guests["forgejo"]["updates_busy_ports"] == [443]
+
+
+def test_the_backup_server_gets_proxmoxs_fixes_too(ctx):
+    guests = apply.update_guests(ctx("mid"))
+    defaults = Path(__file__).parents[1] / "ansible/roles/updates/defaults/main.yml"
+    own = yaml.safe_load(defaults.read_text())["updates_origins"]
+    assert guests["pbs"]["updates_origins"] == [*own, "origin=Proxmox,codename=${distro_codename}"]
+    assert not [n for n, g in guests.items() if n != "pbs" and "updates_origins" in g]
+
+
+def test_what_a_run_started_stays_on_until_the_caller_ends_it(ctx):
+    # The nightly checks the guests before they go off again.
+    c = on_demand(ctx, "inference")
+    apply.run_apply(c, only="updates", hold=True)
+    assert power_calls(c)[-1].startswith("ensure ") and "setup end" not in power_calls(c)
+    apply.end_hold(c)
+    assert power_calls(c)[-1] == "setup end"
 
 
 def test_a_guest_on_demand_that_is_off_stays_off_when_its_disks_change(ctx, monkeypatch):
