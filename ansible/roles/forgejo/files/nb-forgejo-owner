@@ -138,7 +138,9 @@ def sync_keys(admin: str, user: str, wanted: list[str]) -> bool:
             continue
         comment = " ".join(line.split()[2:]) or f"key {n}"
         try:
-            call("POST", "/api/v1/user/keys", admin, {"title": (TITLE + comment)[:50], "key": key}, sudo=user)
+            # The administrator's call: a user's own takes no token (from 17.0.4 on).
+            path = f"/api/v1/admin/users/{urllib.parse.quote(user)}/keys"
+            call("POST", path, admin, {"title": (TITLE + comment)[:50], "key": key})
             changed = True
         except Refused as err:
             print(f"refused: {comment}: {err}")

@@ -83,7 +83,9 @@ token=$(nb-forgejo admin user generate-access-token --username nullbill-admin --
 api() { curl -fsS "${tls[@]}" -H "Authorization: token $token" -H 'Content-Type: application/json' "$@"; }
 api "$url/api/v1/user/repos" -d '{"name":"probe","private":true}' >/dev/null || fail "create a repository"
 ssh-keygen -q -t ed25519 -N '' -f /tmp/id_check
-api "$url/api/v1/user/keys" -d "{\"title\":\"check\",\"key\":\"$(cat /tmp/id_check.pub)\"}" >/dev/null || fail "add an SSH key"
+# With the password: from 17.0.4 on Forgejo adds a user's key for no token.
+curl -fsS "${tls[@]}" -H "Authorization: Basic $basic" -H 'Content-Type: application/json' "$url/api/v1/user/keys" \
+  -d "{\"title\":\"check\",\"key\":\"$(cat /tmp/id_check.pub)\"}" >/dev/null || fail "add an SSH key"
 
 export GIT_SSL_CAINFO=/tmp/browser/browser-ca.crt GIT_AUTHOR_NAME=check GIT_AUTHOR_EMAIL=check@example.internal
 export GIT_COMMITTER_NAME=check GIT_COMMITTER_EMAIL=check@example.internal
