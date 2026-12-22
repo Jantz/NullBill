@@ -69,7 +69,8 @@ the server.
    (`server.properties` for Minecraft, the server's config file for
    Terraria, `server-settings.json` for Factorio).
 4. Press **Save and plan**, then **Run setup**. A changed setting restarts
-   that server, which saves first; players are disconnected for a moment.
+   that server, which saves first. Whoever plays reads in the game's chat
+   that it restarts in 30 seconds, and is disconnected for a moment.
 
 If a setting is refused, the line under the form says which and why;
 nothing is saved until every line is right.
@@ -286,8 +287,8 @@ does not have to exist yet.
    one. What it needs to run comes with it and is marked
    **Needed by** it.
 3. Press **Apply to the server**. This runs setup's part for game servers
-   and restarts the server with the list; anyone playing is disconnected
-   for a moment. Until then the row says **The server does not run this
+   and restarts the server with the list; anyone playing reads in the chat
+   that it restarts in 30 seconds, and is disconnected for a moment. Until then the row says **The server does not run this
    yet**.
 
 - **Remove** takes a plugin or mod off the list, and with it what was
