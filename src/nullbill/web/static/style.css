@@ -407,6 +407,7 @@ main { grid-area: main; container: main / inline-size; overflow-y: auto; padding
 .table.fired .num { white-space: nowrap; }
 .fired-name { display: flex; align-items: baseline; gap: 8px; }
 .fired-name .dot { flex: none; align-self: center; }
+.none-newer .table.programs :is(.prog-next, .actions) { display: none; }
 .ver-next { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 /* Narrow: name and version on one line, what is newer and its button under it. */
 @container main (max-width: 560px) {

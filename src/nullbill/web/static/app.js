@@ -3199,6 +3199,8 @@ function renderNightlyLast(n) {
 // (nullbill/web/versions.py).
 function renderPrograms(rows) {
   show("programs", rows.length > 0);
+  // Two empty columns say less than none.
+  $("programs").classList.toggle("none-newer", !rows.some((r) => r.next));
   $("programs-rows").replaceChildren(...rows.map((r) => {
     const waits = r.why === "yes" || r.why === "failed";
     const button = waits ? make("button", {type: "button", className: "btn small", textContent: r.why === "failed" ? "Try again" : "Install"}) : null;
