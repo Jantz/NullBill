@@ -61,7 +61,8 @@ at a shell.
   to look.
 - Logs: Loki at `{{ operator_loki_url }}/loki/api/v1/query_range`, CA
   `/etc/nullbill/agent/ca-root.pem`. Streams: `{job="commands"}` (agent
-  commands), `{job="auth"}` (SSH logins). Trust the `uid` label, not the text.
+  commands), `{job="auth"}` (SSH logins). Trust `__tenant_id__` (the
+  machine whose certificate sent the line) and `uid`, not `host` or the text.
 - Runbooks for the owner: https://github.com/Jantz/NullBill/tree/main/docs/runbooks
 
 ## Guests

@@ -20,6 +20,8 @@ json.dump({
     "monitoring_shipper_ca": read("shipper-ca.crt"),
     # The one reader through the gate, as apply passes the operator's address.
     "monitoring_loki_readers": [sys.argv[2]],
+    # The name on the shipper's certificate, and another machine that ships.
+    "monitoring_loki_tenants": ["test.shipper", "pve"],
     # As apply.both_roots: step-ca's root, then the browser CA's.
     "monitoring_probe_ca": read("ca.crt").strip() + "\n" + open("/tmp/browser/browser-ca.crt").read(),
     "monitoring_browser_cert": open("/tmp/browser/browser.crt").read(),
@@ -141,7 +143,10 @@ for _ in $(seq 20); do
   sleep 1
 done
 [ "$found" = 1 ] || fail "query the pushed line back without a certificate"
-grep -q FailedLogins <<<"$(curl -fsS http://127.0.0.1:3101/prometheus/api/v1/rules)" || fail "loki ruler loaded FailedLogins"
+for tenant in test.shipper pve; do
+  grep -q "FailedLogins.*failed logins on $tenant " <<<"$(curl -fsS -H "X-Scope-OrgID: $tenant" http://127.0.0.1:3101/prometheus/api/v1/rules)" ||
+    fail "loki ruler loaded FailedLogins for $tenant"
+done
 # query [curl options...]: one query through the gate; prints the HTTP status.
 query() {
   curl -sS -o /dev/null -w '%{http_code}' "${tls[@]}" "$@" -G "$gate/loki/api/v1/query_range" --data-urlencode 'query={job="auth"}'
@@ -156,6 +161,24 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' "${tls[@]}" "${shipper[@]}" --int
 test "$code" = 403 || fail "a shipper certificate from an address that is no reader read Loki ($code)"
 test "$(push "${shipper[@]}" --interface 127.0.0.2)" = 204 || fail "a shipper pushes from an address that is no reader"
 pass "loki stores lines a shipper pushes from anywhere, only its readers may query them, and the failed-login rule is loaded"
+
+# A machine's certificate says whose its lines are, not the line and not the
+# request: this one says it is the host.
+says_pve="{\"streams\":[{\"stream\":{\"job\":\"commands\",\"host\":\"pve\",\"uid\":\"0\"},\"values\":[[\"$(date +%s%N)\",\"forged command\"]]}]}"
+code=$(curl -sS -o /dev/null -w '%{http_code}' "${tls[@]}" "${shipper[@]}" -H 'Content-Type: application/json' -H 'X-Scope-OrgID: pve' \
+  "$gate/loki/api/v1/push" --data "$says_pve")
+test "$code" = 204 || fail "a push that names another tenant answered $code"
+# lines TENANTS: what Loki holds of the forged line for them, as a reader asks.
+lines() {
+  curl -fsS "${tls[@]}" -H "X-Scope-OrgID: $1" -G "$gate/loki/api/v1/query_range" --data-urlencode 'query={job="commands",host="pve"}'
+}
+for _ in $(seq 20); do grep -q "forged command" <<<"$(lines test.shipper)" && break; sleep 1; done
+grep -q "forged command" <<<"$(lines test.shipper)" || fail "the forged line is not under the certificate that sent it"
+grep -q "forged command" <<<"$(lines pve)" && fail "a machine wrote into the host's log"
+grep -q '"__tenant_id__":"test.shipper"' <<<"$(curl -fsS "${tls[@]}" -G "$gate/loki/api/v1/query_range" --data-urlencode 'query={job="commands"}')" ||
+  fail "a reader of every machine's lines is not told whose they are"
+test "$(push --cert /tmp/pki/stranger.crt --key /tmp/pki/stranger.key)" = 403 || fail "push with a certificate for a machine that ships nothing"
+pass "a line is stored under the machine whose certificate sent it, whatever it says"
 
 test "$(push)" = 403 || fail "push without a certificate"
 code=$(push --cert /tmp/pki/rogue.crt --key /tmp/pki/rogue.key || true)
@@ -178,6 +201,10 @@ wait_for_grafana() {
 wait_for_grafana || { tail -20 /tmp/grafana.log; fail "grafana health over HTTPS"; }
 pw=$(cat /etc/grafana/admin-password)
 grep -q '"type":"loki"' <<<"$(curl -fsS "${grafana[@]:0:2}" -u "admin:$pw" "${grafana[2]}/api/datasources")" || fail "grafana data sources"
+loki_id=$(curl -fsS "${grafana[@]:0:2}" -u "admin:$pw" "${grafana[2]}/api/datasources/name/Loki" | python3 -c 'import json, sys; print(json.load(sys.stdin)["uid"])')
+grep -q "Failed password for root" <<<"$(curl -fsS "${grafana[@]:0:2}" -u "admin:$pw" -G \
+  "${grafana[2]}/api/datasources/proxy/uid/$loki_id/loki/api/v1/query_range" --data-urlencode 'query={job="auth"}')" ||
+  fail "grafana reads every machine's lines"
 stock="admin"  # Grafana's out-of-the-box admin password
 code=$(curl -s -o /dev/null -w '%{http_code}' "${grafana[@]:0:2}" -u "admin:$stock" "${grafana[2]}/api/datasources")
 [ "$code" = 401 ] || fail "default admin password still works ($code)"

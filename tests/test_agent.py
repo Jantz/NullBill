@@ -164,7 +164,7 @@ def test_loki_query_finds_the_marker_and_prints_its_uids():
 
     class Loki(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            asked.append(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query))
+            asked.append(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query) | {"tenant": self.headers["X-Scope-OrgID"]})
             streams = [{"stream": {"job": "commands", "host": "workspace", "uid": "1001"}, "values": [["1", "ssh: echo m"]]}]
             body = json.dumps({"status": "success", "data": {"resultType": "streams", "result": streams}}).encode()
             self.send_response(200)
@@ -177,13 +177,14 @@ def test_loki_query_finds_the_marker_and_prints_its_uids():
     server = http.server.HTTPServer(("127.0.0.1", 0), Loki)
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     try:
-        script = agent.LOKI_QUERY % ("workspace", "nb-verify-00ff", f"http://127.0.0.1:{server.server_port}")
+        script = agent.LOKI_QUERY % ("workspace", "nb-verify-00ff", f"http://127.0.0.1:{server.server_port}", "workspace")
         done = subprocess.run(["python3", "-c", script], capture_output=True, text=True, timeout=30)
     finally:
         server.shutdown()
     assert (done.returncode, done.stdout) == (0, "1001\n"), done.stderr
     assert asked[0]["query"] == ['{job="commands",host="workspace"} |= "nb-verify-00ff"']
     assert asked[0]["since"] == ["15m"]
+    assert asked[0]["tenant"] == "workspace", "another machine's certificate could have sent it"
 
 
 def test_api_call_runs_in_bash(tmp_path):

@@ -124,6 +124,11 @@ itself or the operator (the only readers the gate lets through), with
   whatever the agent wrote.
 - `{job="auth"} |= "ID agent"`: each certificate login, with its serial.
 
+`__tenant_id__` on each line is the machine whose certificate sent it. Trust
+it over `host`, which root on a machine that ships logs could write as it
+likes. (`fake` there marks lines from before December 2026, when Loki did
+not keep machines apart.)
+
 ## Cut it off (break glass)
 
 Each step works alone; do them in this order when you want it stopped now.

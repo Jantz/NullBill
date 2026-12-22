@@ -23,6 +23,11 @@ monitoring_loki_internal_port: 3101
 monitoring_loki_port: 3100
 # IPv4 addresses that may query Loki through the gate: the operator's.
 monitoring_loki_readers: []
+# The machines that ship logs, by the name on their certificate. Each is a
+# tenant of Loki's: its lines are stored under that name.
+monitoring_loki_tenants: []
+# "fake" is where Loki kept every line before 2026-12-22; they leave by age.
+monitoring_loki_all_tenants: "{{ (monitoring_loki_tenants + ['fake']) | join('|') }}"
 # Grafana, on localhost too. Browsers reach it through nginx with TLS on
 # monitoring_grafana_port, with the browser CA's certificate (apply sets
 # monitoring_browser_cert and _key, src/nullbill/browserca.py) or, without

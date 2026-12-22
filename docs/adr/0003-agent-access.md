@@ -24,7 +24,7 @@ Each limit is enforced by a component the agent does not control:
 | apply and destroy | Need the owner's API credential and state passphrase, which only the controller holds | `tofu.py`, `$NULLBILL_HOME` |
 | Starts only `nullbill verify` with the owner's credential, and reads only verify's output | The page's agent API takes the agent's token from the operator's address only and offers nothing else; the page keeps the token's hash | `web/server.py`, `nb-page` |
 | Every command on record before it runs | sshd `ForceCommand` and a managed `PreToolUse` hook write to journald, failing closed; journald stamps the uid | `agent_ssh`, `operator` |
-| A record the agent cannot alter | Loki behind a gate that takes pushes only with a shipper certificate (CA key on the controller) and refuses deletes | `monitoring`, `log_shipper` |
+| A record the agent cannot alter | Loki behind a gate that takes pushes only with a shipper certificate (CA key on the controller), stores them under the name on it, and refuses deletes | `monitoring`, `log_shipper` |
 
 The agent runs `nullbill verify` through the page (`nb-page verify`):
 verify needs the owner's SSH access to the host, which the agent must not

@@ -63,12 +63,15 @@ def expectations(plan: dict) -> list[tuple[str, str, set[str]]]:
 LOKI = "http://127.0.0.1:3101"
 # Polls Loki for the command verify ran as the agent and prints the uid
 # labels of the streams that hold it; the shipper pushes within seconds.
+# Loki keeps each machine's lines apart by the certificate that sent them
+# (its tenant), so another machine's line cannot stand in for this one's.
 LOKI_QUERY = """
 import json, sys, time, urllib.parse, urllib.request
 query = '{job="commands",host="%s"} |= "%s"'
 url = "%s/loki/api/v1/query_range?" + urllib.parse.urlencode({"query": query, "since": "15m", "limit": "20"})
+ask = urllib.request.Request(url, headers={"X-Scope-OrgID": "%s"})
 for _ in range(30):
-    found = json.load(urllib.request.urlopen(url, timeout=5))["data"]["result"]
+    found = json.load(urllib.request.urlopen(ask, timeout=5))["data"]["result"]
     if found:
         print(" ".join(sorted({s["stream"].get("uid", "") for s in found})))
         sys.exit(0)
@@ -136,7 +139,7 @@ def ssh_check(plan: dict, target: str, run: Runner, marker: str, off: dict[str, 
     if uid is None:
         results.append(Result("SKIP", label, "the agent's SSH command did not run"))
         return results
-    script = LOKI_QUERY % (guest, marker, LOKI)
+    script = LOKI_QUERY % (guest, marker, LOKI, guest)
     rc, out, err = run(target, shlex.join(["pct", "exec", str(plan["guests"]["monitoring"]["vmid"]), "--", "python3", "-c", script]))
     if rc != 0:
         results.append(Result("FAIL", label, (err.strip() or "not found in 60 s")[:120]))

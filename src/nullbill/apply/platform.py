@@ -138,6 +138,8 @@ def monitoring_inputs(ctx: Context) -> dict:
         # Who may query Loki through the gate: the operator's agent (its
         # rules point it there). Grafana and verify ask Loki on localhost.
         "monitoring_loki_readers": [guests[n]["ip"] for n in LOKI_READERS if n in guests],
+        # Whose lines Loki takes: the names shipper_cert puts on certificates.
+        "monitoring_loki_tenants": [*shippers(ctx), HOST_SHIPPER],
     }
 
 

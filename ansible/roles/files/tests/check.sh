@@ -82,7 +82,7 @@ for _ in $(seq 20); do smbd_journal && grep -q 'NT_STATUS_WRONG_PASSWORD' /tmp/s
 smbd_journal
 grep -q 'NT_STATUS_WRONG_PASSWORD' /tmp/smbd-journal.txt || { grep -E 'Auth:' /tmp/smbd-journal.txt; fail "failed logon in the journal"; }
 # The same pattern Loki's FailedLogins rule counts.
-pattern=$(sed -n 's/.*|~ "\([^"]*\)".*/\1/p' /ansible/roles/monitoring/files/loki-rules/nullbill.yml)
+pattern=$(sed -n 's/.*|~ "\([^"]*\)".*/\1/p' /ansible/roles/monitoring/templates/loki-rules.yml.j2)
 [ "$(grep -cE "$pattern" /tmp/smbd-journal.txt)" -ge 1 ] || fail "FailedLogins would not count Samba's failed logon"
 [ "$(grep "nbshare" /tmp/smbd-journal.txt | grep -cvE "$pattern")" -ge 1 ] || fail "a good logon is counted as failed"
 pass "logons reach the journal under smbd, and FailedLogins counts the failed ones only"

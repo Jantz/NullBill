@@ -1051,6 +1051,9 @@ def test_monitoring_stage_watches_every_guest_and_alerts_the_owner(ctx):
     assert variables["monitoring_shipper_ca"] == (c.home / "shipper-ca" / "ca.crt").read_text()
     # Every zone may push to Loki's gate; only the operator may read through it.
     assert variables["monitoring_loki_readers"] == [c.bare["guests"]["operator"]["ip"]]
+    # Whose lines Loki takes is who gets a shipper and its certificate.
+    named = {s.machine or "pve" for s in apply.platform.foresee_logs(c)}
+    assert set(variables["monitoring_loki_tenants"]) == named and {"operator", "pve"} <= named
     assert c.secrets.data["grafana_admin_password"] == "password-of-2014"
 
 

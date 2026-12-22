@@ -150,6 +150,7 @@ test_pki() {
     leaf loki ca "$server" "DNS:$server"
     for name in "${more[@]}"; do leaf "$name" ca "$name" "DNS:$name"; done
     leaf shipper shipper-ca test.shipper
+    leaf stranger shipper-ca test.stranger
     leaf rogue rogue-ca test.shipper
   )
 }

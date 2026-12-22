@@ -13,6 +13,11 @@
     that: monitoring_loki_readers | reject('match', '^([0-9]{1,3}\.){3}[0-9]{1,3}$') | list | length == 0
     fail_msg: monitoring_loki_readers must list IPv4 addresses only
 
+- name: Loki's tenants are names of machines
+  ansible.builtin.assert:
+    that: monitoring_loki_tenants | reject('match', '^[a-z0-9][a-z0-9.-]*$') | list | length == 0
+    fail_msg: monitoring_loki_tenants must list the names on the shippers' certificates
+
 - name: Certificate from the tls_cert role
   ansible.builtin.stat:
     path: "/etc/nullbill/tls/{{ monitoring_tls_name }}.key"
@@ -186,18 +191,27 @@
     validate: loki -verify-config -config.file=%s
   notify: Restart loki
 
-- name: Loki rules directory
+# The ruler reads <directory>/<tenant>/.
+- name: Loki rules directories
   ansible.builtin.file:
-    path: /etc/loki/rules/fake
+    path: "/etc/loki/rules/{{ item }}"
     state: directory
     mode: "0755"
+  loop: "{{ monitoring_loki_tenants }}"
 
-# The ruler reads <directory>/<tenant>/; without auth the tenant is "fake".
 - name: Loki alert rules
-  ansible.builtin.copy:
-    src: loki-rules/nullbill.yml
-    dest: /etc/loki/rules/fake/nullbill.yml
+  ansible.builtin.template:
+    src: loki-rules.yml.j2
+    dest: "/etc/loki/rules/{{ item }}/nullbill.yml"
     mode: "0644"
+  loop: "{{ monitoring_loki_tenants }}"
+  notify: Restart loki
+
+# Where the rules were while every machine's lines were one tenant's.
+- name: No Loki rules of before
+  ansible.builtin.file:
+    path: /etc/loki/rules/fake
+    state: absent
   notify: Restart loki
 
 - name: nginx certificate directory
@@ -265,8 +279,8 @@
   notify: Restart grafana
 
 - name: Grafana data sources
-  ansible.builtin.copy:
-    src: datasources.yml
+  ansible.builtin.template:
+    src: datasources.yml.j2
     dest: /etc/grafana/provisioning/datasources/nullbill.yml
     owner: root
     group: grafana
