@@ -298,6 +298,10 @@ def _policy(plan: dict, model: dict, tailnet: Callable[[], Tailnet | None]) -> l
     return [Result("FAIL", POLICY, "the policy in Tailscale is not the plan's; run setup, or press Send to Tailscale under Access, People")]
 
 
+# ssh's own exit code when it did not reach the host.
+UNREACHED = 255
+
+
 def run_verify(
     plan: dict,
     model: dict,
@@ -330,9 +334,17 @@ def run_verify(
         add(Result("DEGRADED", "backups", "switched off; nothing is backed up"))
     elif bare["backups"]["status"] == backups.SAME_DISK:
         add(Result("DEGRADED", "backups", f"{backups.SAME_DISK_WHY}; plug in a disk for them"))
+    reason, firewall = "", (0, "", "")
     if target is None:
-        planned, skipped = probes(plan, model, "unresolved")
         reason = "no target.ssh in config.yaml"
+    else:
+        firewall = run(target, "pve-firewall status")
+        if firewall[0] == UNREACHED:
+            # One line that says it, not the same one for every check.
+            add(Result("FAIL", "the host answers NullBill over SSH", firewall[2].strip()[:160]))
+            reason = "the host does not answer"
+    if target is None or reason:
+        planned, skipped = probes(plan, model, "unresolved")
         add(
             *skipped,
             *[Result("SKIP", p.name, reason) for p in planned],
@@ -373,7 +385,7 @@ def run_verify(
             return skipped_for(plan, power.off_reason(asleep.title))
 
     planned, skipped = probes(plan, model, public_ip, off)
-    rc, out, err = run(target, "pve-firewall status")
+    rc, out, err = firewall
     if rc != 0 or "running" not in out:
         add(Result("FAIL", "pve-firewall is running", (out or err).strip()[:120]))
     else:

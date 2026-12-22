@@ -136,6 +136,21 @@ def test_without_target_nothing_passes(facts):
     assert {r.status for r in results} == {"SKIP"}
 
 
+def test_a_host_that_does_not_answer_is_one_failure_not_hundreds(facts):
+    plan, model = setup(facts)
+    asked = []
+
+    def run(target, command):
+        asked.append(command)
+        return 255, "", "ssh: connect to host 192.0.2.10 port 22: No route to host\n"
+
+    results = run_verify(plan, model, "root@192.0.2.10", run, None, lambda name: PUBLIC)
+    failed = [r for r in results if r.status == "FAIL"]
+    assert [r.name for r in failed] == ["the host answers NullBill over SSH"] and "No route to host" in failed[0].detail
+    assert len(asked) == 1 and not [r for r in results if r.status == "PASS"]
+    assert {r.detail for r in results if r.status == "SKIP"} >= {"the host does not answer"}
+
+
 def test_firewall_down_and_unreachable_guest_fail(facts):
     plan, model = setup(facts, "small")
 
