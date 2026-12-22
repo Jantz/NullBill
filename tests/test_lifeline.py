@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from conftest import fixture_config
 
-from nullbill import lan, lifeline
+from nullbill import lan, lifeline, tailnet
 from nullbill.model import build_model
 from nullbill.plan import build_plan
 from nullbill.render import strip_notes
@@ -66,6 +66,7 @@ class Server:
         self.online = True
         self.backend = "Running"
         self.reaches = ["page", "proxmox"]
+        self.routes = list(settings["vpn"]["routes"])
         self.page = True
         self.processes: list[str] = []
         self.busy: list[int] = []
@@ -160,7 +161,8 @@ class Server:
 
     def inside_vpn(self):
         ok = self.online and self.running[self.settings["router"]["vmid"]]
-        status = {"BackendState": self.backend, "Self": {"Online": ok}}
+        ours = {"Online": ok, "AllowedIPs": ["100.64.7.11/32", *self.routes], "PrimaryRoutes": self.routes or None}
+        status = {"BackendState": self.backend, "Self": ours}
         busy = ["busy-packages"] if self.settings["vpn"]["vmid"] in self.busy else []
         return "\n".join([json.dumps(status), *(f"reach {r}" for r in self.reaches), *busy]) + "\n"
 
@@ -206,6 +208,7 @@ def test_settings_name_the_routers_parts_and_what_the_vpn_guest_reaches(facts):
     assert len(found["router"]["legs"]) == len(strip_notes(plan)["zones"])
     assert found["router"]["units"] == ["nullbill-uplink", "nftables", "nullbill-dnsmasq@internal", "nullbill-dnsmasq@external"]
     assert found["vpn"]["reaches"] == {"page": ["10.42.1.2", 8443], "proxmox": ["10.42.1.254", 8006]}
+    assert found["vpn"]["routes"] == tailnet.routes(plan, model) and "10.42.1.0/24" in found["vpn"]["routes"]
     off = planned(facts, tailnet={"home_fallback_minutes": 0})
     assert lifeline.settings(*off)["home_after_min"] == 0
 
@@ -416,6 +419,13 @@ def test_a_card_the_router_lacks_is_named_but_no_reason_to_restart_it(server):
     assert "nb_lifeline_router_faults 2\n" in (server.root / "nullbill-lifeline.prom").read_text()
 
 
+def test_a_route_tailscale_does_not_send_here_is_named(server):
+    server.armed().routes.remove("10.42.1.0/24")
+    server.ticks(12)
+    assert server.state["seen"]["vpn"]["unrouted"] == ["10.42.1.0/24"]
+    assert server.calls == [] and server.state["up"] is True
+
+
 def test_a_night_switched_off_and_a_wrong_clock_are_no_outage(server):
     server.armed().online = False
     server.now += 9 * 3600
@@ -473,6 +483,7 @@ def looked(**more):
         "home": None,
         "router": {"running": True, "answers": True, "faults": []},
         "page": {"home": "192.0.2.30"},
+        "vpn": {"online": True, "unrouted": []},
     } | more
 
 
@@ -482,16 +493,19 @@ def statuses(results):
 
 def test_verify_reads_the_hosts_look():
     good = lifeline.check("root@host", answering(looked()), now=1100)
-    assert statuses(good) == {lifeline.WATCHING: "PASS", lifeline.LEGS: "PASS", lifeline.ONLY_PAGE: "PASS"}
+    assert list(statuses(good)) == [lifeline.WATCHING, lifeline.LEGS, lifeline.ONLY_PAGE, lifeline.ROUTES]
+    assert {r.status for r in good} == {"PASS"}
     assert statuses(lifeline.check("root@host", answering(looked()), now=9000))[lifeline.WATCHING] == "FAIL"
     assert statuses(lifeline.check("root@host", answering(looked(), active=3), now=1100))[lifeline.WATCHING] == "FAIL"
     lacking = looked(router={"running": True, "answers": True, "faults": ["no network card for nb-media: run setup in full"]})
-    [_, legs, _] = lifeline.check("root@host", answering(lacking), now=1100)
+    [_, legs, *_] = lifeline.check("root@host", answering(lacking), now=1100)
     assert (legs.status, legs.detail) == ("FAIL", "no network card for nb-media: run setup in full")
-    leaky = lifeline.check("root@host", answering(looked(), open_ports="open 22\nopen 9100\n"), now=1100)[-1]
+    leaky = lifeline.check("root@host", answering(looked(), open_ports="open 22\nopen 9100\n"), now=1100)[2]
     assert leaky.status == "FAIL" and "port 22 and 9100" in leaky.detail
-    nowhere = lifeline.check("root@host", answering(looked(page={"home": "; reboot"})), now=1100)[-1]
+    nowhere = lifeline.check("root@host", answering(looked(page={"home": "; reboot"})), now=1100)[2]
     assert nowhere.status == "SKIP"
+    dropped = lifeline.check("root@host", answering(looked(vpn={"online": True, "unrouted": ["10.42.1.0/24"]})), now=1100)[-1]
+    assert dropped.status == "DEGRADED" and "not 10.42.1.0/24" in dropped.detail
     opened = lifeline.check("root@host", answering(looked(home={"since": 1, "why": "tailscale"})), now=1100)
     assert opened[-1].name == lifeline.AT_HOME and opened[-1].status == "DEGRADED"
 

@@ -42,7 +42,8 @@ has them from the last full look, at most ten minutes old while all is well):
   home      null, or {since, why: "tailscale" or "by hand", until (by hand
             only), proxmox: the host's own address at home}
   router    {running, answers, uplink: its address at home, faults: [words]}
-  vpn       {running, backend: Tailscale's own word, online, reaches: [..]}
+  vpn       {running, backend: Tailscale's own word, online, reaches: [..],
+            unrouted: addresses the tailnet should send to it and does not}
   page      {running, answers, busy, home: the page's address at home}
   events    the last twenty things it did or saw end: [{at, text}]
 """
@@ -201,7 +202,7 @@ def look_vpn(settings: dict) -> dict:
     """Whether the vpn guest is connected to Tailscale, and what it reaches
     through the router."""
     vpn = settings["vpn"]
-    found = guest("pct", vpn["vmid"]) | {"backend": None, "online": False, "reaches": []}
+    found = guest("pct", vpn["vmid"]) | {"backend": None, "online": False, "unrouted": [], "reaches": []}
     if not found["running"]:
         return found
     script = "\n".join(
@@ -219,7 +220,10 @@ def look_vpn(settings: dict) -> dict:
     with contextlib.suppress(ValueError):
         status = json.loads(first)
         found["backend"] = status.get("BackendState")
-        found["online"] = found["backend"] == "Running" and bool((status.get("Self") or {}).get("Online"))
+        ours = status.get("Self") or {}
+        found["online"] = found["backend"] == "Running" and bool(ours.get("Online"))
+        sent = {*(ours.get("PrimaryRoutes") or []), *(ours.get("AllowedIPs") or [])}
+        found["unrouted"] = [route for route in vpn["routes"] if route not in sent] if found["online"] else []
     lines = rest.splitlines()
     found["reaches"] = [line.split()[1] for line in lines if line.startswith("reach ")]
     found["locked"] = found["locked"] or "busy-packages" in lines

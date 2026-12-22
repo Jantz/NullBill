@@ -21,7 +21,7 @@ import json
 import time
 from pathlib import Path
 
-from nullbill import router
+from nullbill import router, tailnet
 from nullbill.probe import Runner
 from nullbill.render import strip_notes
 from nullbill.results import Result
@@ -41,6 +41,7 @@ AT_HOME = "the page and Proxmox are closed at home"
 # tools/nullbill-lan-guard.nft, loaded by tools/setup-controller.
 ONLY_PAGE = "the home network reaches nothing of NullBill's container but the page"
 SHUT_PORTS = (22, 9100)
+ROUTES = "Tailscale sends the server's addresses to the vpn guest"
 
 
 def settings(plan_with_notes: dict, model: dict) -> dict:
@@ -61,7 +62,7 @@ def settings(plan_with_notes: dict, model: dict) -> dict:
     }
     if "vpn" in guests:
         reaches = {"page": [guests["nullbill"]["ip"], PAGE_PORT], "proxmox": [mgmt["host_ip"], PROXMOX_PORT]}
-        out["vpn"] = {"vmid": guests["vpn"]["vmid"], "reaches": reaches}
+        out["vpn"] = {"vmid": guests["vpn"]["vmid"], "reaches": reaches, "routes": tailnet.routes(plan, model)}
     return out
 
 
@@ -108,6 +109,8 @@ def check(target: str, run: Runner, now: float | None = None) -> list[Result]:
     else:
         watching = Result("PASS", WATCHING)
     results = [watching, _router(found.get("router") or {}), _only_page((found.get("page") or {}).get("home"), target, run)]
+    if found.get("vpn"):
+        results.append(_routes(found["vpn"]))
     if found.get("home"):
         results.append(Result("DEGRADED", AT_HOME, _why_open(found)))
     return results
@@ -129,6 +132,18 @@ def _only_page(address: str | None, target: str, run: Runner) -> Result:
             "FAIL", ONLY_PAGE, f"port {' and '.join(answers)} answers there; press Update NullBill, or run tools/setup-controller in it"
         )
     return Result("PASS", ONLY_PAGE)
+
+
+def _routes(seen: dict) -> Result:
+    """The owner's devices find the page and every service through these
+    routes; the vpn guest itself reaches them without, so nothing else here
+    would notice that Tailscale dropped one."""
+    if not seen.get("online"):
+        return Result("SKIP", ROUTES, "it is not connected to Tailscale")
+    if seen.get("unrouted"):
+        what = f"not {', '.join(seen['unrouted'])}; run setup, and look at the vpn guest's routes under Machines in Tailscale"
+        return Result("DEGRADED", ROUTES, what)
+    return Result("PASS", ROUTES)
 
 
 def _router(seen: dict) -> Result:

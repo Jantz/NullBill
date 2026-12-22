@@ -86,6 +86,7 @@ def service_answers(plan: dict, wrong: str = "") -> dict[str, str]:
         answers |= direct_answers(bare, state)
     faults = ["no address from the home router"] if wrong == lifeline.LEGS else []
     seen = {"at": None, "up": True, "home": None, "page": {"home": "192.0.2.30"}}
+    seen["vpn"] = {"online": True, "unrouted": ["10.42.1.0/24"] if wrong == lifeline.ROUTES else []}
     seen["router"] = {"running": True, "answers": True, "faults": faults}
     answers |= {
         lifeline.INSTALLED: "active\n",
