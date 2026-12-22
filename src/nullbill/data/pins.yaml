@@ -107,9 +107,10 @@ minecraft:
   title: Minecraft
   file: src/nullbill/data/catalog.yaml
   key: games.minecraft.version
-  # Any new Minecraft: players need the same version to join, every plugin
-  # and mod must name it (plan refuses the server until they do), and a
-  # world opened by the newer server does not go back.
+  # Any new Minecraft: players need the same version to join, and a world
+  # opened by the newer server does not go back. A server with plugins or
+  # mods stays on the one before until they all have a version for it
+  # (mods.hold).
   hold: all
   services: [minecraft]
 paper:

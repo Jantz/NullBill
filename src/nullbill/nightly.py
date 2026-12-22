@@ -526,7 +526,7 @@ def attempt(night: Night, one: Try, report: Report) -> None:
         why = (exc.messages[0] if isinstance(exc, NullBillError) else f"{type(exc).__name__}: {exc}")[:300]
     if not why:
         (home / TRYING).unlink(missing_ok=True)
-        report.installed.append(one.titles)
+        report.installed.append(one.titles + stayed(ctx.model, one.versions))
         night.say(f"pins: {one.titles} installed; each guest's copy is kept for a week, or until the next new version")
         return
     if ctx.reach.host("true", timeout=60)[0] != 0:
@@ -536,6 +536,19 @@ def attempt(night: Night, one: Try, report: Report) -> None:
         )
         return
     take_back(night, one, why, report)
+
+
+def stayed(model: dict, versions: dict[str, str]) -> str:
+    """The Minecraft servers a new Minecraft left where they were, since a
+    plugin or mod of theirs has no version for it yet (mods.hold)."""
+    if "minecraft" not in versions:
+        return ""
+    left = [
+        f"{g['title']} stays on {g['version']} until its plugins or mods have a version for it"
+        for g in model["games"].values()
+        if g.get("held")
+    ]
+    return f" ({'; '.join(left)})" if left else ""
 
 
 def take_back(night: Night, one: Try, why: str, report: Report) -> None:

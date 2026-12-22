@@ -289,6 +289,16 @@ def test_a_newer_pin_from_the_checkout_replaces_the_local_one(server, tmp_path):
     assert localpins.read(tmp_path)["installed"] == {}
 
 
+def test_the_message_names_a_minecraft_server_that_stays_behind():
+    played = {"title": "Minecraft", "version": "26.4"}
+    modded = {"title": "Modded", "version": "26.3", "held": {"version": "26.4", "by": ["Chunky"]}}
+    model = {"games": {"minecraft": played, "modded": modded}}
+    said = nightly.stayed(model, {"minecraft": "26.4", "paper": "26.4.60"})
+    assert said == " (Modded stays on 26.3 until its plugins or mods have a version for it)"
+    assert nightly.stayed({"games": {"minecraft": played}}, {"minecraft": "26.4"}) == ""
+    assert nightly.stayed(model, {"grafana": "13.4.0"}) == ""
+
+
 def test_a_catalog_pin_reaches_the_model(server, tmp_path):
     version = later(now("terraria"))
     edits = [(pins.CATALOG, "games.terraria.version", version)]
