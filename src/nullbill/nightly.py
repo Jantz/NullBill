@@ -28,7 +28,6 @@ and the version marked as failed here, so it is not tried again by itself.
 
 import contextlib
 import json
-import os
 import re
 import shlex
 import time
@@ -39,7 +38,7 @@ from pathlib import Path
 
 from nullbill import applied, apply, backups, games, localpins, pins, power, preview, release, vendors
 from nullbill.errors import NullBillError
-from nullbill.home import REPO_ROOT
+from nullbill.home import REPO_ROOT, read_record, write_record
 from nullbill.results import Result
 
 DIR = "nightly"
@@ -109,38 +108,20 @@ class Night:
 
 
 def save(home: Path, part: str, report: Report) -> None:
-    folder = home / DIR
-    folder.mkdir(mode=0o700, exist_ok=True)
-    tmp = folder / f"{part}.json.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(report.as_dict() | {"at": time.time()}) + "\n")
-    tmp.replace(folder / f"{part}.json")
+    _keep(home, f"{DIR}/{part}.json", report.as_dict() | {"at": time.time()})
 
 
 def load(home: Path, part: str) -> dict | None:
-    try:
-        found = json.loads((home / DIR / f"{part}.json").read_text())
-    except (OSError, ValueError):
-        return None
-    return found if isinstance(found, dict) else None
+    return _record(home, f"{DIR}/{part}.json") or None
 
 
 def _record(home: Path, name: str) -> dict:
-    try:
-        found = json.loads((home / name).read_text())
-    except (OSError, ValueError):
-        return {}
-    return found if isinstance(found, dict) else {}
+    return read_record(home / name)
 
 
 def _keep(home: Path, name: str, data: dict) -> None:
     (home / name).parent.mkdir(mode=0o700, exist_ok=True)
-    tmp = home / f"{name}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(data) + "\n")
-    tmp.replace(home / name)
+    write_record(home / name, data)
 
 
 class NoCopy(NullBillError):

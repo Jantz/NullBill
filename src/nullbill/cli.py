@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import threading
+from collections.abc import Callable
 
 from nullbill import browserca, lan, tailscale
 from nullbill.apply import STAGES, Context, SshReach, clear_work, confirm_lan, run_apply, split_target
@@ -122,21 +123,27 @@ def apply_context(home, built: tuple | None = None, **kw) -> Context:
     return Context(plan, model, home, target, reach, Secrets(Sops(home)), files, lan_host=split_target(configured)[1], run=ssh_run, **kw)
 
 
-def verify_in(ctx: Context) -> list:
-    """verify against the server a Context reaches, each result printed."""
-    lan_state = lan.settle(ctx.home, lambda command: ssh_run(ctx.target, command)[1])
+def checks(home, plan: dict, model: dict, target: str | None, lan_host: str | None, tailnet: Callable) -> list:
+    """verify, each result printed as it comes."""
+    # A close nobody confirmed in time: the host says whether it is still on.
+    lan_state = lan.settle(home, lambda command: ssh_run(target, command)[1]) if target else lan.state(home)
     return run_verify(
-        ctx.plan,
-        ctx.model,
-        ctx.target,
+        plan,
+        model,
+        target,
         ssh_run,
         lan_state=lan_state,
-        lan_host=ctx.lan_host,
+        lan_host=lan_host,
         say=lambda r: print(r.line(), flush=True),
-        browser_root=ctx.home / browserca.DIR / "ca.crt",
-        tailnet=lambda: tailscale.from_secrets(ctx.secrets.data),
-        home=ctx.home,
+        browser_root=home / browserca.DIR / "ca.crt",
+        tailnet=tailnet,
+        home=home,
     )
+
+
+def verify_in(ctx: Context) -> list:
+    """verify against the server a Context reaches."""
+    return checks(ctx.home, ctx.plan, ctx.model, ctx.target, ctx.lan_host, lambda: tailscale.from_secrets(ctx.secrets.data))
 
 
 def cmd_nightly(args: argparse.Namespace) -> int:
@@ -169,20 +176,7 @@ def cmd_verify(_args: argparse.Namespace) -> int:
     plan = build_plan(model, json.loads(facts_bytes))
     target = reach_target(home, configured, plan) if configured else None
     lan_host = split_target(configured)[1] if configured else None
-    # A close nobody confirmed in time: the host says whether it is still on.
-    lan_state = lan.settle(home, lambda command: ssh_run(target, command)[1]) if target else lan.state(home)
-    results = run_verify(
-        plan,
-        model,
-        target,
-        ssh_run,
-        lan_state=lan_state,
-        lan_host=lan_host,
-        say=lambda r: print(r.line(), flush=True),
-        browser_root=home / browserca.DIR / "ca.crt",
-        tailnet=lambda: tailscale.from_secrets(Secrets(Sops(home)).data),
-        home=home,
-    )
+    results = checks(home, plan, model, target, lan_host, lambda: tailscale.from_secrets(Secrets(Sops(home)).data))
     counts = {s: sum(r.status == s for r in results) for s in ("PASS", "FAIL", "SKIP", "DEGRADED")}
     print(", ".join(f"{n} {s}" for s, n in counts.items()))
     return 1 if counts["FAIL"] else 0
