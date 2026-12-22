@@ -42,6 +42,8 @@
       # Long agent sessions outlive the owner's connection.
       - tmux
     update_cache: true
+    # A version that failed here is taken back.
+    allow_downgrade: true
 
 - name: Agent user, no password and no sudo
   ansible.builtin.user:
