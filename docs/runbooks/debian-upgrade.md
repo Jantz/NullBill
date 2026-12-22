@@ -13,9 +13,10 @@ installs what is new each night. Why it is built this way:
 ## 1. What happens each night
 
 You need: nothing. It is on unless you turn it off on **Updates**, where
-each part has its own switch: **New program versions every night**,
-**Proxmox updates on the host every night** and **Restart the host when
-an update needs it**.
+each part has its own switch under **Every night**: **New program
+versions**, **Proxmox updates on the host** and **Restart the host when an
+update needs it**. The table under them lists every program on the server
+with its version.
 
 1. Once a day the repository moves every version to the vendor's newest
    stable one, runs every check with them, and only then publishes it.
@@ -161,8 +162,8 @@ You need: nothing.
 Each night the NullBill container asks every vendor for its newest stable
 version, with the same checksums and signatures as the repository's job.
 What it installs is written in `/var/lib/nullbill/pins.local.yaml` in the
-NullBill container, not in NullBill's own files, and **Updates** lists it
-under "Newer here than in this NullBill". When **Update NullBill** brings the same or
+NullBill container, not in NullBill's own files, and the table on
+**Updates** says since when it runs. When **Update NullBill** brings the same or
 a newer version, the server's own line is dropped.
 
 For each new version the server:
@@ -176,9 +177,10 @@ For each new version the server:
 When setup fails or a check that passed before fails now, the guest goes
 back to its snapshot, the version before is set up again, and the new
 version is marked as failed. It is not tried again by itself: **Updates**
-lists it under "Waits for your yes" as "Failed here, put back", and the
-button there tries it once more. A big step (a new major version, a new Minecraft or
-Terraria) waits there the same way and installs only when you press it.
+lists it first, as "failed here, put back", with why, and the button there
+tries it once more. A big step (a new major version, a new Minecraft or
+Terraria) waits there the same way, as "waits for your yes", and installs only when
+you press **Install**.
 The alert `UpdatesWaiting` names what waits for you after an hour.
 
 To go back from a version that was installed and passed its checks, put

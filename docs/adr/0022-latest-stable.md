@@ -274,8 +274,8 @@ the page, each part with its own switch on **Updates**):
   nothing goes back by itself. The file is read through the same checks
   when it is used; an entry that fails them is ignored.
 - A step `pins.held` calls big (a new major, any Minecraft or Terraria
-  version) is written as `waiting` and shown on **Updates** under
-  "Waits for your yes". It installs only after the owner presses its
+  version) is written as `waiting` and shown on **Updates** as
+  "waits for your yes". It installs only after the owner presses its
   button there (`/api/updates/install`, `nightly pins --yes NAME`), with
   the same guard. Pins that move together (Minecraft, Paper and Fabric;
   Jellyfin and its ffmpeg) are one step: one held member holds the rest.

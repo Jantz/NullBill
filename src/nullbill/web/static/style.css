@@ -398,6 +398,22 @@ main { grid-area: main; container: main / inline-size; overflow-y: auto; padding
 .table tbody tr.link-row:hover > td { background: var(--bg-hover); }
 .table th.num, .table td.num { text-align: right; }
 .table td.actions { text-align: right; white-space: nowrap; width: 1%; }
+.table.fired .num { white-space: nowrap; }
+.fired-name { display: flex; align-items: baseline; gap: 8px; }
+.fired-name .dot { flex: none; align-self: center; }
+.ver-next { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+/* Narrow: name and version on one line, what is newer and its button under it. */
+@container main (max-width: 560px) {
+  .table.programs, .table.programs tbody { display: block; }
+  .table.programs thead { display: none; }
+  .table.programs tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .table.programs tr:last-child { border-bottom: 0; }
+  .table.programs td { height: auto; padding: 0; border: 0; }
+  .table.programs td.prog-version { text-align: right; }
+  .table.programs td:is(.prog-next, .actions):empty { display: none; }
+  .table.programs td.actions { width: auto; }
+}
+.ver { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .table .name { font-weight: 500; color: var(--text); }
 .table .name a { color: var(--text); }
 .table .sub.run-where { white-space: normal; max-width: 40ch; }

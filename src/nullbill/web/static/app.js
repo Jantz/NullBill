@@ -562,6 +562,7 @@ function route(focus) {
   }
   if (view === "services" && viewChanged) loadDemand().catch(() => {});
   if (view === "backups" && viewChanged) loadBackups().catch(() => {});
+  if (view === "alerts" && viewChanged) loadFired().catch(() => {});
   if (view === "updates" && viewChanged) say("update-result", "", "");
   placeChat();
   placeJob();
@@ -2043,6 +2044,31 @@ function renderFiring() {
   }));
 }
 
+// What fired this week (nullbill/web/fired.py). A rule's name, spelled out:
+// what it said at the time is on the phone.
+function alertTitle(name) { return sentence(name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase()).replace(/\.$/, ""); }
+// How long, no finer than it is measured (every five minutes).
+function roughly(s) {
+  const minutes = Math.round(s / 60);
+  return minutes < 90 ? `${minutes} min` : minutes < 2880 ? `${Math.round(minutes / 60)} h` : `${Math.round(minutes / 1440)} days`;
+}
+async function loadFired() {
+  const got = await api("/api/alerts/fired");
+  // One that fires for the first time stands above already.
+  const rows = got.rows.filter((r) => r.ended !== null || r.times > 1);
+  show("fired", got.state === "ok");
+  show("fired-table", rows.length > 0);
+  show("fired-empty", rows.length === 0);
+  $("fired-empty").textContent = got.rows.length ? "Nothing else fired." : "Nothing fired.";
+  $("fired-rows").replaceChildren(...rows.map((r) => make("tr", {},
+    make("td", {}, make("span", {className: "fired-name"}, make("span", {className: `dot ${r.severity === "page" ? "bad" : "warn"}`, ariaHidden: "true"}),
+      make("span", {}, make("span", {className: "name", textContent: alertTitle(r.name)}), r.instance ? make("span", {className: "meta", textContent: ` ${r.instance}`}) : null,
+        make("span", {className: "sr-only", textContent: r.severity === "page" ? ", urgent" : ""})))),
+    make("td", {textContent: r.ended === null ? "Firing now" : clock(r.began)}),
+    make("td", {className: "num", textContent: String(r.times)}),
+    make("td", {className: "num", textContent: roughly(r.total_s)}))));
+}
+
 // The agent's settings.
 function renderAgentSignin(st) {
   const kind = st.agent_credential;
@@ -2981,7 +3007,7 @@ function renderUpdates() {
   $("nightly-host").checked = parts.host !== false;
   $("nightly-reboot").checked = parts.reboot !== false;
   renderNightlyLast(v.nightly);
-  renderOwnPins(v.own || {installed: [], pending: []});
+  renderPrograms(v.programs || []);
   renderUpdateEffect(n > 0 ? v.effect : null);
   // The server.
   const b = v.server.built;
@@ -3007,38 +3033,48 @@ function renderUpdates() {
 }
 // Last night, as the morning's message said it: what installed, what was
 // rolled back, what waits, each a line of its own (nullbill/nightly.py).
-const NIGHT_HEADS = [["installed", "Installed"], ["rolled_back", "Rolled back"], ["waits", "Waits for you"], ["failed", "Failed"]];
+const NIGHT_HEADS = [["installed", "Installed", "installed"], ["rolled_back", "Put back after a failed check", "put back"], ["waits", "Waits for you", "waiting for you"], ["failed", "Failed", "failed"]];
+const nightOpen = {last: false};
 function renderNightlyLast(n) {
   const ended = n.ended;
   show("nightly-last", Boolean(ended));
   if (!ended) return;
   const report = n.report || {};
   const groups = NIGHT_HEADS.filter(([k]) => (report[k] || []).length);
-  $("nightly-last").replaceChildren(make("p", {textContent: `Last night, ${ago(ended.at)}${groups.length ? ":" : `: ${ended.text}`}`}),
-    ...groups.map(([k, head]) => make("div", {}, make("span", {className: "meta", textContent: head}), make("ul", {className: "say-list"}, ...report[k].map((line) => li(line))))));
+  // The numbers in sight; what each was opens under them.
+  const said = groups.length ? groups.map(([k, , word]) => `${report[k].length} ${word}`).join(", ") : ended.text;
+  const more = groups.length ? make("details", {className: "night-more", open: nightOpen.last}, make("summary", {textContent: "What happened"}),
+    ...groups.map(([k, head]) => make("div", {}, make("span", {className: "meta", textContent: head}), make("ul", {className: "say-list"}, ...report[k].map((line) => li(line)))))) : null;
+  if (more) more.addEventListener("toggle", () => { nightOpen.last = more.open; });
+  $("nightly-last").replaceChildren(make("p", {textContent: `Last night, ${ago(ended.at)}: ${said}`}), ...(more ? [more] : []));
 }
-// This server's own versions: newer than the checkout's, and those that
-// wait for a yes or failed here, each with its button.
-function renderOwnPins(own) {
-  show("own-pending", own.pending.length > 0);
-  $("own-pending-list").replaceChildren(...own.pending.map((s) => {
-    const failed = s.why === "failed";
-    const button = make("button", {type: "button", className: "btn small", textContent: failed ? "Try again" : "Install"});
-    button.addEventListener("click", () => press(button, "own-pending-result", "Starting…", async () => {
-      const answer = await api("/api/updates/install", {name: s.name});
-      state.version = answer.version;
-      follow(answer.job, true, $("own-pending-result"));
-      refresh().catch(() => {});
-      return `${s.title} ${shortVersion(s.to)} is installing. Each guest it changes is copied first.`;
-    }));
-    return make("li", {}, make("span", {className: "change-subject", textContent: s.title}),
-      make("span", {className: "meta", textContent: `${shortVersion(s.from || "")} to ${shortVersion(s.to)}`}),
-      make("span", {className: `tag${failed ? " bad" : ""}`, textContent: failed ? "Failed here, put back" : "Waits for your yes"}), button);
+// Every program the server runs, those that wait for the owner first
+// (nullbill/web/versions.py).
+function renderPrograms(rows) {
+  show("programs", rows.length > 0);
+  $("programs-rows").replaceChildren(...rows.map((r) => {
+    const waits = r.why === "yes" || r.why === "failed";
+    const button = waits ? make("button", {type: "button", className: "btn small", textContent: r.why === "failed" ? "Try again" : "Install"}) : null;
+    if (button) {
+      button.setAttribute("aria-label", `${button.textContent} ${r.title} ${shortVersion(r.next)}`);
+      button.addEventListener("click", () => press(button, "programs-result", "Starting…", async () => {
+        const answer = await api("/api/updates/install", {name: r.name});
+        state.version = answer.version;
+        follow(answer.job, true, $("programs-result"));
+        refresh().catch(() => {});
+        return `${r.title} ${shortVersion(r.next)} is installing. Each guest it changes is copied first.`;
+      }));
+    }
+    const note = r.pinned ? "held in config.yaml" : r.at ? `since ${day(r.at)}` : "";
+    const newer = !r.next ? null
+      : make("span", {className: "ver-next"}, make("span", {className: "ver", textContent: shortVersion(r.next)}),
+        status(...{yes: ["warn", "waits for your yes"], failed: ["bad", "failed here, put back"], setup: ["info", "with the next setup run"]}[r.why]));
+    const row = make("tr", {}, make("td", {className: "name", textContent: r.title}),
+      make("td", {className: "prog-version"}, make("span", {className: "ver", textContent: shortVersion(r.version)}), note ? make("span", {className: "meta", textContent: ` ${note}`}) : null),
+      make("td", {className: "prog-next"}, newer, r.said ? make("details", {className: "fail-more"}, make("summary", {textContent: "Why it failed"}), make("p", {className: "help", textContent: sentence(r.said)})) : null),
+      make("td", {className: "actions"}, button));
+    return row;
   }));
-  show("own-installed", own.installed.length > 0);
-  $("own-installed-list").replaceChildren(...own.installed.map((s) => make("li", {},
-    make("span", {className: "change-subject", textContent: s.title}),
-    make("span", {className: "meta", textContent: `${shortVersion(s.version)}, installed here; NullBill pins ${shortVersion(s.checkout || "")}`}))));
 }
 // What the waiting update does to each machine: read from the files it
 // changes (nullbill/preview.py), before anything of it is installed.
@@ -4532,6 +4568,7 @@ async function refreshStatus() {
   if (currentView === "services" && !$("confirm").open) loadDemand().catch(() => {});
   if (pathShown()) loadPath().catch(() => {});
   if (currentView === "backups") loadBackups().catch(() => {});
+  if (currentView === "alerts") loadFired().catch(() => {});
   if (state && lastStatus.stamp && lastStatus.stamp !== state.stamp) refreshSoon();
 }
 

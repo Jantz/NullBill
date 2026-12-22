@@ -1725,6 +1725,12 @@ class Tools:
             "agent_root_on_host": st["agent_powers"],
             "waiting_to_delete": st["removals"],
             "monitoring": short_usage(self.app.status()),
+            "alerts_that_fired_in_the_last_7_days": [
+                f"{r['name']} {r['instance']}, {r['times']} times, last "
+                + time.strftime("%Y-%m-%d %H:%M", time.localtime(r["began"]))
+                + (" and still firing" if r["ended"] is None else "")
+                for r in self.app.fired()["rows"]
+            ],
             # Off here is off on purpose; in_use is why a running one stays on.
             "on_demand": [
                 {"name": g["name"], "title": g["title"], "state": g["state"], "memory_mib": g["memory_mib"], "stops": g["stop"]}

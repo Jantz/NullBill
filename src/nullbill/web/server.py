@@ -87,7 +87,7 @@ from nullbill.render import strip_notes
 from nullbill.secretfile import Codec, Secrets
 from nullbill.tailnet import TAG, render_tailnet
 from nullbill.tailscale import MissingScope, Tailnet, TailscaleError
-from nullbill.web import backupview, chat, demand, gameroom, progress, usage, workloads
+from nullbill.web import backupview, chat, demand, fired, gameroom, progress, usage, versions, workloads
 from nullbill.web import review as reviewing
 from nullbill.web.kept import KeptSops, Memo, parse
 from nullbill.web.services import PASSWORDS, services, shares
@@ -576,7 +576,7 @@ class App:
     agent_cwd: Path = REPO
     # The checkout this NullBill runs from (nullbill/version.py).
     repo: Path = REPO
-    version_seen: tuple[tuple, dict] | None = None
+    version_seen: tuple[tuple, dict, dict] | None = None
     foreseen: tuple[tuple, dict | None] | None = None
     update_seen: tuple[tuple, dict | None] | None = None
     checking: bool = False
@@ -1248,6 +1248,23 @@ class App:
         except (OSError, ValueError):
             return {}
         return found if isinstance(found, dict) else {}
+
+    def fired(self) -> dict:
+        """What fired in the last week (web/fired.py), asked when the owner
+        opens Alerts and when the agent asks for the server's state."""
+        monitoring = (self.saved_plan().get("guests") or {}).get("monitoring")
+        if not monitoring or not self.built():
+            return {"state": "none", "rows": []}
+        api = f"http://{monitoring['ip']}:9090/api/v1/query_range?"
+
+        def query_range(query: str, start: float, end: float, step: int) -> list[dict]:
+            asked = {"query": query, "start": round(start), "end": round(end), "step": step}
+            return self.fetch(api + urllib.parse.urlencode(asked))["data"]["result"]
+
+        try:
+            return {"state": "ok", "days": fired.DAYS, "rows": fired.read(query_range, time.time())}
+        except (OSError, ValueError, KeyError):
+            return {"state": "no answer", "rows": []}
 
     def backups_live(self) -> dict:
         """The host's last reading of the backups, from Prometheus."""
@@ -3162,9 +3179,11 @@ class App:
             newest = check.get("commit")
             ahead = bool(newest) and version.behind(self.repo, head, newest)
             server: dict = {"built": None, "follows": None, "changes": []}
+            then: dict[str, str] = {}
             if built is not None:
                 commit, digest = self.built_with(built)
                 server["built"] = version.describe(self.repo, commit) if commit else None
+                then = pins.current(version.reader(self.repo, commit), pins.table()) if commit else {}
                 if digest is not None:
                     server["follows"] = digest == version.setup_digest(self.repo)
                 if server["follows"] is False and commit:
@@ -3189,7 +3208,7 @@ class App:
                 "last": last,
                 "docs": version.docs(self.repo, head),
             }
-            self.version_seen = (key, view)
+            self.version_seen = (key, view, then)
         view = self.version_seen[1] | {"checked": check.get("checked"), "check_error": check.get("error")}
         night = self.nightly()
         view["nightly"] = {
@@ -3205,13 +3224,24 @@ class App:
         repo = localpins.checkout()
         moved = localpins.current(self.home, repo)
         table = pins.table()
+        waits = localpins.pending(self.home, repo)
+        own = {n: found for n, found in localpins.read(self.home)["installed"].items() if n in moved and moved[n] != repo.get(n)}
+        built_from = self.built_plan()
+        view["programs"] = versions.programs(
+            self.memo.get("built", built_from, lambda: parse(built_from)) if built_from else None,
+            self.config() or {},
+            moved,
+            own,
+            self.version_seen[2],
+            waits,
+        )
         view["own"] = {
             "installed": [
                 {"name": n, "title": table[n]["title"], "version": moved[n], "checkout": repo.get(n)}
                 for n in table
                 if n in moved and moved[n] != repo.get(n)
             ],
-            "pending": [{"name": n} | step for n, step in localpins.pending(self.home, repo).items()],
+            "pending": [{"name": n} | step for n, step in waits.items()],
         }
         # What installing the waiting update, and the setup run after it, does to each machine.
         view["effect"] = self.update_effect(head, check["commit"]) if view["available"] and self.built() else None
@@ -3638,6 +3668,8 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 return self.json(200, {"direct": app.path()})
             if path == "/api/on-demand":
                 return self.json(200, {"view": app.on_demand()})
+            if path == "/api/alerts/fired":
+                return self.json(200, app.fired())
             if path == "/api/backups":
                 return self.json(200, {"backups": app.backups_view(), "live": app.backups_live()})
             if path == "/api/backups/key":

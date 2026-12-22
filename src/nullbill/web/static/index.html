@@ -336,7 +336,7 @@
 
     <!-- Alerts -->
     <section class="view" id="view-alerts" data-title="Alerts" aria-labelledby="h-alerts" hidden>
-      <header class="page-head"><div><h1 id="h-alerts" tabindex="-1">Alerts</h1><p class="page-sub">What is firing now, and where alerts go.</p></div></header>
+      <header class="page-head"><div><h1 id="h-alerts" tabindex="-1">Alerts</h1><p class="page-sub">What is firing, what fired this week, and where alerts go.</p></div></header>
       <section class="block" aria-labelledby="h-firing">
         <div class="block-head"><h2 id="h-firing">Firing now</h2><span class="meta" id="firing-meta"></span></div>
         <p id="firing-empty" class="empty-line"></p>
@@ -344,6 +344,14 @@
           <caption class="sr-only">Firing alerts</caption>
           <thead><tr><th scope="col" class="hide-phone">Severity</th><th scope="col">Alert</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody id="firing-rows"></tbody></table></div>
+      </section>
+      <section class="block" aria-labelledby="h-fired" id="fired" hidden>
+        <div class="block-head"><h2 id="h-fired">Last 7 days</h2></div>
+        <p id="fired-empty" class="empty-line"></p>
+        <div class="table-wrap" id="fired-table" hidden><table class="table dense fired">
+          <caption class="sr-only">Alerts that fired in the last 7 days, the newest first</caption>
+          <thead><tr><th scope="col">Alert</th><th scope="col">Last fired</th><th scope="col" class="num">Times</th><th scope="col" class="num">In all</th></tr></thead>
+          <tbody id="fired-rows"></tbody></table></div>
       </section>
       <section class="block" aria-labelledby="h-delivery">
         <div class="block-head"><h2 id="h-delivery">Delivery</h2></div>
@@ -563,12 +571,12 @@
 
     <!-- Updates -->
     <section class="view" id="view-updates" data-title="Updates" aria-labelledby="h-updates" hidden>
-      <header class="page-head"><div><h1 id="h-updates" tabindex="-1">Updates</h1><p class="page-sub">NullBill's own version and the systems' security updates.</p></div></header>
+      <header class="page-head"><div><h1 id="h-updates" tabindex="-1">Updates</h1><p class="page-sub">What runs here, what is newer, and what installs by itself.</p></div></header>
       <p class="note" id="updates-none" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>This NullBill was not installed with install.sh, so the page cannot update it. Update it the way you installed it.</span></p>
       <div class="settings" id="updates-body">
         <div class="setting">
           <div class="setting-text"><h2>NullBill</h2>
-            <p>Every night the server asks each program's maker for its newest stable release and installs it, with a copy of each guest first and a way back if a check fails. A big version jump waits for your yes.</p></div>
+            <p>This page and what sets up your server. A change to its own code installs only when you press Update NullBill.</p></div>
           <div class="setting-control">
             <dl class="props compact"><div><dt>Version</dt><dd id="version-current"></dd></div><div><dt>Newest</dt><dd id="version-newest"></dd></div></dl>
             <div class="row">
@@ -576,23 +584,9 @@
               <button type="button" class="btn" id="update-check"><span>Check for updates</span></button>
               <p class="feedback" id="update-result" role="status"></p>
             </div>
-            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" data-part="pins" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>New program versions every night</span></label>
-            <label class="switch-row"><input type="checkbox" id="nightly-host" role="switch" data-part="host" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Proxmox updates on the host every night</span></label>
-            <label class="switch-row"><input type="checkbox" id="nightly-reboot" role="switch" data-part="reboot" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Restart the host when an update needs it</span></label>
-            <div class="help" id="nightly-last" hidden></div>
-            <p class="feedback" id="nightly-result" role="status"></p>
-          </div>
-          <div class="setting-wide" id="own-pending" hidden>
-            <h3 class="mini-head" id="own-pending-title">Waits for your yes</h3>
-            <ul class="changes" id="own-pending-list" aria-labelledby="own-pending-title"></ul>
-            <p class="feedback" id="own-pending-result" role="status"></p>
-          </div>
-          <div class="setting-wide" id="own-installed" hidden>
-            <h3 class="mini-head" id="own-installed-title">Newer here than in this NullBill</h3>
-            <ul class="changes" id="own-installed-list" aria-labelledby="own-installed-title"></ul>
           </div>
           <div class="setting-wide" id="update-available" hidden>
-            <p class="note" id="update-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>It changes NullBill's own code, so it waits for you to press Update NullBill. Only new versions install at night.</span></p>
+            <p class="note" id="update-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>It changes NullBill's own code, so it waits for you.</span></p>
             <div id="update-steps" hidden>
               <h3 class="mini-head" id="update-steps-title">Versions it moves</h3>
               <p class="note" id="update-asks" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span id="update-asks-text"></span></p>
@@ -610,6 +604,24 @@
               <div class="review-names" id="update-effect-alone" hidden><h4 id="update-effect-alone-title"></h4><ul id="update-effect-alone-names" aria-labelledby="update-effect-alone-title"></ul></div>
               <p class="note" id="update-effect-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>This update also changes how NullBill plans, which can add to this list. After updating, Setup, Review and run says exactly, before you start.</span></p>
             </div>
+          </div>
+        </div>
+        <div class="setting">
+          <div class="setting-text"><h2>Every night</h2>
+            <p>The server asks each program's maker for the newest stable release and installs it. Each guest is copied first and put back if a check fails. A big jump waits for your yes.</p></div>
+          <div class="setting-control">
+            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" data-part="pins" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>New program versions</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-host" role="switch" data-part="host" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Proxmox updates on the host</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-reboot" role="switch" data-part="reboot" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Restart the host when an update needs it</span></label>
+            <div class="help" id="nightly-last" hidden></div>
+            <p class="feedback" id="nightly-result" role="status"></p>
+          </div>
+          <div class="setting-wide" id="programs" hidden>
+            <div class="table-wrap"><table class="table dense programs" aria-labelledby="programs-title">
+              <caption class="sr-only">Each program that runs on the server, its version, and a newer one that waits.</caption>
+              <thead><tr><th scope="col" id="programs-title">Program</th><th scope="col">Version</th><th scope="col">Newer version</th><th scope="col"><span class="sr-only">Install</span></th></tr></thead>
+              <tbody id="programs-rows"></tbody></table></div>
+            <p class="feedback" id="programs-result" role="status"></p>
           </div>
         </div>
         <div class="setting">
