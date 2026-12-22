@@ -13,7 +13,7 @@ from nullbill import browserca, lan, tailscale
 from nullbill.apply import STAGES, Context, SshReach, clear_work, confirm_lan, run_apply, split_target
 from nullbill.artifacts import render_all, write_build
 from nullbill.errors import NullBillError
-from nullbill.home import REPO_ROOT, nullbill_home, refuse_on_pve_host
+from nullbill.home import REPO_ROOT, nullbill_home, only_run, refuse_on_pve_host, write_private
 from nullbill.model import build_model, load_config, use_local_pins
 from nullbill.plan import build_plan, mgmt_host_ip
 from nullbill.probe import run_probe, ssh_run
@@ -66,7 +66,7 @@ def cmd_plan(_args: argparse.Namespace) -> int:
     home = nullbill_home()
     model, facts_bytes = _load(home)
     text = plan_text(model, facts_bytes)
-    (home / "plan.yaml").write_text(text)
+    write_private(home / "plan.yaml", text)
     sys.stdout.write(text)
     return 0
 
@@ -85,8 +85,6 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 0
     if args.close_lan and args.open_lan:
         raise NullBillError("--close-lan and --open-lan contradict each other")
-    for left in clear_work():
-        print(f"removed {left}, which a stopped run left behind")
     ctx = apply_context(
         home,
         (model, plan, files),
@@ -96,11 +94,15 @@ def cmd_apply(args: argparse.Namespace) -> int:
         remove_guests=args.remove_guests,
     )
     if args.confirm_lan:
+        # Beside whatever else runs: the LAN opens again when it waits too long.
         confirm_lan(ctx)
         return 0
-    # Changing LAN access is the host stage's work; it ends the LAN path,
-    # so nothing runs after it in the same apply.
-    run_apply(ctx, only="host" if args.close_lan or args.open_lan else args.stage)
+    with only_run(home, "apply"):
+        for left in clear_work():
+            print(f"removed {left}, which a stopped run left behind")
+        # Changing LAN access is the host stage's work; it ends the LAN path,
+        # so nothing runs after it in the same apply.
+        run_apply(ctx, only="host" if args.close_lan or args.open_lan else args.stage)
     return 0
 
 
@@ -143,10 +145,11 @@ def cmd_nightly(args: argparse.Namespace) -> int:
     home = nullbill_home()
     if args.yes and args.part != "pins":
         raise NullBillError("--yes is for pins only")
-    for left in clear_work():
-        print(f"removed {left}, which a stopped run left behind")
-    night = nightly.Night(home, lambda: apply_context(home), verify_in, say=lambda line: print(line, flush=True))
-    report = nightly.run(night, args.part, args.yes or None)
+    with only_run(home, f"nightly {args.part}"):
+        for left in clear_work():
+            print(f"removed {left}, which a stopped run left behind")
+        night = nightly.Night(home, lambda: apply_context(home), verify_in, say=lambda line: print(line, flush=True))
+        report = nightly.run(night, args.part, args.yes or None)
     return 1 if report.failed or report.rolled_back else 0
 
 
@@ -188,7 +191,10 @@ def cmd_verify(_args: argparse.Namespace) -> int:
 def cmd_upgrade(args: argparse.Namespace) -> int:
     from nullbill.upgrade import upgrade
 
-    upgrade(REPO_ROOT, nullbill_home(), say=lambda line: print(line, flush=True), only_pins=args.only_pins, to=args.to)
+    home = nullbill_home()
+    # It changes the code and the programs under a run, so not beside one.
+    with only_run(home, "upgrade"):
+        upgrade(REPO_ROOT, home, say=lambda line: print(line, flush=True), only_pins=args.only_pins, to=args.to)
     return 0
 
 

@@ -8,6 +8,7 @@ import time
 from nullbill import legacy, media, power, torrents
 from nullbill.apply import core
 from nullbill.apply.core import ApplyError, Context, host_out, see_changes, shut_down
+from nullbill.home import write_record
 from nullbill.probe import NTFS_CHECK, ntfs_state
 
 
@@ -46,8 +47,20 @@ FILES = "files"
 
 
 def read_disks(ctx: Context) -> dict:
+    """What disks.json says, which keeps disks from a wipe: one that cannot
+    be read stops the run, since it may have named the disk that run erases."""
     path = ctx.home / DISKS_FILE
-    return json.loads(path.read_text()) if path.exists() else {"mounts": []}
+    if not path.exists():
+        return {"mounts": []}
+    try:
+        data = json.loads(path.read_text())
+        return data | {"mounts": [m for m in data["mounts"] if m["disk"]]}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise ApplyError(
+            "tofu",
+            f"{path} cannot be read ({type(exc).__name__}). It says which disks hold files you keep, so nothing on a disk is "
+            "changed without it. Put it back from a backup of that folder, or delete it once no kept disk is set to be erased",
+        ) from exc
 
 
 def kept_disks(ctx: Context) -> set[str]:
@@ -60,10 +73,7 @@ def kept_disks(ctx: Context) -> set[str]:
 
 
 def write_disks(ctx: Context, data: dict) -> None:
-    path = ctx.home / DISKS_FILE
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
-    tmp.replace(path)
+    write_record(ctx.home / DISKS_FILE, data)
 
 
 def converted(ctx: Context, disk_id: str) -> None:

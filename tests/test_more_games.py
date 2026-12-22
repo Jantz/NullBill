@@ -162,7 +162,7 @@ def test_a_name_something_else_has_is_refused_and_so_is_what_nullbill_sets(facts
         build_model(config)
     config = games_config()
     config["games"]["minecraft"]["game"] = "minecraft"
-    with pytest.raises(NullBillError, match="games.minecraft: Additional properties are not allowed"):
+    with pytest.raises(NullBillError, match="games.minecraft.game: no such setting"):
         build_model(config)
     config = more_config()
     config["games"]["minecraft-creative"]["settings"]["online-mode"] = False

@@ -2,6 +2,7 @@
 data/nb-host-update): new versions under a guard, held steps that wait,
 Proxmox updates on the host and its restart."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -31,6 +32,8 @@ class Codec:
 
     def save(self, data):
         self.saved = data
+
+    alone = staticmethod(contextlib.nullcontext)
 
 
 class Host:

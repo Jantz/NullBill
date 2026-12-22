@@ -13,7 +13,7 @@ from conftest import fixture_config, write_raw
 from nullbill import apply, cli
 from nullbill.cli import main
 from nullbill.errors import NullBillError
-from nullbill.home import REPO_ROOT, nullbill_home
+from nullbill.home import REPO_ROOT, nullbill_home, only_run, read_record, write_record
 from nullbill.probe import COMMANDS, parse, run_probe
 
 
@@ -27,6 +27,47 @@ def test_home_inside_repo_is_refused(monkeypatch):
     monkeypatch.setenv("NULLBILL_HOME", str(REPO_ROOT / "tests"))
     with pytest.raises(NullBillError, match="inside the repository"):
         nullbill_home()
+
+
+def test_a_second_run_is_refused_while_one_is_at_work(tmp_path, monkeypatch, capsys):
+    """Typed at the console while the page's nightly run works, say. The
+    lock goes with the process, so a killed run leaves nothing to clear."""
+    code = "import sys, time; from pathlib import Path; from nullbill.home import only_run\n"
+    code += "with only_run(Path(sys.argv[1]), 'nightly pins'):\n    print('held', flush=True); time.sleep(60)"
+    argv = [sys.executable, "-c", code, str(tmp_path)]
+    other = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
+    try:
+        assert other.stdout.readline() == "held\n"
+        with pytest.raises(NullBillError, match=rf"`nullbill nightly pins`, started ..:.. \(process {other.pid}\), is still at work"):
+            with only_run(tmp_path, "apply"):
+                pytest.fail("two runs at once")
+        monkeypatch.setenv("NULLBILL_HOME", str(tmp_path))
+        monkeypatch.setattr("nullbill.upgrade.upgrade", lambda *a, **kw: pytest.fail("the code changed under a run"))
+        assert main(["upgrade"]) == 1 and "still at work" in capsys.readouterr().err
+    finally:
+        other.kill()
+        other.wait()
+        other.stdout.close()
+    with only_run(tmp_path, "apply"):
+        assert "nullbill apply" in (tmp_path / "run.lock").read_text()
+
+
+def test_a_record_is_replaced_whole_and_a_cut_one_reads_as_none(tmp_path, monkeypatch):
+    path = tmp_path / "guests.json"
+    write_record(path, {"guests": ["router"]})
+    assert read_record(path) == {"guests": ["router"]} and path.stat().st_mode & 0o777 == 0o600
+
+    def full(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("nullbill.home.os.fsync", full)
+    with pytest.raises(OSError):
+        write_record(path, {"guests": []})
+    assert read_record(path) == {"guests": ["router"]}
+    path.write_text('{"guests": ["rou')
+    assert read_record(path) == {} == read_record(tmp_path / "none.json")
+    path.write_text("[1]")
+    assert read_record(path) == {}
 
 
 @pytest.mark.skipif(Path("/etc/pve").exists(), reason="nullbill refuses to run on a PVE host")

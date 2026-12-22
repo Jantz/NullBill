@@ -18,12 +18,12 @@ container NullBill itself runs in goes last and by itself, when the run
 has ended (apply.controller_release, tools/upgrade-controller).
 """
 
-import json
 import time
 from importlib import resources
 from pathlib import Path
 
 from nullbill import custom
+from nullbill.home import read_record, write_record
 
 RECORD = "releases.json"
 UNIT = "nb-release-upgrade"
@@ -99,17 +99,11 @@ def candidates(plan: dict, model: dict) -> list[str]:
 
 
 def read(home: Path) -> dict[str, dict]:
-    try:
-        found = json.loads((home / RECORD).read_text())
-    except (OSError, ValueError):
-        return {}
-    return found if isinstance(found, dict) else {}
+    return read_record(home / RECORD)
 
 
 def write(home: Path, record: dict[str, dict]) -> None:
-    path = home / RECORD
-    path.touch(mode=0o600, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+    write_record(home / RECORD, record)
 
 
 def note(home: Path, name: str, codename: str, **more: object) -> None:

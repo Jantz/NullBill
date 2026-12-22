@@ -8,6 +8,7 @@ home is a temporary folder that goes when the process ends.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -58,6 +59,8 @@ class Codec:
 
     def save(self, data: dict) -> None:
         self.path.write_text(json.dumps(data))
+
+    alone = staticmethod(contextlib.nullcontext)
 
 
 class Server:

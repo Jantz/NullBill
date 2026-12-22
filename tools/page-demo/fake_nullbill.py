@@ -6,6 +6,7 @@ goes (its pace, the stage it fails in, what the checks find) is read from
 $NULLBILL_HOME/demo.json, which serve.py writes.
 """
 
+import contextlib
 import json
 import os
 import pickle
@@ -48,6 +49,8 @@ class FileCodec:
 
     def save(self, data: dict) -> None:
         self.path.write_text(json.dumps(data))
+
+    alone = staticmethod(contextlib.nullcontext)
 
 
 def planned() -> tuple[dict, dict]:

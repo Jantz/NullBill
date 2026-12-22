@@ -20,8 +20,9 @@ from nullbill.apply.kept import (
     legacy_disks,
     move_copies,
 )
-from nullbill.apply.provision import forget_remade_vms, run_tofu, windows_iso
+from nullbill.apply.provision import PBS, ever_built, forget_remade_vms, run_tofu, windows_iso
 from nullbill.flows import mac
+from nullbill.home import write_record
 from nullbill.render import strip_notes
 from nullbill.tofu import LOCK_FILE
 
@@ -153,7 +154,7 @@ def grow_disks(ctx: Context) -> None:
             host_out(ctx, "tofu", f"qm disk resize {guest['vmid']} {disk_key(guest)} {want}G")
             ctx.say(f"tofu: {name}'s disk grows from {sizes_gib(mib)} to {want} GiB" + grow_inside(ctx, name, guest, config))
         has[name] = want
-    (ctx.home / sizing.DISKS).write_text(json.dumps({"disks": has, "at": int(time.time())}, indent=2) + "\n")
+    write_record(ctx.home / sizing.DISKS, {"disks": has, "at": int(time.time())})
 
 
 def sizes_gib(mib: int) -> str:
@@ -189,7 +190,7 @@ def storage_disks(ctx: Context) -> None:
 def stage_tofu(ctx: Context) -> None:
     work = ctx.home / "tofu"
     work.mkdir(mode=0o700, exist_ok=True)
-    (work / "main.tf.json").write_text(ctx.files["tofu/main.tf.json"])
+    (work / "main.tf.json").write_text(unprotected(ctx, ctx.files["tofu/main.tf.json"]))
     (work / LOCK_FILE).write_text(ctx.files[f"tofu/{LOCK_FILE}"])
     windows_iso(ctx, "tofu", say=True)
     ctx.legacy_mounted = ctx.files_stopped = ctx.torrents_stopped = False
@@ -214,6 +215,18 @@ def stage_tofu(ctx: Context) -> None:
     host_files(ctx, "tofu", "/etc/systemd/system", {ROUTES_UNIT: routes_unit(ctx)})
     host_out(ctx, "tofu", f"systemctl daemon-reload && systemctl enable -q {ROUTES_UNIT} && systemctl restart {ROUTES_UNIT}")
     mgmt_leg(ctx)
+
+
+def unprotected(ctx: Context, text: str) -> str:
+    """The configuration without `prevent_destroy` on the pbs VM until a run
+    has finished making it. Made half way it holds no backups, and OpenTofu
+    refuses its whole plan rather than make a protected guest again."""
+    config = json.loads(text)
+    pbs = config["resource"].get("proxmox_virtual_environment_vm", {}).get(PBS, {})
+    if not pbs.get("lifecycle", {}).get("prevent_destroy") or ever_built(ctx, PBS):
+        return text
+    del pbs["lifecycle"]["prevent_destroy"]
+    return json.dumps(config, indent=2) + "\n"
 
 
 def give_usb(ctx: Context) -> None:

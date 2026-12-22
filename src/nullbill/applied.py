@@ -21,14 +21,13 @@ say which machines a run leaves alone without asking the server anything.
 import hashlib
 import hmac
 import json
-import os
 import re
 import subprocess
 import time
 from functools import cache
 from pathlib import Path
 
-from nullbill.home import REPO_ROOT
+from nullbill.home import REPO_ROOT, read_record, write_record
 
 ANSIBLE = REPO_ROOT / "ansible"
 # Where each machine keeps the digest of each playbook's last good run.
@@ -174,11 +173,7 @@ def entry(machine: str | None, playbook: str) -> str:
 
 def record(home: Path) -> dict[str, dict]:
     """What the controller wrote down of each playbook's last run."""
-    try:
-        found = json.loads((home / RECORD).read_text())
-    except (OSError, ValueError):
-        return {}
-    return found if isinstance(found, dict) else {}
+    return read_record(home / RECORD)
 
 
 def note(home: Path, machine: str | None, playbook: str, **fields: object) -> None:
@@ -188,13 +183,7 @@ def note(home: Path, machine: str | None, playbook: str, **fields: object) -> No
     kept = found.get(entry(machine, playbook)) or {}
     kept = {k: v for k, v in (kept | fields).items() if v is not None}
     found[entry(machine, playbook)] = kept
-    path = home / RECORD
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(found, f, indent=1, sort_keys=True)
-        f.write("\n")
-    tmp.replace(path)
+    write_record(home / RECORD, found)
 
 
 def ran(home: Path, machine: str | None, playbook: str, stage: str, digest: str, inputs: dict[str, str], took_s: float | None) -> None:

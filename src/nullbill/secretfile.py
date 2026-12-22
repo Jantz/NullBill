@@ -8,15 +8,18 @@ Each secret is saved as soon as it is made, so a run that fails later still
 finds the value it may already have given a guest.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import secrets as random
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Protocol
 
 from nullbill.errors import NullBillError
+from nullbill.home import write_private
 
 FILE = "secrets.sops.yaml"
 KEY = "age.key"
@@ -26,6 +29,9 @@ class Codec(Protocol):
     def load(self) -> dict[str, str]: ...
 
     def save(self, data: dict[str, str]) -> None: ...
+
+    def alone(self) -> contextlib.AbstractContextManager:
+        """Held while a change is read, made and saved."""
 
 
 class Sops:
@@ -60,14 +66,16 @@ class Sops:
             return {}
         return json.loads(self._run(["sops", "decrypt", "--output-type", "json", str(self.path)]))
 
+    @contextlib.contextmanager
+    def alone(self) -> Iterator[None]:
+        with self.path.with_name(FILE + ".lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
     def save(self, data: dict[str, str]) -> None:
         argv = ["sops", "encrypt", "--age", self.recipient(), "--input-type", "json", "--output-type", "yaml", "/dev/stdin"]
         text = self._run(argv, json.dumps(data, sort_keys=True))
-        tmp = self.path.with_name(self.path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
-        tmp.replace(self.path)
+        write_private(self.path, text)
 
 
 def password() -> str:
@@ -76,9 +84,22 @@ def password() -> str:
 
 
 class Secrets:
+    """The secrets as one run holds them. A setup run lasts minutes, and the
+    page may save another meanwhile (a pasted key): each change is made to
+    the file as it is then, never to what this run read at its start."""
+
     def __init__(self, codec: Codec):
         self.codec = codec
         self.data = codec.load()
+
+    def _change(self, change: Callable[[dict[str, str]], object]) -> None:
+        with self.codec.alone():
+            fresh = self.codec.load()
+            change(fresh)
+            self.codec.save(fresh)
+        # In place: others hold this very mapping.
+        self.data.clear()
+        self.data.update(fresh)
 
     def get(self, name: str) -> str:
         if name not in self.data:
@@ -88,16 +109,17 @@ class Secrets:
     def ensure(self, name: str, make: Callable[[], str] = password) -> str:
         """The stored value, or a new one from `make`, saved before it is used."""
         if name not in self.data:
-            self.set(name, make())
+            value = make()
+            # Another run's or the page's, if one was made meanwhile.
+            self._change(lambda data: data.setdefault(name, value))
         return self.data[name]
 
     def set(self, name: str, value: str) -> None:
         if self.data.get(name) == value:
             return
-        self.data[name] = value
-        self.codec.save(self.data)
+        self._change(lambda data: data.update({name: value}))
 
     def drop(self, name: str) -> None:
         """Forget a value that has been used up, such as a one-time key."""
-        if self.data.pop(name, None) is not None:
-            self.codec.save(self.data)
+        if name in self.data:
+            self._change(lambda data: data.pop(name, None))

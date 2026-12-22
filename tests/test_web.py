@@ -1,5 +1,6 @@
 """The setup page's server, over real HTTPS on localhost."""
 
+import contextlib
 import gzip
 import http.client
 import http.server
@@ -75,6 +76,8 @@ class MemoryCodec:
 
     def save(self, data):
         self.data = dict(data)
+
+    alone = staticmethod(contextlib.nullcontext)
 
 
 class Sent(list):

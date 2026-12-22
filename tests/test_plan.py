@@ -10,7 +10,7 @@ from fixturedata import legacy_config
 
 from nullbill.cli import plan_text
 from nullbill.errors import NullBillError
-from nullbill.model import build_model
+from nullbill.model import build_model, load_config
 from nullbill.plan import build_plan, memory_over
 from nullbill.render import strip_notes
 
@@ -376,8 +376,38 @@ def test_duplicate_zone_index_fails(facts):
 
 
 def test_schema_rejects_unknown_keys():
-    with pytest.raises(NullBillError, match="Additional properties"):
-        build_model({"overrides": {"forgejo": {"ram": 1}}})
+    """One problem a line, in words, with the setting it may have meant."""
+    config = {"overrides": {"forgejo": {"ram": 1, "memory_mb": 512, "cores": "two"}}, "domain": "x", "disks": []}
+    with pytest.raises(NullBillError) as exc:
+        build_model(config)
+    assert exc.value.messages == [
+        "config.yaml: domain: no such setting",
+        "config.yaml: disks: must be a section ([])",
+        "config.yaml: overrides.forgejo.memory_mb: no such setting; did you mean memory_mib?",
+        "config.yaml: overrides.forgejo.ram: no such setting",
+        "config.yaml: overrides.forgejo.cores: must be a whole number ('two')",
+    ]
+    with pytest.raises(NullBillError) as exc:
+        build_model({"network": {"base": "ten"}})
+    assert exc.value.messages == ["config.yaml: network.base: does not have the form this setting takes ('ten')"]
+
+
+def test_a_config_file_that_is_not_one_says_the_line(tmp_path):
+    path = tmp_path / "config.yaml"
+    for text, said in (
+        ("intent:\n  workloads: [ci]\n disks: {}\n", "config.yaml line 3: "),
+        ("disks:\n  a: {use: ignore}\nintent: {}\ndisks:\n  b: {use: pbs}\n", "config.yaml line 4: disks is there twice, first in line 1"),
+        ("- intent\n", "config.yaml: this is not a list of settings"),
+        ("intent: !!python/object:os.system {}\n", "config.yaml line 1: "),
+    ):
+        path.write_text(text)
+        with pytest.raises(NullBillError) as exc:
+            load_config(path)
+        assert exc.value.messages[0].startswith(said), exc.value.messages
+    path.write_text("# nothing yet\n")
+    assert load_config(path) == {}
+    path.write_text("base: &b {cores: 2}\noverrides:\n  forgejo: {<<: *b, cores: 4}\n")
+    assert load_config(path)["overrides"]["forgejo"] == {"cores": 4}
 
 
 def test_small_hosts_keep_less_for_pve_and_zfs_adds_its_cache(facts):

@@ -23,13 +23,13 @@ checkout has moved by then, so a second `upgrade` finds nothing newer, and
 only the record tells it that the second half is still to do.
 """
 
-import json
 import subprocess
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from nullbill.errors import NullBillError
+from nullbill.home import read_record, write_record
 
 BRANCH = "main"
 LAST = "web/last-update.json"
@@ -58,11 +58,7 @@ def _finish(argv: Sequence[str]) -> None:
 
 
 def record(home: Path) -> dict:
-    try:
-        found = json.loads((home / LAST).read_text())
-    except (OSError, ValueError):
-        return {}
-    return found if isinstance(found, dict) else {}
+    return read_record(home / LAST)
 
 
 def unfinished(home: Path, head: str | None) -> bool:
@@ -103,7 +99,7 @@ def upgrade(
             return None
         say(f"The update to {old[:12]} did not finish last time; finishing it now")
         finish(argv)
-        path.write_text(json.dumps(record(home) | {"finished": True}) + "\n")
+        write_record(path, record(home) | {"finished": True})
         say(f"NullBill is at {old[:12]}; the page restarted with it")
         return old
     if _ancestor(root, new, old):
@@ -127,8 +123,8 @@ def upgrade(
     _git(root, "checkout", "--quiet", "--detach", new)
     moved = {"from": old, "to": new, "at": time.time()}
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.write_text(json.dumps(moved | {"finished": False}) + "\n")
+    write_record(path, moved | {"finished": False})
     finish(argv)
-    path.write_text(json.dumps(moved | {"finished": True}) + "\n")
+    write_record(path, moved | {"finished": True})
     say(f"NullBill is at {new[:12]}; the page restarted with it")
     return new

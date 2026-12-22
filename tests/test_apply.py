@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import hashlib
 import json
@@ -57,6 +58,8 @@ class MemoryCodec:
         self.data = dict(data)
         self.saves += 1
 
+    alone = staticmethod(contextlib.nullcontext)
+
 
 class FakeReach:
     """Records every call; the PVE host's files live in self.files and its
@@ -75,6 +78,7 @@ class FakeReach:
         self.fail_local = fail_local
         self.fresh = True
         self.templates = set()
+        self.there = []  # VMIDs on the host that OpenTofu's plan would make
         self.tofu_changes = []  # resource_changes the next tofu show reports
         self.replacing = False
         self.agent_keys = {}  # vmid -> the host key its guest agent reads
@@ -164,6 +168,8 @@ class FakeReach:
     def mark(self, machine, command):
         """apply's reads and writes of the marks on one machine."""
         marks = self.marks.setdefault(machine, {})
+        if command.startswith("test -d "):
+            return 0 if marks else 1, ""
         if command.startswith("cat "):
             return 0, marks.get(command.split()[1].rsplit("/", 1)[1], "") + "\n"
         if command.startswith("rm -f "):
@@ -186,6 +192,8 @@ class FakeReach:
             # The release stage asks each guest once; these are on today's.
             return 0, guest_exec("trixie\n") if "qm guest exec " in command else "trixie\n", ""
         self.calls.append(("host", command))
+        if command.startswith("for v in ") and "/etc/pve/lxc/$v.conf" in command:
+            return 0, "".join(f"{v}\n" for v in self.there), ""
         if command.startswith(power.COMMAND + " "):
             return self.nb_power(shlex.split(command)[1:])
         if command == "uname -r":
@@ -713,6 +721,21 @@ def test_secrets_are_made_once_and_saved_before_use():
     assert codec.saves == 1
     secrets.set("forgejo_db_password", first)
     assert codec.saves == 1
+
+
+def test_a_secret_the_page_saves_during_a_run_survives_the_run():
+    """A run reads the secrets at its start and makes more for minutes."""
+    codec = MemoryCodec()
+    run, page = Secrets(codec), Secrets(codec)
+    held = run.data
+    page.set("healthchecks_url", "https://hc.example.internal/x")
+    page.ensure("ntfy_topic", lambda: "the page's")
+    run.set("forgejo_db_password", "made")
+    assert run.ensure("ntfy_topic", lambda: "the run's") == "the page's"
+    run.drop("forgejo_db_password")
+    assert codec.data == {"healthchecks_url": "https://hc.example.internal/x", "ntfy_topic": "the page's"} == run.data
+    # A Context handed the mapping on (the preview) sees the same.
+    assert held is run.data
 
 
 def test_missing_owner_secret_names_the_file():
@@ -1340,6 +1363,55 @@ def test_tofu_stops_before_deleting_a_guest_until_the_owner_confirms(ctx):
     assert json.loads((c.home / "guests.json").read_text()) == {"guests": sorted(c.bare["guests"])}
 
 
+def tainted(name, kind="container"):
+    return removal(name, kind, ("delete", "create")) | {"action_reason": "replace_because_tainted"}
+
+
+def test_a_guest_made_half_way_is_made_again_without_asking(ctx):
+    """OpenTofu failed while it made two guests (a flaky line, a full disk).
+    They hold nothing, so the next run goes on by itself. Asking to confirm
+    a deletion there told the owner to tick what was ticked."""
+    c = ctx("small")
+    c.reach.tofu_changes = [tainted("forgejo"), tainted("pbs", "vm")]
+    apply.stage_tofu(c)
+    assert "tofu: making forgejo and pbs again: an earlier run stopped before OpenTofu had finished making them" in c.log
+    # The backups' VM is protected in OpenTofu only once it was finished.
+    config = json.loads((c.home / "tofu/main.tf.json").read_text())
+    assert "prevent_destroy" not in config["resource"]["proxmox_virtual_environment_vm"]["pbs"]["lifecycle"]
+    # That run finished: from now on both may hold something, and a guest OpenTofu wants to make again asks.
+    with pytest.raises(ApplyError, match="setup would delete forgejo and pbs"):
+        apply.stage_tofu(c)
+    config = json.loads((c.home / "tofu/main.tf.json").read_text())
+    assert config["resource"]["proxmox_virtual_environment_vm"]["pbs"]["lifecycle"]["prevent_destroy"] is True
+
+
+def test_a_guest_a_playbook_ran_in_is_never_taken_for_half_made(ctx):
+    c = ctx("small")
+    c.reach.tofu_changes = [tainted("forgejo")]
+    applied.note(c.home, "forgejo", "updates.yml", at=1)
+    with pytest.raises(ApplyError, match="setup would delete forgejo"):
+        apply.stage_tofu(c)
+    # The records are gone (an older copy put back); the guest itself knows.
+    (c.home / applied.RECORD).unlink()
+    vmid = c.bare["guests"]["forgejo"]["vmid"]
+    c.reach.marks[vmid] = {"forgejo.yml": "digest"}
+    with pytest.raises(ApplyError, match="setup would delete forgejo"):
+        apply.stage_tofu(c)
+
+
+def test_a_guest_opentofu_does_not_know_stops_the_run_in_plain_words(ctx):
+    c = ctx("small")
+    vmid = c.bare["guests"]["forgejo"]["vmid"]
+    c.reach.tofu_changes = [removal("forgejo", "container", ("create",)), removal("postgres", "container", ("create",))]
+    apply.stage_tofu(c)
+    c.reach.there = [vmid]
+    c.reach.calls.clear()
+    with pytest.raises(ApplyError) as stopped:
+        apply.stage_tofu(c)
+    assert f"forgejo ({vmid}) is on the server already, but OpenTofu has no record of it, so nothing was changed" in str(stopped.value)
+    assert ["tofu", "apply", "-input=false", "-no-color", "nullbill.tfplan"] not in [x[1] for x in c.reach.calls if x[0] == "local"]
+
+
 def test_a_plan_that_deletes_no_guest_clears_a_waiting_removal(ctx):
     c = ctx("small")
     (c.home / "removals.json").write_text('{"guests": ["windows-dev"]}\n')
@@ -1553,7 +1625,8 @@ def test_agents_stage_signs_in_the_operator_and_opens_agent_guests(ctx, stored):
 def test_agents_stage_keeps_the_agents_root_key_on_the_host_while_the_switch_is_on(ctx):
     c = ctx("small")
     c.secrets.set("anthropic_api_key", "sk-ant-credential")
-    c.secrets.data |= {"agent_github_token": "github_pat_x", "agent_github_login": "owner-a", "agent_github_id": "1000"}
+    for name, value in {"agent_github_token": "github_pat_x", "agent_github_login": "owner-a", "agent_github_id": "1000"}.items():
+        c.secrets.set(name, value)
     (c.home / "denylist.txt").write_text("# mine\nserial-AB12CD\nab\n")
     (c.home / hostroot.SWITCH).parent.mkdir(parents=True, exist_ok=True)
     (c.home / hostroot.SWITCH).write_text('{"enabled": true}\n')
@@ -2162,7 +2235,10 @@ def test_tofu_stage_runs_init_and_apply_with_everything_in_the_environment(ctx):
     assert local[3][1] == ["tofu", "show", "-json", "nullbill.tfplan"]
     assert local[4][1] == ["tofu", "apply", "-input=false", "-no-color", "nullbill.tfplan"]
     assert all(call[2] == c.home / "tofu" for call in local)
-    assert (c.home / "tofu" / "main.tf.json").read_text() == c.files["tofu/main.tf.json"]
+    # As rendered, but for the pbs VM's protection, which waits until the VM was made whole once.
+    rendered = json.loads(c.files["tofu/main.tf.json"])
+    del rendered["resource"]["proxmox_virtual_environment_vm"]["pbs"]["lifecycle"]["prevent_destroy"]
+    assert json.loads((c.home / "tofu" / "main.tf.json").read_text()) == rendered
     # The provider is held to the hashes the repository pins for it.
     assert local[0][1] == ["tofu", "init", "-input=false", "-no-color", "-lockfile=readonly"]
     assert (c.home / "tofu" / ".terraform.lock.hcl").read_text() == c.files["tofu/.terraform.lock.hcl"]

@@ -8,7 +8,7 @@ import time
 
 from nullbill import backups, desktop, release, version
 from nullbill.apply.core import ApplyError, Context, away_note, card_away, ensure_on, host_out, in_guest
-from nullbill.home import REPO_ROOT
+from nullbill.home import REPO_ROOT, read_record, write_record
 
 CODENAME = '. /etc/os-release && echo "$VERSION_CODENAME"'
 COPY_S = 3 * 3600
@@ -339,10 +339,7 @@ def controller_release(ctx: Context) -> None:
         # Written before the snapshot, so a container put back from it holds
         # it: the last try failed. Not again by itself with the same code;
         # once NullBill was updated, once more, since the update may be the fix.
-        try:
-            before = str(json.loads(tried.read_text()).get("commit") or "")
-        except (OSError, ValueError, AttributeError):
-            before = ""
+        before = str(read_record(tried).get("commit") or "")
         if before == commit:
             ctx.say(
                 f"release: NullBill's own container stays on Debian {rel['from']}: its upgrade failed before and the host put it back. "
@@ -363,7 +360,7 @@ def controller_release(ctx: Context) -> None:
             f"on its disk and {found[1]} MiB are free. The next full setup run looks again"
         )
         return
-    tried.write_text(json.dumps({"snapshot": snap, "vmid": vmid, "at": time.time(), "commit": commit}) + "\n")
+    write_record(tried, {"snapshot": snap, "vmid": vmid, "at": time.time(), "commit": commit})
     argv = ["systemd-run", "--quiet", "--collect", "--unit", CONTROLLER_UNIT, str(REPO_ROOT / "tools/upgrade-controller")]
     argv += [rel["from"], rel["codename"], ctx.target, str(vmid), snap, str(os.getpid()), str(tried)]
     rc, out = ctx.reach.local(argv, ctx.home, {}, capture=True)

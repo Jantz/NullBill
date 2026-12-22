@@ -16,11 +16,11 @@ time, from the network's own DNS servers as much as from the router, and
 drops it at the next answer (net/dns/resolver/forwarder.go).
 """
 
-import json
 import re
 import shlex
 from pathlib import Path
 
+from nullbill.home import write_record
 from nullbill.probe import Runner
 from nullbill.render import strip_notes
 from nullbill.results import Result
@@ -35,7 +35,7 @@ ROUTE = re.compile(r"^\s*- (\S+?)\.?\s+-> (\S+)")
 
 
 def record(home: Path, domain: str, server: str) -> None:
-    (home / STATE).write_text(json.dumps({"domain": domain, "nameserver": server}) + "\n")
+    write_record(home / STATE, {"domain": domain, "nameserver": server})
 
 
 def forget(home: Path) -> None:

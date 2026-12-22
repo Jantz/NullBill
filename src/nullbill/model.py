@@ -1,13 +1,15 @@
 """Load catalog.yaml and config.yaml, validate both, merge them."""
 
 import copy
+import difflib
 import functools
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
 import yaml
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, ValidationError
+from jsonschema.exceptions import best_match
 
 from nullbill import localpins
 from nullbill.errors import NullBillError
@@ -46,10 +48,37 @@ def shipped(section: str) -> frozenset[str]:
     return frozenset(_parsed("catalog.yaml")[section])
 
 
+def _said(error: ValidationError) -> list[str]:
+    """A schema error in the owner's words: jsonschema's own quote whole
+    sections and regular expressions."""
+    if error.context:  # anyOf: say what is wrong with the closest reading
+        return _said(best_match(error.context) or error.context[0])
+    where = ".".join(map(str, error.absolute_path))
+    value = repr(error.instance)
+    shown = f" ({value})" if len(value) <= 60 else ""
+    match error.validator:
+        case "additionalProperties" if isinstance(error.instance, dict):
+            known = list(error.schema.get("properties", {}))
+            out = []
+            for name in sorted(set(error.instance) - set(known), key=str):
+                close = difflib.get_close_matches(str(name), known, n=1)
+                out.append(f"{where + '.' if where else ''}{name}: no such setting" + (f"; did you mean {close[0]}?" if close else ""))
+            return out
+        case "type":
+            kinds = {"object": "a section", "array": "a list", "integer": "a whole number", "string": "text", "boolean": "true or false"}
+            wanted = error.validator_value if isinstance(error.validator_value, list) else [error.validator_value]
+            what = f"must be {' or '.join(kinds.get(k, k) for k in wanted)}{shown}"
+        case "pattern":
+            what = f"does not have the form this setting takes{shown}"
+        case _:
+            what = error.message
+    return [f"{where}: {what}" if where else what]
+
+
 def _check(definition: str, doc: Any, source: str) -> None:
-    errors = sorted(_validator(definition).iter_errors(doc), key=lambda e: list(e.absolute_path))
+    errors = sorted(_validator(definition).iter_errors(doc), key=lambda e: list(map(str, e.absolute_path)))
     if errors:
-        raise NullBillError(*(f"{source}: {'.'.join(map(str, e.absolute_path)) or '<root>'}: {e.message}" for e in errors))
+        raise NullBillError(*(f"{source}: {line}" for e in errors for line in _said(e)))
 
 
 def merge(base: Any, over: Any) -> Any:
@@ -62,10 +91,35 @@ def merge(base: Any, over: Any) -> Any:
     return copy.deepcopy(over)
 
 
+class _Strict(yaml.SafeLoader):
+    """YAML that says a setting twice is refused: the parser would keep the
+    last without a word, and the owner's earlier lines would do nothing."""
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
+        lines: dict[Any, int] = {}
+        for key_node, _ in node.value:
+            # A merge key (<<) may stand beside what it brings in.
+            if not isinstance(key_node, yaml.ScalarNode) or key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node)
+            if key in lines:
+                raise yaml.MarkedYAMLError(problem=f"{key} is there twice, first in line {lines[key]}", problem_mark=key_node.start_mark)
+            lines[key] = key_node.start_mark.line + 1
+        return super().construct_mapping(node, deep)
+
+
 def load_config(path: Path) -> dict:
     if not path.is_file():
         raise NullBillError(f"{path} not found")
-    return yaml.safe_load(path.read_text()) or {}
+    try:
+        config = yaml.load(path.read_text(), Loader=_Strict)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" line {mark.line + 1}" if mark else ""
+        raise NullBillError(f"{path.name}{where}: {getattr(exc, 'problem', None) or 'this is not YAML'}") from exc
+    if config is not None and not isinstance(config, dict):
+        raise NullBillError(f"{path.name}: this is not a list of settings (name: value)")
+    return config or {}
 
 
 # The operator reaches agent-managed guests by SSH, with a short-lived

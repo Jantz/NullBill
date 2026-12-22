@@ -6,10 +6,11 @@ import os
 import re
 from pathlib import Path
 
-from nullbill import release
+from nullbill import applied, release
 from nullbill.apply import core
 from nullbill.apply.certs import pve_ca
-from nullbill.apply.core import GUESTS, ApplyError, Context, _and, forget_host_key, host_out, split_target
+from nullbill.apply.core import GUESTS, ApplyError, Context, _and, _on_machine, forget_host_key, host_out, split_target
+from nullbill.home import read_record, write_record
 
 DOWNLOAD_RESOURCE = "proxmox_download_file"
 GUEST_RESOURCES = ("proxmox_virtual_environment_vm", "proxmox_virtual_environment_container")
@@ -73,7 +74,7 @@ def tofu_env(ctx: Context, stage: str = "tofu") -> dict[str, str]:
     in build/ or the state directory in plaintext."""
     _, host = split_target(ctx.target)
     variables = json.loads(ctx.files["tofu/main.tf.json"])["variable"]
-    install = json.loads((ctx.home / "install.json").read_text()) if (ctx.home / "install.json").exists() else {}
+    install = read_record(ctx.home / "install.json")
     iso = windows_iso(ctx, stage)
     keys = [line for line in host_out(ctx, stage, "cat /root/.ssh/authorized_keys").splitlines() if line.startswith("ssh-")]
     ca = ctx.home / "pve-root-ca.pem"
@@ -154,7 +155,12 @@ def run_tofu(ctx: Context, stage: str, init: bool, replace: tuple[str, ...] = ()
             env = {k: v for k, v in env.items() if k.removeprefix("TF_VAR_") not in PBS_FORGET}
             changes = tofu_plan(ctx, stage, work, env, replace)
         removing = guest_removals(changes, replace)
+        half = half_made(ctx, changes)
+        if half:
+            ctx.say(f"{stage}: making {_and(half)} again: an earlier run stopped before OpenTofu had finished making {_them(half)}")
+        removing = [name for name in removing if name not in half]
         check_removals(ctx, stage, removing)
+        unknown_guests(ctx, stage, changes)
         shut_down_removed(ctx, stage, changes, removing)
         ctx.say(f"{stage}: tofu apply")
         rc, _ = ctx.reach.local(["tofu", "apply", "-input=false", "-no-color", PLAN_FILE], work, env)
@@ -165,7 +171,7 @@ def run_tofu(ctx: Context, stage: str, init: bool, replace: tuple[str, ...] = ()
         for name in guests_made(changes):
             if name in release.candidates(ctx.bare, ctx.model):
                 release.note(ctx.home, name, ctx.model["images"]["release"]["codename"])
-        (ctx.home / GUESTS).write_text(json.dumps({"guests": sorted(ctx.bare["guests"])}, indent=2) + "\n")
+        write_record(ctx.home / GUESTS, {"guests": sorted(ctx.bare["guests"])})
     finally:
         planned.unlink(missing_ok=True)
 
@@ -230,12 +236,69 @@ def guest_removals(shown: dict, replace: tuple[str, ...] = ()) -> list[str]:
     )
 
 
+def _them(names: list[str]) -> str:
+    return "it" if len(names) == 1 else "them"
+
+
+def ever_built(ctx: Context, name: str) -> bool:
+    """Whether a run ever finished OpenTofu with this guest, or began to set
+    it up: from then on it may hold something of the owner's."""
+    if name in (read_record(ctx.home / GUESTS).get("guests") or []):
+        return True
+    return any(key.partition("/")[0] == name for key in applied.record(ctx.home))
+
+
+def half_made(ctx: Context, shown: dict) -> list[str]:
+    """Guests a saved plan makes again only because making them failed half
+    way (OpenTofu calls them tainted), and that no run has finished or set
+    up since: they hold nothing, so nobody has to confirm deleting them. A
+    playbook's mark inside one says otherwise, whatever the records here say."""
+    out = []
+    for change in shown.get("resource_changes") or []:
+        name = change.get("name")
+        if (
+            change.get("type") in GUEST_RESOURCES
+            and change.get("action_reason") == "replace_because_tainted"
+            and name in ctx.bare["guests"]
+            and not ever_built(ctx, name)
+            and _on_machine(ctx, name, f"test -d {applied.DIR}")[0] != 0
+        ):
+            out.append(name)
+    return sorted(out)
+
+
+def unknown_guests(ctx: Context, stage: str, shown: dict) -> None:
+    """Stop when a guest OpenTofu is about to make is on the server already.
+    It then fails on the taken VMID, in words of its own, at every run: a
+    run killed while it made the guest left it out of the state, or
+    $NULLBILL_HOME is an older copy."""
+    vmids = {}
+    for change in shown.get("resource_changes") or []:
+        guest = ctx.bare["guests"].get(change.get("name"))
+        if change.get("type") in GUEST_RESOURCES and guest and change.get("change", {}).get("actions") == ["create"]:
+            vmids[str(guest.get("vmid") or guest["template_vmid"])] = change["name"]
+    if not vmids:
+        return
+    look = "for v in {}; do for f in /etc/pve/qemu-server/$v.conf /etc/pve/lxc/$v.conf; do [ -e $f ] && echo $v; done; done; true"
+    rc, out, _ = ctx.reach.host(look.format(" ".join(sorted(vmids))))
+    there = [v for v in out.split() if v in vmids] if rc == 0 else []
+    if there:
+        found = _and([f"{vmids[v]} ({v})" for v in there])
+        raise ApplyError(
+            stage,
+            f"{found} {'is' if len(there) == 1 else 'are'} on the server already, but OpenTofu has no record of {_them(there)}, so nothing "
+            f"was changed. If a run was cut off while making {_them(there)}, {'it holds' if len(there) == 1 else 'they hold'} nothing yet: "
+            f"remove {_them(there)} in Proxmox (More, Remove) and run setup again. If you put NullBill's own folder back from an older "
+            "copy, put the newest one back instead",
+        )
+
+
 def check_removals(ctx: Context, stage: str, removing: list[str]) -> None:
     """Stop before OpenTofu deletes a guest, unless the owner confirmed
     deleting exactly those (the page's Delete them, apply --remove-guests).
     The names wait in REMOVALS for that confirmation."""
     path = ctx.home / REMOVALS
-    confirmed = set(json.loads(path.read_text()).get("guests", [])) if path.exists() and ctx.remove_guests else set()
+    confirmed = set(read_record(path).get("guests") or []) if ctx.remove_guests else set()
     if not removing:
         path.unlink(missing_ok=True)
         return
@@ -253,7 +316,7 @@ def check_removals(ctx: Context, stage: str, removing: list[str]) -> None:
     if remade:
         why.append(f"OpenTofu would have to make {_and(remade)} again")
     # gone: the page stops showing those once a saved plan has them again.
-    path.write_text(json.dumps({"guests": removing, "gone": gone}, indent=2) + "\n")
+    write_record(path, {"guests": removing, "gone": gone})
     raise ApplyError(
         stage,
         f"setup would delete {_and(removing)} with everything on {disks}, "
@@ -278,7 +341,7 @@ def forget_remade_vms(ctx: Context) -> None:
     has no guest agent for pin_host_key to ask. A VM the host does not show
     (not made yet, or no answer) keeps what was recorded for it."""
     path = ctx.home / "vm-ctimes.json"
-    known = json.loads(path.read_text()) if path.exists() else {}
+    known = read_record(path)
     now = dict(known)
     for name, guest in ctx.bare["guests"].items():
         if guest["kind"] != "vm":
@@ -293,7 +356,7 @@ def forget_remade_vms(ctx: Context) -> None:
                     forget_host_key(ctx, address)
             if name == PBS and name in known:
                 forget_pbs(ctx, "tofu", "was made again")
-    path.write_text(json.dumps(now, indent=2) + "\n")
+    write_record(path, now)
 
 
 def forget_pbs(ctx: Context, stage: str, why: str) -> None:
