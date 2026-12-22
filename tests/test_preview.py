@@ -243,7 +243,7 @@ def test_only_rules_changing_restarts_the_routers_services_not_the_router(ctx, m
     assert by_name["operator"]["what"] == "again" and by_name["operator"]["restarts"] == []
     assert by_name["operator"]["restart_note"].startswith("Nothing in it restarts")
     assert by_name["operator"]["effect"] == "Nothing restarts" and by_name["operator"]["interrupts"] is False
-    assert router["effect"] == "Nftables and 2 more may restart" and router["interrupts"] is True
+    assert router["effect"] == "The firewall and the name server may restart" and router["interrupts"] is True
     assert by_name["factorio"]["what"] == "alone"
 
 
@@ -273,7 +273,7 @@ def test_a_pools_image_is_baked_again_when_it_is_a_week_old_or_its_settings_chan
     assert pool["what"] == "again" and pool["why"] == ["Its image is over 7 days old, so the run bakes it again."]
     assert pool["restart_note"] == preview.BAKES and pool["last"]["took_s"] == image["took_s"]
     assert pool["effect"] == preview.BAKES_SHORT and pool["interrupts"] is True
-    assert dispatcher["effect"] == "Nb-dispatcher may restart"
+    assert dispatcher["effect"] == "The CI dispatcher may restart"
     assert dispatcher["what"] == "again" and dispatcher["restarts"] == [{"what": "nb-dispatcher", "how": "restart"}]
     assert dispatcher["why"] == ["It stops taking jobs while the image of linux-runner is baked again."]
     assert found["counts"]["again"] == 2
@@ -578,7 +578,10 @@ def test_restarts_are_said_in_one_sentence():
     found = preview.Effects(
         [preview.Restart("the whole machine", "reboot"), preview.Restart("a", "restart"), preview.Restart("nginx", "reload")]
     )
-    assert note(found, True) == "The whole machine may restart; a may restart; nginx may reload its settings, which interrupts nothing."
+    assert (
+        note(found, True)
+        == "The whole machine may restart; a may restart; the web server may reload its settings, which interrupts nothing."
+    )
     assert "names every one" in note(preview.Effects([preview.Restart("a", "restart")], followed=False), True)
 
 
@@ -630,3 +633,20 @@ def test_a_waiting_update_says_which_machines_its_files_set_up_again(tmp_path):
     assert after["code"] is True and {m["what"] for m in after["machines"]} == {"alone"}
     # A commit this clone does not hold.
     assert preview.update(root, first, "0" * 40, ran, record) is None
+
+
+def test_every_program_a_playbook_restarts_has_a_name_the_owner_knows():
+    """Review says "The firewall may restart", never "Nftables"."""
+    root = applied.ANSIBLE
+
+    class Checkout:
+        paths = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+
+        def read(self, path):
+            return (root / path).read_text(errors="replace") if (root / path).is_file() else None
+
+    units = set()
+    for playbook in root.glob("*.yml"):
+        found = preview.read_roles(Checkout(), playbook.name)
+        units |= {r.what for task in found.tasks for r in preview.restarts_of(task)}
+    assert units - set(preview.PROGRAMS) == set() and "nftables" in units

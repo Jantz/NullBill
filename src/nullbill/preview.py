@@ -600,13 +600,58 @@ def _source_why(files: set[str] | None, what: str = "This version of NullBill") 
     return f"{what} sets it up differently: {count} of {_and(roles)} changed."
 
 
+# What a unit is to the owner; a row's data keeps the unit's own name. A
+# test holds that every unit a playbook can restart is here.
+PROGRAMS = {
+    "Remote Desktop": "Remote Desktop",
+    "factorio": "Factorio",
+    "forgejo": "Forgejo",
+    "grafana-server": "Grafana",
+    "jellyfin": "Jellyfin",
+    "litellm": "the model gateway",
+    "llama-server": "the local model",
+    "loki": "the log store",
+    "minecraft": "Minecraft",
+    "nb-alert-relay": "alert sending",
+    "nb-dispatcher": "the CI dispatcher",
+    "nb-log-shipper": "log shipping",
+    "nb-tls-tunnel": "Minecraft's way to Mojang",
+    "nb-tunnel": "the VPN tunnel",
+    "nftables": "the firewall",
+    "nginx": "the web server",
+    "nullbill-console": "the on-site screen",
+    "nullbill-dnsmasq@external": "the name server",
+    "nullbill-dnsmasq@internal": "the name server",
+    "postgres": "PostgreSQL",
+    "postgres without systemd": "PostgreSQL",
+    "prometheus": "Prometheus",
+    "prometheus-alertmanager": "the alert manager",
+    "prometheus-blackbox-exporter": "the reachability checks",
+    "qbittorrent": "qBittorrent",
+    "renewer": "certificate renewal",
+    "smbd": "the file shares",
+    "squid": "the egress proxy",
+    "ssh": "SSH",
+    "step-ca": "the certificate authority",
+    "tailscaled": "Tailscale",
+    "terraria": "Terraria",
+    "the service": "the program behind its certificate",
+    "the whole machine": "the whole machine",
+}
+
+
+def programs(found: Effects, how: str) -> list[str]:
+    """What restarts, reloads or reboots, in the owner's words, each once."""
+    return list(dict.fromkeys(PROGRAMS.get(r.what, r.what) for r in found.restarts if r.how == how))
+
+
 def restart_note(found: Effects, runs: bool) -> str:
     """One sentence on what a machine's reruns can restart."""
     if not runs:
         return ""
     if not found.restarts:
         return "Nothing in it restarts: no program has to start again for what changed."
-    groups = {how: [r.what for r in found.restarts if r.how == how] for how in ("reboot", "restart", "reload")}
+    groups = {how: programs(found, how) for how in ("reboot", "restart", "reload")}
     parts = []
     if groups["reboot"]:
         parts.append("the whole machine may restart")
@@ -637,11 +682,11 @@ def in_short(what: str, why: list[str], found: Effects, shorts: list[str]) -> tu
         return "; ".join(shorts), True
     if any(r.how == "reboot" for r in found.restarts):
         return "The whole machine may restart", True
-    units = [r.what for r in found.restarts if r.how == "restart"]
-    if not units:
+    names = programs(found, "restart")
+    if not names:
         return "Nothing restarts", False
-    first = units[0][0].upper() + units[0][1:]
-    return (f"{first} may restart" if len(units) == 1 else f"{first} and {len(units) - 1} more may restart"), True
+    said = _and(names) if len(names) <= 2 else f"{names[0]} and {len(names) - 1} more"
+    return f"{said[0].upper()}{said[1:]} may restart", True
 
 
 @dataclass
