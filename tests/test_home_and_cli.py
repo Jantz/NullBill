@@ -140,6 +140,23 @@ def test_apply_dry_run_renders_build(tmp_path, monkeypatch, capsys):
     assert "firewall/cluster.fw" in capsys.readouterr().out
 
 
+def test_a_setup_run_tells_the_host_what_still_waits(tmp_path, monkeypatch):
+    """An update the owner took with Update NullBill and Run setup went on
+    alerting that it waited for a yes, until the next night's work."""
+    from nullbill import nightly
+
+    order, ctx = [], object()
+    monkeypatch.setenv("NULLBILL_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "_load", lambda home: ({}, "{}"))
+    monkeypatch.setattr(cli, "build_plan", lambda model, facts: {})
+    monkeypatch.setattr(cli, "render_all", lambda plan, model: {})
+    monkeypatch.setattr(cli, "apply_context", lambda *a, **kw: ctx)
+    monkeypatch.setattr(cli, "run_apply", lambda c, only: order.append(("apply", c, only)))
+    monkeypatch.setattr(nightly, "write_metrics", lambda c, home: order.append(("metrics", c, home)))
+    assert main(["apply"]) == 0
+    assert order == [("apply", ctx, None), ("metrics", ctx, tmp_path)]
+
+
 @pytest.mark.skipif(Path("/etc/pve").exists(), reason="nullbill refuses to run on a PVE host")
 def test_apply_needs_a_target(tmp_path, monkeypatch, capsys):
     run = tmp_path / "probe" / "run1"

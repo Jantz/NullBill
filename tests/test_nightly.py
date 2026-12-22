@@ -672,6 +672,26 @@ def test_the_hosts_restart_waits_for_a_ci_job_and_a_shell(server):
     assert nightly.in_use(server.context())[demand] == "a film is playing"
 
 
+def test_downloads_that_are_only_shared_do_not_hold_the_night_up(server):
+    """A download client shares what it has for as long as it runs: on the
+    first real server that kept the host on an old kernel for good."""
+    server.config, server.fixture = games_config() | {"power": {"minecraft": {"run": "on-demand"}}}, "large"
+    plan = server.context().bare
+    script = (Path(__file__).parents[1] / "ansible/roles/qbittorrent/files/nb-torrents").read_text()
+    one, many = re.search(r'count\(up, "(.+?)", "(.+?)"\)', script).groups()
+    demand = next(iter(power.on_demand(plan)))
+    group = {"name": "x", "guests": [{"name": demand, "kind": "lxc", "state": "running"}]}
+    for shared in (f"1 {one}", f"361 {many}"):
+        server.host.rules = busy(server, "forgejo", shared)
+        server.host.rules["nb-power status"] = (0, json.dumps({"groups": [group | {"busy": [shared]}]}), "")
+        assert nightly.in_use(server.context()) == {}
+        # Whoever uses it besides still counts, in whichever order it is said.
+        both = f"{shared}\n{vmid(server, 'forgejo')} 1 download in progress"
+        server.host.rules = busy(server, "forgejo", both)
+        server.host.rules["nb-power status"] = (0, json.dumps({"groups": [group | {"busy": [shared, "a film is playing"]}]}), "")
+        assert nightly.in_use(server.context()) == {"forgejo": "1 download in progress", demand: "a film is playing"}
+
+
 def test_the_loop_that_asks_each_guest_runs_in_a_shell(tmp_path):
     fake = tmp_path / "pct"
     fake.write_text(

@@ -73,6 +73,8 @@ def cmd_plan(_args: argparse.Namespace) -> int:
 
 
 def cmd_apply(args: argparse.Namespace) -> int:
+    from nullbill import nightly
+
     home = nullbill_home()
     model, facts_bytes = _load(home)
     plan = build_plan(model, json.loads(facts_bytes))
@@ -104,6 +106,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
         # Changing LAN access is the host stage's work; it ends the LAN path,
         # so nothing runs after it in the same apply.
         run_apply(ctx, only="host" if args.close_lan or args.open_lan else args.stage)
+        # What waited for the owner's yes may have come with this run: the
+        # alert went on asking for it until the next night.
+        nightly.write_metrics(ctx, home)
     return 0
 
 

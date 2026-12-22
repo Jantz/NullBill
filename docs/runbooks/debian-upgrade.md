@@ -226,7 +226,8 @@ keep one off, disable it (`systemctl disable --now <service>` on the host).
 
 The host restarts at night only when a new kernel or microcode waits and
 all of this holds: nobody uses the server (players, a film, an SSH session,
-a CI job), no backup runs, the driver's module is built for the new kernel,
+a CI job, a download under way; finished downloads that are shared do not
+count), no backup runs, the driver's module is built for the new kernel,
 and with backups on, each guest's last backup is less than 26 hours old.
 Otherwise the next night tries again, and after a week of that the morning
 message says what stands in the way. After the restart NullBill checks that

@@ -272,6 +272,11 @@ def checked(night: Night, ctx: apply.Context) -> set[str]:
 # nb-busy's answer for a guest whose service has none of its own: another
 # guest's connection to PostgreSQL is no person's.
 CONNECTIONS = re.compile(r"\d+ connections?")
+# What the download client hands on to strangers is no person's use either,
+# and goes on by itself after a restart. On demand it still counts (a stop
+# would end it), but a client that shares all day kept the host from ever
+# restarting for a new kernel, and its own new versions out.
+SHARING = re.compile(r"\d+ finished downloads? (?:is|are) being shared")
 
 
 def in_use(ctx: apply.Context, names: list[str] | None = None) -> dict[str, str]:
@@ -286,8 +291,9 @@ def in_use(ctx: apply.Context, names: list[str] | None = None) -> dict[str, str]
         found = power.status(ctx.target, lambda _t, command: ctx.reach.host(command))
         for group in (found or {}).get("groups", []):
             for guest in group["guests"]:
-                if guest["name"] in guests and group.get("busy"):
-                    out[guest["name"]] = group["busy"][0]
+                why = [w for w in group.get("busy") or [] if not SHARING.fullmatch(w)]
+                if guest["name"] in guests and why:
+                    out[guest["name"]] = why[0]
         if found is None:
             out |= dict.fromkeys(sorted(demand.keys() & guests.keys())[:1], "the host does not say what runs on demand")
     ask = {str(g["vmid"]): n for n, g in guests.items() if n not in demand and g["kind"] == "lxc"}
@@ -298,8 +304,9 @@ def in_use(ctx: apply.Context, names: list[str] | None = None) -> dict[str, str]
             out.setdefault(next(iter(ask.values())), "the host does not answer")
         for line in said.splitlines() if rc == 0 else []:
             vmid, _, why = line.partition(" ")
-            if vmid in ask and why.strip() and not CONNECTIONS.fullmatch(why.strip()):
-                out.setdefault(ask[vmid], why.strip()[:120])
+            why = why.strip()
+            if vmid in ask and why and not (CONNECTIONS.fullmatch(why) or SHARING.fullmatch(why)):
+                out.setdefault(ask[vmid], why[:120])
     if pools:
         rc, said, _ = ctx.reach.host("qm list | awk '$3 == \"running\" { print $1 }'", timeout=60)
         up = [int(v) for v in said.split() if v.isdigit()] if rc == 0 else []
