@@ -28,6 +28,7 @@ NOT_SETUP = [
     "src/nullbill/web",
     "src/nullbill/agenttools.py",
     "src/nullbill/preview.py",
+    "src/nullbill/status.py",
     "src/nullbill/upgrade.py",
     "src/nullbill/version.py",
 ]

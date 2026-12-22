@@ -27,6 +27,8 @@ in_ct sops --version 2>/dev/null | grep -q 3.13.3 || fail "sops"
 in_ct age-keygen --version >/dev/null 2>&1 || fail "age"
 in_ct runuser -u nbagent -- /usr/local/bin/claude --version | grep -q "(Claude Code)" || fail "the page's agent CLI runs as nbagent"
 [ "$(in_ct stat -c %a /var/lib/nullbill-agent)" = 700 ] || fail "the agent's home is private"
+in_ct nullbill status >/tmp/status.log || { cat /tmp/status.log; fail "nullbill status before the first setup run"; }
+grep -q "^ok   the host answers$" /tmp/status.log || { cat /tmp/status.log; fail "nullbill status reaches the host"; }
 echo "ok   the page answers; the controller has its tools, a private home, and SSH to the host"
 
 # What apply adds when it closes the LAN: the host under its mgmt address.

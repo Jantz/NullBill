@@ -188,6 +188,19 @@ def cmd_verify(_args: argparse.Namespace) -> int:
     return 1 if counts["FAIL"] else 0
 
 
+def cmd_status(_args: argparse.Namespace) -> int:
+    from nullbill import status
+
+    home = nullbill_home()
+
+    def plan() -> dict:
+        model, facts_bytes = _load(home)
+        return build_plan(model, json.loads(facts_bytes))
+
+    found = status.looks(home, lambda: probe_target(home), plan, ssh_run)
+    return status.report(found, say=lambda line: print(line, flush=True))
+
+
 def cmd_upgrade(args: argparse.Namespace) -> int:
     from nullbill.upgrade import upgrade
 
@@ -252,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     apply.set_defaults(func=cmd_apply)
     verify = sub.add_parser("verify", help="probe allowed and denied flows from each zone and the LAN; exits 1 on FAIL")
     verify.set_defaults(func=cmd_verify)
+    status = sub.add_parser("status", help="what works and what to put right first, in a few seconds; for when the page does not open")
+    status.set_defaults(func=cmd_status)
     upgrade = sub.add_parser("upgrade", help="move this controller's NullBill to main's newest commit and restart the page")
     upgrade.add_argument("--only-pins", action="store_true", help="refuse an update that changes more than pinned versions (the nightly's)")
     upgrade.add_argument("--to", metavar="COMMIT", help="move to this commit of main's, not further")

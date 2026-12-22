@@ -143,6 +143,22 @@ no longer works.
   (`{job="commands"}` for every agent command, `{job="auth"}` for SSH
   sign-ins).
 
+## When the page does not open
+
+Try it over Tailscale and, unless your home network is closed to it, at its
+address there. If neither opens, sign in at the server's own screen as
+`root` and run (2002 is the NullBill container's number; Proxmox lists it
+as `nullbill`):
+
+```sh
+pct exec 2002 -- nullbill status
+```
+
+In a few seconds it says what works, what does not, and at the end what to
+put right first, with the command for it. It changes nothing. If it says
+nothing is wrong, the way from your device is what is broken: its own
+connection, or the Tailscale app on it.
+
 ## Free memory without deleting anything
 
 A workload you use now and then can run **on demand**: it stays installed,

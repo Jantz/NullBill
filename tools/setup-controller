@@ -93,6 +93,16 @@ json.dump(managed_settings(sys.argv[1]), sys.stdout, indent=2)' "$home" >/etc/cl
 chmod 0644 /etc/claude-code/managed-settings.json.tmp
 mv /etc/claude-code/managed-settings.json.tmp /etc/claude-code/managed-settings.json
 
+# `nullbill` as a command here, so that `pct exec <vmid> -- nullbill status`
+# at the host's own screen says what is wrong when the page does not open.
+if [ "$root" = /opt/nullbill ]; then
+  cat >/usr/local/bin/nullbill <<EOF
+#!/bin/sh
+NULLBILL_HOME=\${NULLBILL_HOME:-$home} exec $root/venv/bin/nullbill "\$@"
+EOF
+  chmod 0755 /usr/local/bin/nullbill
+fi
+
 install -d -m 0700 "$home" /root/.ssh
 if [ ! -f /root/.ssh/id_ed25519 ]; then
   ssh-keygen -q -t ed25519 -N '' -C "nullbill@$(hostname)" -f /root/.ssh/id_ed25519

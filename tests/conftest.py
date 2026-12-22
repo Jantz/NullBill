@@ -138,7 +138,7 @@ def tailscale_status(addrs: list[str] | None = None, backend: str = "Running", p
 
     if addrs is None:
         addrs = [f"{HOME_PUBLIC}:{TAILSCALE_PORT}", f"10.42.6.11:{TAILSCALE_PORT}", f"[2001:db8::11]:{TAILSCALE_PORT}"]
-    status = {"BackendState": backend, "Self": {"DNSName": "nullbill.example-tailnet.ts.net.", "Addrs": addrs}}
+    status = {"BackendState": backend, "Self": {"DNSName": "nullbill.example-tailnet.ts.net.", "Online": True, "Addrs": addrs}}
     named = [{"TailscaleIPs": [f"100.64.0.{i + 2}", f"fd7a:115c:a1e0::{i + 2}"]} | peer for i, peer in enumerate(peers or [])]
     return json.dumps(status | {"Peer": {f"nodekey:{i:064x}": peer for i, peer in enumerate(named)}})
 
