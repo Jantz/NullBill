@@ -85,7 +85,17 @@
 <div id="gate" class="gate">
   <div class="gate-box">
     <div class="gate-brand"><svg class="logo" aria-hidden="true"><use href="#i-null"/></svg><span>NullBill</span></div>
-    <p id="loading" class="loading"><span class="spin" aria-hidden="true"></span> Loading…</p>
+    <p id="loading" class="loading"><span class="spin" aria-hidden="true"></span> <span id="loading-text">Loading…</span></p>
+    <section id="offline" aria-labelledby="offline-title" hidden>
+      <h1 id="offline-title">The server does not answer</h1>
+      <p class="help" id="offline-why"></p>
+      <ul class="facts" id="offline-hints">
+        <li><b>Not at home?</b> Tailscale must be on, on this device.</li>
+        <li><b>Just updated or restarted?</b> It is back in about a minute.</li>
+        <li><b>Neither?</b> Look whether the server has power and its network cable.</li>
+      </ul>
+      <div class="row"><button type="button" class="btn primary" id="offline-retry">Try again</button></div>
+    </section>
     <section id="login" aria-labelledby="login-title" hidden>
       <h1 id="login-title">Sign in</h1>
       <p id="login-hint" class="help"></p>
@@ -139,7 +149,6 @@
     </ul>
     <div class="side-foot">
       <a class="version" id="version-line" href="#updates" hidden></a>
-      <p id="conn" class="conn" role="status" hidden><span class="dot bad" aria-hidden="true"></span><span id="conn-text">Not connected</span></p>
       <button type="button" class="side-btn" id="account" aria-haspopup="menu" aria-expanded="false"><svg class="icon" aria-hidden="true"><use href="#i-cog"/></svg><span>Preferences</span><svg class="icon end" aria-hidden="true"><use href="#i-chevron-down"/></svg></button>
     </div>
   </nav>
@@ -152,6 +161,7 @@
       <span class="run-mark" aria-hidden="true"></span>
       <span class="run-text"><span id="run-title">No runs yet</span><span id="run-sub" class="run-sub"></span></span>
     </a>
+    <p id="conn" class="conn" role="status" hidden><span class="dot bad" aria-hidden="true"></span><span id="conn-text"></span></p>
     <div class="top-actions">
       <button type="button" class="btn ghost" id="guide-btn" aria-haspopup="dialog" hidden><span class="ring" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/><circle class="ring-fill" cx="10" cy="10" r="8"/></svg></span><span class="vh-phone">Setup guide</span><span class="guide-frac" id="guide-frac" aria-hidden="true"></span><span class="sr-only" id="guide-count"></span></button>
       <a class="btn ghost update-btn" id="update-btn" href="#updates" hidden><svg class="icon" aria-hidden="true"><use href="#i-update"/></svg><span class="vh-phone">Update</span><span class="count run" id="update-count"></span></a>
@@ -336,7 +346,7 @@
 
     <!-- Alerts -->
     <section class="view" id="view-alerts" data-title="Alerts" aria-labelledby="h-alerts" hidden>
-      <header class="page-head"><div><h1 id="h-alerts" tabindex="-1">Alerts</h1><p class="page-sub">What is firing now, and where alerts go.</p></div></header>
+      <header class="page-head"><div><h1 id="h-alerts" tabindex="-1">Alerts</h1><p class="page-sub">What is firing, what fired this week, and where alerts go.</p></div></header>
       <section class="block" aria-labelledby="h-firing">
         <div class="block-head"><h2 id="h-firing">Firing now</h2><span class="meta" id="firing-meta"></span></div>
         <p id="firing-empty" class="empty-line"></p>
@@ -344,6 +354,14 @@
           <caption class="sr-only">Firing alerts</caption>
           <thead><tr><th scope="col" class="hide-phone">Severity</th><th scope="col">Alert</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
           <tbody id="firing-rows"></tbody></table></div>
+      </section>
+      <section class="block" aria-labelledby="h-fired" id="fired" hidden>
+        <div class="block-head"><h2 id="h-fired">Last 7 days</h2></div>
+        <p id="fired-empty" class="empty-line"></p>
+        <div class="table-wrap" id="fired-table" hidden><table class="table dense fired">
+          <caption class="sr-only">Alerts that fired in the last 7 days, the newest first</caption>
+          <thead><tr><th scope="col">Alert</th><th scope="col">Last fired</th><th scope="col" class="num">Times</th><th scope="col" class="num">In all</th></tr></thead>
+          <tbody id="fired-rows"></tbody></table></div>
       </section>
       <section class="block" aria-labelledby="h-delivery">
         <div class="block-head"><h2 id="h-delivery">Delivery</h2></div>
@@ -434,8 +452,9 @@
               </div>
             </fieldset>
             <fieldset class="group" data-group="own"><legend>Your own services <span class="count"></span></legend>
-              <p class="help">Any other program, in a guest of its own with firewall, updates, monitoring and backups. The agent writes its setup script; nothing is saved before you approve it. <button type="button" class="linkish" id="own-ask">Ask the agent to add one</button></p>
+              <p class="help">Any other program, in a guest of its own with firewall, updates, monitoring and backups. The agent writes its setup script; nothing is saved before you approve it.</p>
               <div class="opts" id="own-rows"></div><button type="button" class="btn ghost small opts-more" hidden></button>
+              <div class="row game-add-row"><button type="button" class="btn small" id="own-ask"><svg class="icon" aria-hidden="true"><use href="#i-agent"/></svg>Ask the agent to add one</button></div>
             </fieldset>
             <fieldset class="group" data-group="extras"><legend>Extras</legend><div class="opts" id="extra-rows"></div></fieldset>
             <fieldset class="group" id="core-group" hidden><legend>Core servers</legend>
@@ -563,12 +582,12 @@
 
     <!-- Updates -->
     <section class="view" id="view-updates" data-title="Updates" aria-labelledby="h-updates" hidden>
-      <header class="page-head"><div><h1 id="h-updates" tabindex="-1">Updates</h1><p class="page-sub">NullBill's own version and the systems' security updates.</p></div></header>
+      <header class="page-head"><div><h1 id="h-updates" tabindex="-1">Updates</h1><p class="page-sub">What runs here, what is newer, and what installs by itself.</p></div></header>
       <p class="note" id="updates-none" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>This NullBill was not installed with install.sh, so the page cannot update it. Update it the way you installed it.</span></p>
       <div class="settings" id="updates-body">
         <div class="setting">
           <div class="setting-text"><h2>NullBill</h2>
-            <p>Every night the server asks each program's maker for its newest stable release and installs it, with a copy of each guest first and a way back if a check fails. A big version jump waits for your yes.</p></div>
+            <p>This page and what sets up your server. A change to its own code installs only when you press Update NullBill.</p></div>
           <div class="setting-control">
             <dl class="props compact"><div><dt>Version</dt><dd id="version-current"></dd></div><div><dt>Newest</dt><dd id="version-newest"></dd></div></dl>
             <div class="row">
@@ -576,23 +595,9 @@
               <button type="button" class="btn" id="update-check"><span>Check for updates</span></button>
               <p class="feedback" id="update-result" role="status"></p>
             </div>
-            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" data-part="pins" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>New program versions every night</span></label>
-            <label class="switch-row"><input type="checkbox" id="nightly-host" role="switch" data-part="host" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Proxmox updates on the host every night</span></label>
-            <label class="switch-row"><input type="checkbox" id="nightly-reboot" role="switch" data-part="reboot" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Restart the host when an update needs it</span></label>
-            <div class="help" id="nightly-last" hidden></div>
-            <p class="feedback" id="nightly-result" role="status"></p>
-          </div>
-          <div class="setting-wide" id="own-pending" hidden>
-            <h3 class="mini-head" id="own-pending-title">Waits for your yes</h3>
-            <ul class="changes" id="own-pending-list" aria-labelledby="own-pending-title"></ul>
-            <p class="feedback" id="own-pending-result" role="status"></p>
-          </div>
-          <div class="setting-wide" id="own-installed" hidden>
-            <h3 class="mini-head" id="own-installed-title">Newer here than in this NullBill</h3>
-            <ul class="changes" id="own-installed-list" aria-labelledby="own-installed-title"></ul>
           </div>
           <div class="setting-wide" id="update-available" hidden>
-            <p class="note" id="update-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>It changes NullBill's own code, so it waits for you to press Update NullBill. Only new versions install at night.</span></p>
+            <p class="note" id="update-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>It changes NullBill's own code, so it waits for you.</span></p>
             <div id="update-steps" hidden>
               <h3 class="mini-head" id="update-steps-title">Versions it moves</h3>
               <p class="note" id="update-asks" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span id="update-asks-text"></span></p>
@@ -610,6 +615,24 @@
               <div class="review-names" id="update-effect-alone" hidden><h4 id="update-effect-alone-title"></h4><ul id="update-effect-alone-names" aria-labelledby="update-effect-alone-title"></ul></div>
               <p class="note" id="update-effect-code" hidden><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>This update also changes how NullBill plans, which can add to this list. After updating, Setup, Review and run says exactly, before you start.</span></p>
             </div>
+          </div>
+        </div>
+        <div class="setting">
+          <div class="setting-text"><h2>Every night</h2>
+            <p>The server asks each program's maker for the newest stable release and installs it. Each guest is copied first and put back if a check fails. A big jump waits for your yes.</p></div>
+          <div class="setting-control">
+            <label class="switch-row"><input type="checkbox" id="nightly" role="switch" data-part="pins" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>New program versions</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-host" role="switch" data-part="host" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Proxmox updates on the host</span></label>
+            <label class="switch-row"><input type="checkbox" id="nightly-reboot" role="switch" data-part="reboot" aria-describedby="nightly-result"><span class="switch" aria-hidden="true"></span><span>Restart the host when an update needs it</span></label>
+            <div class="help" id="nightly-last" hidden></div>
+            <p class="feedback" id="nightly-result" role="status"></p>
+          </div>
+          <div class="setting-wide" id="programs" hidden>
+            <div class="table-wrap"><table class="table dense programs" aria-labelledby="programs-title">
+              <caption class="sr-only">Each program that runs on the server, its version, and a newer one that waits.</caption>
+              <thead><tr><th scope="col" id="programs-title">Program</th><th scope="col">Version</th><th scope="col" class="prog-next">Newer version</th><th scope="col" class="actions"><span class="sr-only">Install</span></th></tr></thead>
+              <tbody id="programs-rows"></tbody></table></div>
+            <p class="feedback" id="programs-result" role="status"></p>
           </div>
         </div>
         <div class="setting">
@@ -708,7 +731,9 @@
         <div id="people-drift" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
           <span>Tailscale's access policy is not the one this page made: someone changed it in Tailscale, or a change did not arrive. Until it is sent again, people may open more or less than listed here.</span>
           <button type="button" class="btn small" id="people-sync">Send to Tailscale</button></div>
-        <p id="people-error" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg><span></span></p>
+        <div id="people-error" class="note warn" hidden><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>
+          <div><p id="people-error-text"></p><details class="disclosure small"><summary>What Tailscale said</summary><p id="people-error-why"></p></details></div>
+          <button type="button" class="btn small" id="people-client" hidden>Replace the client</button></div>
         <div id="people-strangers"></div>
         <div class="toolbar">
           <button type="button" class="btn primary" id="person-add"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>Add a person</button>
@@ -760,7 +785,10 @@
         <div class="settings">
           <form id="ssh-form" class="setting" novalidate>
             <div class="setting-text"><h2>Your public keys</h2>
-              <p>One per line, as in the <code>.pub</code> file. To make one on your device, run <code>ssh-keygen -t ed25519</code>, then show it with <code>cat ~/.ssh/id_ed25519.pub</code> (on Windows, in PowerShell: <code>type $env:USERPROFILE\.ssh\id_ed25519.pub</code>).</p></div>
+              <p>One per line, as in the <code>.pub</code> file.</p>
+              <details class="disclosure small"><summary>How to make one</summary>
+                <ol class="mini-steps"><li>On your device, run <code>ssh-keygen -t ed25519</code>.</li>
+                  <li>Show the public key and paste it here:<br><code>cat ~/.ssh/id_ed25519.pub</code><br>On Windows, in PowerShell:<br><code>type $env:USERPROFILE\.ssh\id_ed25519.pub</code></li></ol></details></div>
             <div class="setting-control">
               <label class="field"><span class="label">Public keys</span><textarea id="ssh-keys" rows="4" autocomplete="off" spellcheck="false" placeholder="ssh-ed25519 AAAA… you@laptop" aria-describedby="ssh-result"></textarea></label>
               <div class="row"><button type="submit" class="btn">Save keys</button><p class="feedback" id="ssh-result" role="status"></p></div>
@@ -770,7 +798,7 @@
       </section>
 
       <section class="tabpanel" id="sec-lan" role="tabpanel" aria-labelledby="tab-lan" hidden>
-        <dl class="props compact"><div><dt>Status</dt><dd id="lan-state"></dd></div></dl>
+        <dl class="props compact"><div><dt>Status</dt><dd id="lan-state"></dd></div><div id="way-in-row" hidden><dt>Tailscale</dt><dd id="way-in"></dd></div></dl>
         <p class="help" id="lan-status"></p>
         <div class="row">
           <button type="button" class="btn primary" data-action="close-lan" id="lan-close"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span>Close to the home network</span></button>
@@ -778,6 +806,17 @@
           <button type="button" class="btn" data-action="open-lan" id="lan-open"><svg class="icon" aria-hidden="true"><use href="#i-unlock"/></svg><span>Reopen to the home network</span></button>
           <p class="feedback" id="lan-result" role="status"></p>
         </div>
+        <div class="settings" id="fallback" hidden>
+          <div class="setting">
+            <div class="setting-text"><h2 id="h-fallback">When Tailscale is down</h2>
+              <p>The server repairs it by itself and tells your phone. If that takes longer than this, the page and Proxmox's web page open on your home network, and close again once Tailscale is back.</p></div>
+            <div class="setting-control">
+              <label class="field narrow"><span class="label">Open at home</span><select id="fallback-minutes" aria-describedby="fallback-result"></select></label>
+              <p class="feedback" id="fallback-result" role="status"></p>
+            </div>
+          </div>
+        </div>
+        <details class="disclosure" id="way-in-events" hidden><summary>What the server did for the way in</summary><ul class="facts" id="way-in-list"></ul></details>
         <details class="disclosure"><summary>How closing works</summary><p class="help">Once this page opens over Tailscale, close Proxmox's web UI and SSH to your home network. Then press <b>Keep it closed</b> here, over Tailscale, within <span id="lan-minutes">15</span> minutes, or the server opens it again by itself, so a mistake cannot lock you out.</p></details>
       </section>
 
@@ -880,6 +919,15 @@
             </div>
           </div>
 
+          <form class="setting" id="notes-form" novalidate>
+            <div class="setting-text"><h2 id="h-notes">What it remembers</h2>
+              <p>Facts about this server that the agent takes into every conversation. Ask it to remember something, or write it here.</p></div>
+            <div class="setting-control">
+              <label class="field"><span class="label">Notes</span><textarea id="agent-notes" rows="4" maxlength="20000" placeholder="- The games are for the weekend; stop them on Mondays." aria-describedby="notes-result"></textarea></label>
+              <div class="row"><button type="submit" class="btn">Save notes</button><p class="feedback" id="notes-result" role="status"></p></div>
+            </div>
+          </form>
+
           <div class="setting" id="sec-powers">
             <div class="setting-text"><h2 id="h-powers">Operator agent</h2>
               <p id="powers-what">A second agent for long work. With root it can run any command on Proxmox, setup and updates; each is announced on your phone. Off removes its key at once.</p></div>
@@ -922,12 +970,13 @@
       <div id="agent-log" role="tabpanel" aria-labelledby="tab-log">
         <div class="toolbar">
           <label class="filter"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg><span class="sr-only">Filter the log</span><input id="log-filter" type="search" placeholder="Filter" autocomplete="off"></label>
-          <p class="meta">Each action is written here before it runs. Commands on Proxmox also go to its journal as <code>nb-cmd</code>.</p>
+          <span class="meta" id="log-count"></span>
           <button type="button" id="log-refresh" class="btn small push">Refresh</button>
         </div>
         <div class="table-wrap"><table class="table log-table"><caption class="sr-only">What the agent did, newest first</caption>
-          <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">What</th><th scope="col" class="hide-phone">By</th><th scope="col" class="hide-phone">Tier</th></tr></thead>
+          <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">What</th><th scope="col" class="hide-phone">By</th><th scope="col" class="hide-phone">Kind</th></tr></thead>
           <tbody id="log-rows"></tbody></table></div>
+        <p class="hint log-hint" id="log-hint">Each action is written here before it runs. Commands on Proxmox also go to its journal as <code>nb-cmd</code>.</p>
       </div>
     </section>
   </main>

@@ -15,5 +15,18 @@ docker build -q -t nullbill-pve-firewall "$out/context" >/dev/null
 tools/render-fixtures "$out/build" >/dev/null
 for cls in small mid large large-legacy large-games large-custom large-torrents large-torrents-home mid-desktop; do
   echo "$cls:"
+  python3 - "$out/build/$cls/firewall" <<'PY'
+import sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+loader = SourceFileLoader("nb_lifeline", "ansible/roles/host_baseline/files/nb-lifeline")
+nb = module_from_spec(spec_from_loader("nb_lifeline", loader))
+sys.dont_write_bytecode = True
+loader.exec_module(nb)
+firewall = Path(sys.argv[1])
+(firewall / "cluster-home.fw").write_text(nb.opened((firewall / "cluster.fw").read_text(), ["192.168.1.0/24"]))
+PY
   docker run --rm -v "$out/build/$cls/firewall:/fw:ro" nullbill-pve-firewall /fw
 done

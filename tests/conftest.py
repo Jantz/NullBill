@@ -60,7 +60,7 @@ def service_answers(plan: dict, wrong: str = "") -> dict[str, str]:
     the check labelled `wrong` gets a wrong answer."""
     import shlex
 
-    from nullbill import ci, direct, forge, llm, media, monitor, names
+    from nullbill import ci, direct, forge, lifeline, llm, media, monitor, names
     from nullbill.render import strip_notes
 
     bare = strip_notes(plan)
@@ -87,6 +87,15 @@ def service_answers(plan: dict, wrong: str = "") -> dict[str, str]:
         # The home router opened the port, unless this is the wrong answer.
         state = portmap_state(method=None, external=None, why={"UPnP": "no answer"}) if wrong == direct.LABEL else None
         answers |= direct_answers(bare, state)
+    faults = ["no address from the home router"] if wrong == lifeline.LEGS else []
+    seen = {"at": None, "up": True, "home": None, "page": {"home": "192.0.2.30"}}
+    seen["vpn"] = {"online": True, "unrouted": ["10.42.1.0/24"] if wrong == lifeline.ROUTES else []}
+    seen["router"] = {"running": True, "answers": True, "faults": faults}
+    answers |= {
+        lifeline.INSTALLED: "active\n",
+        lifeline.LOOK: json.dumps(seen) + "\n",
+        lifeline.knock("192.0.2.30"): "open 22\n" if wrong == lifeline.ONLY_PAGE else "",
+    }
     return answers
 
 

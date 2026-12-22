@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import re
+import signal
 import socket
 import ssl
 import stat
@@ -26,6 +27,7 @@ from nullbill import applied, apply, browserca, direct, localpins, preview, rele
 from nullbill.errors import NullBillError, Refused
 from nullbill.model import build_model
 from nullbill.probe import parse
+from nullbill.tailscale import ClientRefused
 from nullbill.web import progress
 from nullbill.web import server as web
 
@@ -142,6 +144,7 @@ def site(tmp_path, monkeypatch):
     app, client, server = start_site(tmp_path, monkeypatch)
     yield app, client
     server.shutdown()
+    end_jobs(app)
 
 
 @pytest.fixture
@@ -154,6 +157,31 @@ def installed(tmp_path, monkeypatch):
     app, client, server = start_site(tmp_path, monkeypatch, repo=checkout)
     yield app, client, work
     server.shutdown()
+    end_jobs(app)
+
+
+def end_jobs(app):
+    """What a test that failed half way left running: some wait for a file
+    that only the rest of their test would have written."""
+    for job in app.jobs.values():
+        if job.process is not None and job.process.poll() is None:
+            for pid in [*web.descendants(job.process.pid), job.process.pid]:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            job.process.wait(10)
+
+
+def until(check, what="it", seconds=60):
+    """check()'s answer once it has one. By the clock, as wait."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        found = check()
+        if found:
+            return found
+        real_sleep(0.02)
+    raise AssertionError(f"{what} did not happen in {seconds} seconds")
 
 
 def restarted(app):
@@ -161,7 +189,7 @@ def restarted(app):
     the same home, serving the same clients."""
     app.jobs.clear()
     app.sessions.clear()
-    app.version_seen = None
+    app.memo.forget("version")
     app.load_jobs()
     app.load_sessions()
 
@@ -382,7 +410,7 @@ def test_parallel_sign_ins_get_no_more_guesses_and_two_password_checks_at_once(s
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
+        thread.join(60)
     assert seen["calls"] <= web.LOCKOUT_FAILURES and seen["most"] <= web.PASSWORD_CHECKS
     assert outcomes.count(None) == seen["calls"] and len(app.failures["192.168.1.40"]) == seen["calls"]
     assert all("paused" in o or "busy" in o for o in outcomes if o is not None)
@@ -412,7 +440,7 @@ def test_a_sign_in_waiting_for_a_password_check_is_told_to_try_again(site, monke
     assert not app.failures.get("127.0.0.1")
     go.set()
     for thread in held:
-        thread.join()
+        thread.join(60)
     assert len(app.failures["192.168.1.50"]) == web.PASSWORD_CHECKS
 
 
@@ -1032,8 +1060,7 @@ def test_a_hung_run_is_stopped_with_everything_under_it(site, tmp_path, monkeypa
     app.command = [sys.executable, str(hung)]
     monkeypatch.setattr(web, "STOP_WAIT_S", 1)
     job = setup(client)[1]
-    while not pids.exists() or not pids.read_text():
-        time.sleep(0.05)
+    until(lambda: pids.exists() and pids.read_text(), "the run's child")
     grandchild = int(pids.read_text())
     status, view = client.call(f"/api/jobs/{job['id']}/stop", {})
     assert status == 200
@@ -1052,6 +1079,37 @@ def test_a_hung_run_is_stopped_with_everything_under_it(site, tmp_path, monkeypa
     # The next run starts.
     app.command = [sys.executable, "-c", "print('ran')"]
     assert wait(client, client.call("/api/jobs", {"action": "verify"})[1]["id"])["state"] == "done"
+
+
+def test_two_saves_at_once_keep_both(site, monkeypatch):
+    """Each save reads config.yaml, changes its part and writes all of it."""
+    app, client = site
+    sign_in(app, client)
+    assert client.call("/api/choices", {"workloads": ["dev"], "backups": False, "owner_login": "owner@github"})[0] == 200
+    write, both = app._write_config, threading.Barrier(2)
+
+    def slowly(config):
+        # Meets the other save here if it can get this far beside this one.
+        try:
+            both.wait(timeout=0.5)
+        except threading.BrokenBarrierError:
+            pass
+        write(config)
+
+    monkeypatch.setattr(app, "_write_config", slowly)
+    key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEc0ZlZ3bXJxSnZkUXJ5bWhPbWpTd2hKZ1RkUWZhWmJj laptop"
+    saves = [
+        threading.Thread(target=app.save_ssh_keys, args=({"keys": key},)),
+        threading.Thread(target=app.save_port_mapping, args=({"enabled": False},)),
+    ]
+    for thread in saves:
+        thread.start()
+    for thread in saves:
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+    config = app.config()
+    assert config["tailnet"]["port_mapping"] is False
+    assert [person["ssh_keys"] for person in config["people"].values()] == [[key]]
 
 
 def test_stopping_needs_a_session(site):
@@ -1500,7 +1558,15 @@ def test_closing_the_lan_needs_the_page_over_tailscale_and_then_shuts_the_lan_ou
     vpn = {"address": "10.42.6.11"}
     monkeypatch.setattr(app, "network", lambda: ("10.42.0.0/16", vpn["address"]))
     state = client.call("/api/state")[1]["lan"]
-    assert state == {"state": "open", "via_vpn": False, "minutes": 15, "left_s": None, "lapsed": None}
+    assert state == {
+        "state": "open",
+        "via_vpn": False,
+        "minutes": 15,
+        "left_s": None,
+        "lapsed": None,
+        "opened": None,
+        "fallback_minutes": 30,
+    }
     status, job = client.call("/api/jobs", {"action": "close-lan"})
     assert status == 200 and job["args"] == ["apply", "--close-lan"]
     assert wait(client, job["id"])["state"] == "done"
@@ -1518,6 +1584,13 @@ def test_closing_the_lan_needs_the_page_over_tailscale_and_then_shuts_the_lan_ou
     status, body = client.call("/")
     assert status == 403 and "open it over Tailscale" in body
     assert client.call("/api/login", {"secret": "x"})[0] == 403
+    # Tailscale is down and the host opened it here for now (lifeline.py):
+    # the page asks for the password as ever, until the host's mark runs out.
+    app.home_mark = app.home / "nullbill-home-open"
+    app.home_mark.write_text(json.dumps({"since": 0, "until": time.time() + 60, "why": "tailscale"}))
+    assert client.call("/")[0] == 200 and client.call("/api/login", {"secret": "x"})[0] == 401
+    app.home_mark.write_text(json.dumps({"since": 0, "until": time.time() - 1, "why": "tailscale"}))
+    assert client.call("/")[0] == 403
     monkeypatch.setattr(app, "network", lambda: ("127.0.0.0/8", "127.0.0.1"))
     assert client.call("/api/state")[1]["lan"]["state"] == "closed"
 
@@ -1562,7 +1635,7 @@ def test_the_ci_images_are_baked_again_each_sunday_night(site, tmp_path):
     assert app.scheduled(sunday - 3600) is None
     job = app.scheduled(sunday)
     assert job.action == "rebake-ci" and job.args == ["apply", "--stage", "ci"]
-    job.process.wait()
+    job.process.wait(60)
     # Once a week, and not while another job runs.
     assert app.scheduled(sunday + 600) is None
     next_week = sunday + 7 * 86400
@@ -1572,7 +1645,7 @@ def test_the_ci_images_are_baked_again_each_sunday_night(site, tmp_path):
     busy = app.start("verify")
     assert app.scheduled(next_week) is None
     busy.process.kill()
-    busy.process.wait()
+    busy.process.wait(60)
     app.command = command
     assert app.scheduled(next_week + 1800).args == ["apply", "--stage", "ci"]
 
@@ -1636,8 +1709,7 @@ def test_a_remote_agent_gets_the_same_verify_only_api_through_the_vpn_guest(site
     agent.bearer = made["token"]
     status, job = agent.call("/api/agent/verify", {})
     assert status == 200 and job["args"] == ["verify"]
-    while agent.call(f"/api/agent/jobs/{job['id']}")[1]["state"] == "running":
-        time.sleep(0.05)
+    until(lambda: agent.call(f"/api/agent/jobs/{job['id']}")[1]["state"] != "running", "the end of verify")
     assert json.loads((app.home / "jobs" / f"{job['id']}.json").read_text())["by"] == "remote:laptop"
     # Verify only, as for the operator.
     assert agent.call("/api/jobs", {"action": "apply"})[0] == 401
@@ -1664,8 +1736,7 @@ def test_a_job_outlives_a_restart_of_the_page_and_shows_again(tmp_path):
     slow = [sys.executable, "-c", "import sys, time; time.sleep(2 if '--stage' in sys.argv else 0); print('ran')"]
     first = web.App(home, command=slow)
     done = first.start("verify")
-    while done.state() == "running":
-        time.sleep(0.05)
+    until(lambda: done.state() != "running", "the end of the run")
     running = first.start("apply", stage="verify")
     # A new server, as after a restart: it finds both jobs from their files.
     again = web.App(home, command=slow)
@@ -1674,10 +1745,9 @@ def test_a_job_outlives_a_restart_of_the_page_and_shows_again(tmp_path):
     assert again.jobs[running.id].state() == "running"
     with pytest.raises(web.NullBillError, match="still running"):
         again.start("verify")
-    while again.jobs[running.id].state() == "running":
-        time.sleep(0.05)
+    until(lambda: again.jobs[running.id].state() != "running", "the end of the other run")
     assert again.jobs[running.id].rc == 0 and "ran" in again.job_view(again.jobs[running.id])["text"]
-    running.process.wait()
+    running.process.wait(60)
     # A job whose process is gone without a recorded exit code shows as failed.
     (home / "jobs" / f"{done.id}.rc").unlink()
     lost = web.App(home, command=slow)
@@ -2192,7 +2262,12 @@ def test_a_person_added_before_the_first_setup_run_waits_for_it(site):
     api = with_tailscale(app, client)
     view = client.call("/api/people")[1]
     assert [p["name"] for p in view["people"]] == ["owner"] and view["limit"] == {"used": 1, "max": 6}
-    assert view["tailscale"] == {"waits": "People you add now get their access with the first setup run.", "in_place": None, "error": None}
+    assert view["tailscale"] == {
+        "waits": "People you add now get their access with the first setup run.",
+        "in_place": None,
+        "error": None,
+        "refused": False,
+    }
     assert {"forgejo", "model-gateway"} <= {s["name"] for s in view["shareable"]}
     status, saved = client.call("/api/people", FRIEND)
     assert status == 200 and saved["added"] and saved["message"] == "alex added. It takes effect with the next setup run."
@@ -2217,7 +2292,7 @@ def test_a_person_added_after_setup_is_in_force_at_once(site):
     os.utime(config, (started - 60, started - 60))
     status, saved = client.call("/api/people", FRIEND)
     assert status == 200 and saved["message"] == "alex added. In force now."
-    assert saved["tailscale"] == {"waits": None, "in_place": True, "error": None}
+    assert saved["tailscale"] == {"waits": None, "in_place": True, "error": None, "refused": False}
     # Tailscale has it, so it is no choice that waits for a setup run.
     assert client.call("/api/state")[1]["config_changed"] is False
     (policy,) = api.pushes
@@ -2334,6 +2409,10 @@ def test_a_policy_changed_in_tailscale_is_seen_and_put_back(site):
     api.devices = lambda: (_ for _ in ()).throw(web.TailscaleError("Tailscale did not answer"))
     view = client.call("/api/people?fresh=1")[1]
     assert view["tailscale"]["error"] == "Tailscale did not answer" and view["people"][0]["devices"] is None
+    assert view["tailscale"]["refused"] is False
+    # A client Tailscale no longer takes is the owner's to replace.
+    api.devices = lambda: (_ for _ in ()).throw(ClientRefused("Tailscale refused the OAuth client (401 invalid)"))
+    assert client.call("/api/people?fresh=1")[1]["tailscale"]["refused"] is True
 
 
 def test_people_and_jobs_wait_for_each_other(site, tmp_path):

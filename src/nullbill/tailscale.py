@@ -40,7 +40,11 @@ class TailscaleError(NullBillError):
         self.reasons = list(reasons or messages)
 
 
-class MissingScope(TailscaleError):
+class ClientRefused(TailscaleError):
+    """The saved OAuth client is of no use as it is: a new one is."""
+
+
+class MissingScope(ClientRefused):
     """The OAuth client was made without a scope the call needs."""
 
 
@@ -68,7 +72,7 @@ class Tailnet:
             )
             status, _, data = self._call("POST", "oauth/token", form.encode(), {"Content-Type": "application/x-www-form-urlencoded"})
             if status != 200:
-                raise TailscaleError(
+                raise ClientRefused(
                     f"Tailscale refused the OAuth client ({status} {_message(data)}); make a new one and paste it on the page"
                 )
             self.token = json.loads(data)["access_token"]

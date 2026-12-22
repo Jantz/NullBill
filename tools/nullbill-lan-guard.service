@@ -1,0 +1,15 @@
+[Unit]
+Description=NullBill: only the page answers the home network
+DefaultDependencies=no
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nullbill/lan-guard.nft
+ExecReload=/usr/sbin/nft -f /etc/nullbill/lan-guard.nft
+
+[Install]
+WantedBy=sysinit.target

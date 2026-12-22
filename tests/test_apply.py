@@ -25,6 +25,7 @@ from nullbill import (
     games,
     hostroot,
     lan,
+    lifeline,
     llm,
     names,
     owner,
@@ -35,6 +36,7 @@ from nullbill import (
     torrents,
 )
 from nullbill.apply import ApplyError, Context, connection, run_apply
+from nullbill.apply.host import host_inputs
 from nullbill.artifacts import render_all
 from nullbill.errors import NullBillError
 from nullbill.model import build_model
@@ -771,6 +773,9 @@ def test_host_stage_runs_the_baseline_then_installs_the_lan_open_firewall(ctx):
         "host_baseline_ntfs": False,
         # Nothing runs on demand, so nb-power has no rules.
         "host_baseline_power": '{\n  "groups": {},\n  "headroom_mib": 0\n}\n',
+        # What the host watches of the way in, and no phone to tell yet.
+        "host_baseline_lifeline": lifeline.render(c.plan, c.model),
+        "host_baseline_ntfy_url": "",
     }
     assert reach.calls[0][2] == {"pve": connection(c, None)}
     expected = {f"/etc/pve/firewall/{rel.removeprefix('firewall/')}" for rel in c.files if rel.startswith("firewall/")}
@@ -785,6 +790,12 @@ def test_host_stage_runs_the_baseline_then_installs_the_lan_open_firewall(ctx):
     assert reach.files["/etc/pve/local/host.fw"] == c.files["firewall/host.fw"]
     assert reach.files["/etc/pve/firewall/cluster.fw"] == c.files["firewall/cluster-lan-open.fw"]
     assert reach.files["/etc/pve/firewall/2017.fw"] == c.files["firewall/2017.fw"]
+
+
+def test_the_host_tells_the_owners_phone_at_the_same_topic_as_the_alerts(ctx):
+    c = ctx()
+    c.secrets.data["ntfy_topic"] = "nullbill-notarealtopic"
+    assert host_inputs(c)["host_baseline_ntfy_url"] == "https://ntfy.sh/nullbill-notarealtopic"
 
 
 def test_router_stage_hands_the_router_its_rendered_files(ctx):

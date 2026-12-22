@@ -2,9 +2,6 @@
 auto lo
 iface lo inet loopback
 
-auto nb-uplink
-iface nb-uplink inet dhcp
-
 allow-hotplug nb-mgmt
 iface nb-mgmt inet static
     address 10.42.1.1/24

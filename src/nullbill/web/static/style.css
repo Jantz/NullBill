@@ -263,6 +263,7 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .gate h1 { font-size: 20px; margin-bottom: 4px; }
 .gate section { display: grid; gap: 4px; padding: 24px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-lg); }
 .gate .form { margin-top: 12px; }
+.gate .facts { margin: 10px 0 14px; }
 .loading { display: flex; gap: 8px; align-items: center; color: var(--text-3); }
 
 /* The shell: sidebar, top bar, page, agent. */
@@ -317,7 +318,11 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .side-btn span { flex: 1; }
 .side-btn:hover { background: var(--bg-hover); color: var(--text); }
 .side-btn .icon { color: var(--text-3); }
-.conn { display: flex; align-items: center; gap: 8px; padding: 4px 8px; color: var(--bad); font-size: 12px; }
+/* Stands in for the last run, which may be old news by then. */
+.conn { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 0 8px; color: var(--bad); font-size: 13px; font-weight: 500; white-space: nowrap; }
+.conn:not([hidden]) { display: flex; }
+#conn-text { overflow: hidden; text-overflow: ellipsis; }
+.lost .runbox { display: none; }
 
 .topbar {
   grid-area: top; position: relative; display: flex; align-items: center; gap: 10px; min-width: 0;
@@ -332,14 +337,15 @@ input[type=checkbox], input[type=radio] { width: 16px; height: 16px; margin: 2px
 .runbox[data-state="running"] .run-mark { width: 12px; height: 12px; background: none; border: 2px solid var(--accent); border-right-color: transparent; animation: spin 0.8s linear infinite; }
 .runbox[data-state="done"] .run-mark { background: var(--good-dot); }
 .runbox[data-state="failed"] .run-mark { background: var(--bad-dot); }
-.run-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 13px; white-space: nowrap; }
-#run-title { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+/* What does not fit beside the title goes to a second line, which is cut off
+   whole: half a sentence says less than none. */
+.run-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; height: 20px; min-width: 0; overflow: hidden; font-size: 13px; line-height: 20px; white-space: nowrap; }
+#run-title { max-width: 100%; color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
 .runbox[data-state="failed"] #run-title { color: var(--bad); }
 .run-sub { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; }
 .top-actions { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: none; }
 /* Beside the open agent panel on a laptop the run's name keeps its room. */
 @media (min-width: 1100px) and (max-width: 1279px) {
-  .shell:not(.dock-closed) .run-sub { display: none; }
   .shell:not(.dock-closed) #guide-btn .vh-phone, .shell:not(.dock-closed) .agent-btn > span:not(.count) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 }
 .top-feedback { position: absolute; right: 16px; top: calc(100% + 6px); z-index: 20; padding: 6px 10px; background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
@@ -398,6 +404,23 @@ main { grid-area: main; container: main / inline-size; overflow-y: auto; padding
 .table tbody tr.link-row:hover > td { background: var(--bg-hover); }
 .table th.num, .table td.num { text-align: right; }
 .table td.actions { text-align: right; white-space: nowrap; width: 1%; }
+.table.fired .num { white-space: nowrap; }
+.fired-name { display: flex; align-items: baseline; gap: 8px; }
+.fired-name .dot { flex: none; align-self: center; }
+.none-newer .table.programs :is(.prog-next, .actions) { display: none; }
+.ver-next { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+/* Narrow: name and version on one line, what is newer and its button under it. */
+@container main (max-width: 560px) {
+  .table.programs, .table.programs tbody { display: block; }
+  .table.programs thead { display: none; }
+  .table.programs tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .table.programs tr:last-child { border-bottom: 0; }
+  .table.programs td { height: auto; padding: 0; border: 0; }
+  .table.programs td.prog-version { text-align: right; }
+  .table.programs td:is(.prog-next, .actions):empty { display: none; }
+  .table.programs td.actions { width: auto; }
+}
+.ver { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .table .name { font-weight: 500; color: var(--text); }
 .table .name a { color: var(--text); }
 .table .sub.run-where { white-space: normal; max-width: 40ch; }
@@ -567,6 +590,14 @@ input:not([type=checkbox]):not([type=radio])[readonly] { background: var(--bg-su
 .people-table .login { white-space: nowrap; }
 .people-table th:nth-child(2) { min-width: 240px; }
 #sec-people .note .btn { margin-left: auto; flex: none; }
+#people-error details { margin-top: 4px; }
+#way-in p.sub { margin-top: 2px; font-size: 13px; color: var(--text-2); max-width: 64ch; }
+#people-error .btn { align-self: center; }
+@container main (max-width: 640px) {
+  #people-error { flex-wrap: wrap; }
+  #people-error > div { flex: 1 1 240px; }
+  #people-error .btn { margin-left: 24px; }
+}
 .disclosure { margin-top: 20px; }
 .disclosure > summary { cursor: pointer; color: var(--text-2); font-size: 13px; font-weight: 500; width: fit-content; }
 .disclosure > summary:hover { color: var(--text); }
@@ -729,8 +760,6 @@ ul.notes[hidden] { display: none; }
 .group > legend .count { margin-left: 6px; color: var(--text-3); font-weight: 400; font-size: 12px; }
 .opts-more { margin-top: 6px; }
 .opts .opt:not([hidden]):not(:has(~ .opt:not([hidden]))) { border-bottom: 0; }
-.linkish { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-.linkish:hover { color: var(--text); }
 .own-tools { display: grid; gap: 8px; margin-top: 8px; max-width: 88ch; }
 .own-path { color: var(--text-3); font-size: 12px; margin: 4px 0 0; }
 pre.own-script { margin: 0; padding: 10px 12px; max-height: 420px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-sub); font-size: 12px; line-height: 1.5; white-space: pre; }
@@ -1075,7 +1104,22 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .filter .icon { position: absolute; left: 9px; top: 50%; margin-top: -8px; color: var(--text-3); }
 .filter input { padding-left: 30px !important; }
 .log-table td:nth-child(3) { max-width: 420px; }
-.log-table code { white-space: pre-wrap; }
+.log-table code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-table .sub { white-space: normal; }
+@container main (max-width: 560px) {
+  .log-table, .log-table tbody { display: block; }
+  .log-table thead { display: none; }
+  .log-table tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .log-table tr:last-child { border-bottom: 0; }
+  .log-table td { height: auto; padding: 0; border: 0; }
+  .log-table td:nth-child(1) { order: 2; font-size: 12px; }
+  .log-table td:nth-child(2) { order: 1; font-weight: 500; }
+  .log-table td:nth-child(3) { order: 3; grid-column: 1 / -1; max-width: none; }
+  .log-table td:nth-child(n + 4) { display: none; }
+  .log-table td[colspan] { order: 1; grid-column: 1 / -1; }
+}
+.log-bad { color: var(--bad); }
+.log-hint { margin-top: 10px; }
 
 /* The agent */
 .dock { grid-area: dock; min-height: 0; border-left: 1px solid var(--line); background: var(--bg); }
@@ -1128,6 +1172,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .tool[data-state="fail"] .t-mark { color: var(--bad); }
 .t-mark .icon { width: 13px; height: 13px; stroke-width: 2.2; }
 .t-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t-rc { flex: none; color: var(--warn); }
 .tool[open] > summary { margin-bottom: 6px; }
 .card { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); font-size: 13px; overflow: hidden; }
 .card-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--bg-sub); border-bottom: 1px solid var(--line); font-size: 12px; }
@@ -1145,6 +1190,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .card.request[data-tier="risky"][data-state="pending"] { border-color: var(--bad-dot); }
 .card.request[data-tier="risky"][data-state="pending"] .card-head { background: var(--bad-bg); border-bottom-color: var(--bad-line); }
 .card.settled { border-color: var(--line); }
+.card.settled .why { display: none; }
 .settled-line { font-size: 12px; }
 .steps-list { display: grid; gap: 8px; list-style: decimal; padding-left: 18px; }
 .steps-list li > div { margin-top: 4px; }
@@ -1156,7 +1202,7 @@ tr.detail > td { background: var(--bg-sub); padding: 14px 16px 16px 56px; }
 .card.ask .card-head { background: var(--accent-bg); }
 .answer-form { display: flex; gap: 6px; }
 .typing { display: flex; align-items: center; gap: 4px; color: var(--text-3); font-size: 12px; }
-.typing i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s infinite; }
+.typing i { flex: none; width: 5px; height: 5px; border-radius: 50%; background: currentColor; animation: pulse 1.2s infinite; }
 .typing i:nth-child(2) { animation-delay: 0.2s; }
 .typing i:nth-child(3) { animation-delay: 0.4s; }
 .typing span { margin-left: 4px; }
@@ -1316,6 +1362,7 @@ dialog::backdrop { background: var(--scrim); }
   .vh-phone { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .sidebar, .dock, .scrim { display: none !important; }
   .topbar { padding: 0 8px 0 12px; gap: 6px; }
+  .lost #guide-btn { display: none; }
   .runbox { padding: 0 6px; flex: 1; }
   .run-sub { display: none; }
   .split .btn:first-child span { display: none; }

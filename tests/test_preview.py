@@ -237,13 +237,15 @@ def test_only_rules_changing_restarts_the_routers_services_not_the_router(ctx, m
     router = by_name["router"]
     # The games zone stays, so the router keeps its legs: rules and names only.
     assert router["what"] == "again" and any("/etc/nftables.conf" in line for line in router["why"])
-    assert {r["how"] for r in router["restarts"]} == {"restart"} and {"what": "nftables", "how": "restart"} in router["restarts"]
+    how = {r["what"]: r["how"] for r in router["restarts"]}
+    # The rules are replaced in one step: a restart would empty them first.
+    assert how.pop("nftables") == "reload" and set(how.values()) == {"restart"}
     assert by_name["monitoring"]["restarts"] == [{"what": "prometheus", "how": "restart"}]
     # The operator's list of guests changed, which restarts nothing there.
     assert by_name["operator"]["what"] == "again" and by_name["operator"]["restarts"] == []
     assert by_name["operator"]["restart_note"].startswith("Nothing in it restarts")
     assert by_name["operator"]["effect"] == "Nothing restarts" and by_name["operator"]["interrupts"] is False
-    assert router["effect"] == "The firewall and the name server may restart" and router["interrupts"] is True
+    assert router["effect"] == "The name server may restart" and router["interrupts"] is True
     assert by_name["factorio"]["what"] == "alone"
 
 

@@ -11,6 +11,15 @@ mkdir -p /etc/cloud/cloud.cfg.d /etc/network/interfaces.d /etc/netplan
 echo "auto eth0" >/etc/network/interfaces.d/50-cloud-init
 echo "network: {version: 2}" >/etc/netplan/50-cloud-init.yaml
 python3 /ansible/roles/router/tests/vars.py /ansible/roles/router/tests/files >/tmp/vars.json
+# What dhclient left on a router that was once Debian 12.
+mkdir -p /var/lib/dhcp
+cat >/var/lib/dhcp/dhclient.nb-uplink.leases <<'LEASES'
+default-duid "\000\001\000\0012\274yy\002NB\000\000\001";
+lease {
+  interface "nb-uplink";
+  fixed-address 192.0.2.20;
+}
+LEASES
 converge router.yml -e router_manage_services=false -e @/tmp/vars.json
 
 cmp -s /etc/nftables.conf /ansible/roles/router/tests/files/etc/nftables.conf || fail "nftables.conf placed"
@@ -20,6 +29,16 @@ test ! -e /etc/netplan/50-cloud-init.yaml || fail "cloud-init's netplan file rem
 grep -qx "network: {config: disabled}" /etc/cloud/cloud.cfg.d/99-nullbill-network.cfg || fail "cloud-init network off"
 test -f /etc/systemd/network/11-nb-mgmt.link || fail ".link files placed"
 pass "rendered files placed; cloud-init no longer configures the network"
+
+# The uplink's DHCP client: a service of its own, not ifupdown's, and the
+# home router sees the device it knows.
+grep -q nb-uplink /etc/network/interfaces && fail "ifupdown still brings the uplink up"
+units=(/etc/systemd/system/nullbill-uplink.service /etc/systemd/system/nullbill-dnsmasq@.service)
+verify=$(systemd-analyze verify "${units[@]}" 2>&1) || fail "systemd refuses the uplink and dnsmasq units: $verify"
+grep -q "nullbill-uplink\|nullbill-dnsmasq" <<<"$verify" && fail "systemd warns about the uplink and dnsmasq units: $verify"
+[ "$(tr -d : </var/lib/dhcpcd/duid)" = 0001000132bc7979024e42000001 ] || fail "dhclient's identity kept: $(cat /var/lib/dhcpcd/duid)"
+/bin/sh -n /etc/dhcpcd.exit-hook || fail "dhcpcd's hook"
+pass "the uplink has a DHCP client of its own, with the identity the home router knows"
 
 # The port mapping: the script, the clients it runs and the units that run it.
 test -x /usr/local/sbin/nb-portmap || fail "nb-portmap installed"

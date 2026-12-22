@@ -5,12 +5,20 @@
       - "'/etc/nftables.conf' in router_files"
     fail_msg: router_files is empty; run this through nullbill apply
 
+# dhcpcd-base: the uplink's DHCP client (nullbill-uplink.service).
 # miniupnpc: the UPnP client nb-portmap asks the home router with. NAT-PMP
 # it speaks itself.
 - name: Router packages
   ansible.builtin.apt:
-    name: [nftables, dnsmasq-base, ifupdown, miniupnpc]
+    name: [nftables, dnsmasq-base, ifupdown, dhcpcd-base, miniupnpc]
     update_cache: true
+
+- name: The uplink keeps its address at the home router
+  ansible.builtin.command:
+    argv: [python3, "-", /var/lib/dhcp/dhclient.nb-uplink.leases, /var/lib/dhcpcd/duid]
+    stdin: "{{ lookup('ansible.builtin.file', 'keep-duid.py') }}"
+  register: router_duid
+  changed_when: router_duid.stdout == "kept"
 
 # Asks the home router to send Tailscale's port here, so devices behind a
 # mobile carrier's NAT reach the vpn guest directly (nullbill/direct.py).
@@ -103,12 +111,12 @@
       when: router_placed.changed
       changed_when: true
 
-    - name: nftables and both dnsmasq instances
+    - name: The uplink, nftables and both dnsmasq instances at every boot
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         enabled: true
         daemon_reload: true
-      loop: [nftables, nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
+      loop: [nullbill-uplink, nftables, nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
 
     # Interface names come from the .link files, which udev applies at boot,
     # so a changed network layout takes a reboot; anything else a restart.
@@ -120,18 +128,45 @@
         (router_placed.results | selectattr('changed') | map(attribute='item.key')
          | select('match', '^/etc/(network/interfaces|systemd/network/)') | list | length > 0)
 
-    - name: Load the ruleset and restart dnsmasq after a change
+    # Reloaded, not restarted: nft replaces the rules in one step, while a
+    # restart empties them first and the router forwards everything meanwhile.
+    - name: Load the ruleset after a change
+      ansible.builtin.systemd_service:
+        name: nftables
+        state: reloaded
+      when: router_placed.changed
+
+    - name: Restart dnsmasq after a change
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         state: restarted
-      loop: [nftables, nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
+      loop: [nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
       when: router_placed.changed
 
     - name: Running
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         state: started
-      loop: [nftables, nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
+      loop: [nullbill-uplink, nftables, nullbill-dnsmasq@internal, nullbill-dnsmasq@external]
+
+    # Whatever comes next needs the way out: say so here rather than in
+    # some later download.
+    - name: Wait for an address from the home router
+      ansible.builtin.command: ip -4 -o addr show dev nb-uplink scope global
+      register: router_uplink
+      until: router_uplink.stdout | length > 0
+      retries: 24
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+    - name: The home router gave this router an address
+      ansible.builtin.assert:
+        that: router_uplink.stdout | length > 0
+        fail_msg: >-
+          The home router gave the NullBill router no address within two minutes (DHCP).
+          Check that the home router is on and hands out addresses, then run setup again.
+        quiet: true
 
     - name: Port mapping
       when: "'/etc/systemd/system/nullbill-portmap.timer' in router_files"

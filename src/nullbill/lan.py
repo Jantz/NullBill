@@ -24,6 +24,7 @@ is still there (settle) and writes down what it found, with when the close
 ran out.
 """
 
+import contextlib
 import ipaddress
 import json
 import time
@@ -136,6 +137,24 @@ def settle(home: Path, ask: Callable[[str], str]) -> str:
         write(home, OPEN, lapsed=found["deadline"])
         return OPEN
     return found["state"]
+
+
+# Where the host's nb-lifeline says that it opened the page and Proxmox at
+# home for now, because Tailscale is down or the owner asked at the host's
+# keyboard (lifeline.py). lan.json stays "closed": this passes by itself.
+OPENED = Path("/run/nullbill-home-open")
+
+
+def opened_at_home(path: Path = OPENED, now: float | None = None) -> dict | None:
+    """{"since", "until", "why": "tailscale" or "by hand"} while the page is
+    to answer the home network although it is closed; None otherwise. The
+    host writes the file anew every two minutes, with `until` some minutes
+    ahead, so a file it left behind counts for nothing."""
+    with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+        found = json.loads(path.read_text())
+        if (now if now is not None else time.time()) < float(found["until"]):
+            return found
+    return None
 
 
 def inside(address: str, base: str) -> bool:

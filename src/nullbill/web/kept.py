@@ -32,21 +32,40 @@ class Memo:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.found: dict[str, OrderedDict[Hashable, Any]] = {}
+        self.making: dict[tuple[str, Hashable], threading.Event] = {}
 
     def get(self, name: str, key: Hashable, make: Callable[[], Any]) -> Any:
         """make()'s answer for key, as a copy the caller may change. One
-        that raises keeps nothing."""
+        that raises keeps nothing. Whoever asks while it is being made waits
+        for it: a phone and a desk that open the page together would
+        otherwise each make everything, at half the speed."""
+        while True:
+            with self.lock:
+                known = self.found.setdefault(name, OrderedDict())
+                if key in known:
+                    known.move_to_end(key)
+                    return copy.deepcopy(known[key])
+                being_made = self.making.get((name, key))
+                if being_made is None:
+                    done = self.making[name, key] = threading.Event()
+                    break
+            being_made.wait()
+        try:
+            made = make()
+            with self.lock:
+                known[key] = copy.deepcopy(made)
+                while len(known) > KEEP:
+                    known.popitem(last=False)
+            return made
+        finally:
+            with self.lock:
+                del self.making[name, key]
+            done.set()
+
+    def forget(self, *names: str) -> None:
         with self.lock:
-            known = self.found.setdefault(name, OrderedDict())
-            if key in known:
-                known.move_to_end(key)
-                return copy.deepcopy(known[key])
-        made = make()
-        with self.lock:
-            known[key] = copy.deepcopy(made)
-            while len(known) > KEEP:
-                known.popitem(last=False)
-        return made
+            for name in names:
+                self.found.pop(name, None)
 
     def file(self, path: Path) -> Any:
         """A YAML file, or None when it is not there or empty."""

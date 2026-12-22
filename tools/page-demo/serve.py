@@ -26,8 +26,8 @@ import yaml  # noqa: E402
 from conftest import direct_answers, portmap_state, tailscale_peer  # noqa: E402
 from fixturedata import fixture_config, games_config, torrents_config  # noqa: E402
 
-from nullbill import backups, direct, power  # noqa: E402
-from nullbill.web import backupview, demand, usage  # noqa: E402
+from nullbill import backups, direct, lan, lifeline, localpins, pins, power  # noqa: E402
+from nullbill.web import backupview, chat, demand, usage  # noqa: E402
 from nullbill.web import server as web  # noqa: E402
 
 PASSWORD = "correct horse battery"
@@ -73,6 +73,23 @@ class Server:
     def plan(self) -> dict:
         return self.app.saved_plan()
 
+    def fired(self, now: float) -> list[dict]:
+        """A week of ALERTS: what fires now, and two that came and went."""
+
+        def series(name: str, severity: str, instance: str, *runs: tuple[float, float]) -> dict:
+            values = [[now - start * 3600 + s, "1"] for start, hours in runs for s in range(0, int(hours * 3600) + 1, 300)]
+            return {"metric": {"alertname": name, "severity": severity, "instance": instance}, "values": values}
+
+        past = [
+            series("TargetDown", "page", "forgejo", (120, 0.4), (76, 0.2), (30.5, 1.3)),
+            series("HostMemoryLow", "warn", "pve", (52, 3)),
+        ]
+        return past + (
+            [series(n, s, i, (hours, hours)) for hours, (n, s, i, _) in zip((9, 27, 14), ALERTS, strict=True)]
+            if self.state == "degraded"
+            else []
+        )
+
     def prometheus(self, url: str) -> dict:
         if self.state == "unreachable":
             raise OSError("[Errno 113] No route to host")
@@ -87,6 +104,8 @@ class Server:
                     ]
                 }
             }
+        if "/query_range?" in url:
+            return {"data": {"result": self.fired(now)}}
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["query"][0]
 
         def row(value: object, **labels: str) -> dict:
@@ -159,6 +178,19 @@ class Server:
             out.append({**g, "state": "on" if on else "off", "guests": guests} | used)
         return out
 
+    def way_in(self) -> dict:
+        """nb-lifeline's answer: up, or down for 40 minutes and open at home."""
+        now = int(time.time())
+        found = {"at": now - 50, "up": True, "watching": True, "down_s": 0, "cause": None, "held": None, "tried": [], "home": None}
+        found |= {"router": {"running": True, "answers": True, "faults": []}, "vpn": {}, "page": {}}
+        found["events"] = [{"at": now - 90000, "text": "the way in is back after 6 minutes"}]
+        if self.state == "degraded":
+            tried = ["restarted Tailscale", "restarted the router's network"]
+            found |= {"up": False, "down_s": 2400, "cause": "the vpn guest cannot connect to Tailscale", "tried": tried}
+            found["home"] = {"since": now - 600, "why": "tailscale", "proxmox": "192.0.2.10"}
+            found["events"].append({"at": now - 600, "text": "NullBill: open on your home network for now"})
+        return found
+
     def host(self, target: str, command: str) -> tuple[int, str, str]:
         if self.state == "unreachable":
             return 255, "", "ssh: connect to host 192.0.2.10 port 22: No route to host"
@@ -175,6 +207,8 @@ class Server:
             if len(words) > 2 and words[1] in ("start", "stop"):
                 self.on[words[2]] = words[1] == "start"
             return 0, json.dumps({"ok": True}), ""
+        if command == f"{lifeline.COMMAND} status --json":
+            return 0, json.dumps(self.way_in()), ""
         peers = [
             tailscale_peer("phone", cur_addr="198.51.100.23:41641"),
             tailscale_peer("laptop", cur_addr="192.168.1.20:41641"),
@@ -221,6 +255,34 @@ def run(app: web.App, action: str, wait: bool = True, **more: object) -> web.Job
     return job
 
 
+def last_night(app: web.App, state: str) -> None:
+    """Versions the server took by itself, and on a degraded one a big step
+    that waits for the owner and one that failed and was put back."""
+    table, now, night = pins.table(), localpins.checkout(), time.time() - 6 * 3600
+    report: dict = {"installed": [], "rolled_back": [], "waits": []}
+
+    def newer(name: str, big: bool = False) -> tuple[str, list]:
+        first, *rest = pins.numbers(now[name])[:3]
+        version = f"{first + 1}.0.0" if big else ".".join(map(str, [first, *rest[:-1], rest[-1] + 1]))
+        return version, [(table[name]["file"], table[name]["key"], version)]
+
+    for name in ("grafana", "tailscale"):
+        version, edits = newer(name)
+        localpins.mark_installed(app.home, name, edits, version)
+        report["installed"].append(f"{table[name]['title']} {version}")
+    if state == "degraded":
+        version, edits = newer("forgejo", big=True)
+        localpins.mark_waiting(app.home, "forgejo", edits, version)
+        report["waits"].append(f"Forgejo {version}: a big jump")
+        version, edits = newer("loki")
+        localpins.mark_failed(app.home, "loki", version, "monitoring: Loki did not answer on port 3100 within 60 seconds", None, edits)
+        report["rolled_back"].append(f"Loki {version}")
+    text = "\n".join(line for lines in report.values() for line in lines)
+    record = {"enabled": True, "step": "done", "day": time.strftime("%Y-%m-%d", time.localtime(night)), "report": report}
+    record["ended"] = {"at": night, "how": "waits" if report["waits"] else "installed", "text": text}
+    (app.home / web.NIGHTLY).write_text(json.dumps(record))
+
+
 def prepare(app: web.App, home: Path, state: str) -> None:
     """Brings the page to the state, by the calls the page itself makes."""
     demo(home)
@@ -233,6 +295,7 @@ def prepare(app: web.App, home: Path, state: str) -> None:
     write_config(home, rich_config() if state != "planned" else fixture_config("large"))
     if state == "planned":
         return
+    agent_past(app)
     codec = Codec(home)
     owned = {"claude_oauth_token": "sk-ant-oat-notarealtoken", "tailscale_auth_key": "tskey-auth-notarealkey"}
     owned |= {"tailscale_client_id": "democlientid", "tailscale_client_secret": "tskey-client-notarealsecret"}
@@ -249,14 +312,43 @@ def prepare(app: web.App, home: Path, state: str) -> None:
     run(app, "apply")
     if not (home / direct.STATE).exists():
         app.path()
+    last_night(app, state)
     if state == "changed":
         time.sleep(1.1)
         config = yaml.safe_load((home / "config.yaml").read_text())
         config["intent"]["workloads"] = [w for w in config["intent"]["workloads"] if w != "terraria"]
         write_config(home, config)
     if state == "degraded":
+        lan.write(home, state=lan.CLOSED)
+        app.home_mark = home / "home-open"
+        app.home_mark.write_text(json.dumps({"since": time.time() - 600, "until": time.time() + 86400, "why": "tailscale"}))
         demo(home, checks=[*CHECKS, ["FAIL", "forgejo answers on its ports", "nothing answers on 443"]])
         run(app, "verify")
+
+
+def agent_past(app: web.App) -> None:
+    """What the agent did and remembers, for its log and its notes."""
+    app.chat.save_notes("- The games are for the weekend; ask before stopping them.\n- Backups go to the USB disk on the shelf.\n")
+    log = app.chat.audit
+    log(action="settings", by="owner", mode="manual", auto_fix=True, model="default", effort="default")
+    looked = "systemctl status jellyfin --no-pager"
+    log(action="run", by="agent", kind="command", what="Look at Jellyfin", tier="read", command=looked, where="jellyfin")
+    log(action="ran", where="jellyfin", rc=3, seconds=0.4, sha256=chat.short_digest(looked))
+    log(action="ask-owner", by="agent", tier="change", what="Restart Jellyfin")
+    log(action="approve", by="owner", what="Restart Jellyfin")
+    again = "systemctl restart jellyfin"
+    log(action="run", by="owner", kind="command", what="Restart Jellyfin", tier="change", command=again, where="jellyfin")
+    log(action="ran", where="jellyfin", rc=0, seconds=2.1, sha256=chat.short_digest(again))
+    log(action="metrics", by="agent", query="node_filesystem_avail_bytes")
+    log(
+        action="refused",
+        by="agent",
+        tier="blocked",
+        what="Run on Proxmox",
+        command="wipefs -a /dev/sdb",
+        where="host",
+        reason="erases a disk",
+    )
 
 
 def build(folder: Path, state: str) -> web.App:

@@ -227,9 +227,32 @@ them. Do it once Tailscale works:
 
 Once closed, the page answers only from inside the NullBill network: over
 Tailscale and on the on-site screen. **Reopen to the home network** in the
-same card gives the home network its access back. If Tailscale is down,
-press it on the on-site screen. Without one, sign in at the host's own
-keyboard and run:
+same card gives the home network its access back.
+
+### When Tailscale is down
+
+You need to do nothing for the first half hour. The host watches the way
+in and repairs what it can: it starts a router or vpn guest that is off,
+restarts what hangs, and tells your phone after 15 minutes. After 30
+minutes it opens the page and Proxmox on your home network and sends you
+both addresses; your browser warns about the certificate there, go on past
+it. Both close again by themselves ten minutes after Tailscale is back.
+**Access**, **Home network** says how the way in is and what the server did
+for it, and **When Tailscale is down** there sets the time, or **Never**
+(`tailnet.home_fallback_minutes` in `config.yaml`); the next setup run puts
+it in place.
+
+To open it at once, sign in as root at the host's own keyboard and run:
+
+```sh
+nb-open-lan
+```
+
+It prints both addresses and closes again after a day, or with
+`nb-lifeline close`. `nb-lifeline look` there says what the host sees.
+
+To give the home network its access back for good without the page, on the
+host:
 
 ```sh
 pct exec <nullbill vmid> -- env LC_ALL=C.UTF-8 NULLBILL_HOME=/var/lib/nullbill /opt/nullbill/venv/bin/nullbill apply --open-lan

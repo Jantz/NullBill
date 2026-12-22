@@ -47,6 +47,7 @@ def test_router_passes_tailscales_port_on_to_the_vpn_guest_and_asks_the_home_rou
     # the port nb-portmap hears the home router's UPnP answer on.
     arriving = [line.split(" #")[0].strip() for line in nft.splitlines() if line.strip().startswith('iifname "nb-uplink"')]
     assert arriving == [
+        f'iifname "nb-uplink" ip saddr {model["network"]["base"]} counter drop',
         'iifname "nb-uplink" udp dport 1901 accept',
         f'iifname "nb-uplink" ip daddr {vpn} udp dport 41642 accept',
         f'iifname "nb-uplink" udp dport 41642 dnat to {vpn}:41642',

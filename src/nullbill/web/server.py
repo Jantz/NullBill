@@ -11,6 +11,7 @@ server restarts (an update restarting it, say), and the restarted server
 shows it again.
 """
 
+import contextlib
 import copy
 import difflib
 import functools
@@ -38,7 +39,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -56,6 +57,7 @@ from nullbill import (
     hostroot,
     lan,
     legacy,
+    lifeline,
     llm,
     localpins,
     mods,
@@ -84,8 +86,8 @@ from nullbill.probe import ssh_run
 from nullbill.render import strip_notes
 from nullbill.secretfile import Codec, Secrets
 from nullbill.tailnet import TAG, render_tailnet
-from nullbill.tailscale import MissingScope, Tailnet, TailscaleError
-from nullbill.web import backupview, chat, demand, gameroom, progress, usage, workloads
+from nullbill.tailscale import ClientRefused, MissingScope, Tailnet, TailscaleError
+from nullbill.web import backupview, chat, demand, fired, gameroom, progress, usage, versions, workloads
 from nullbill.web import review as reviewing
 from nullbill.web.kept import KeptSops, Memo, parse
 from nullbill.web.services import PASSWORDS, services, shares
@@ -261,6 +263,8 @@ def ssh_pipe(target: str, command: str) -> subprocess.Popen:
 # The path devices take to the server (nullbill/direct.py) is read on the
 # host while Access, Tailscale is open, at most this often.
 PATH_CACHE_S = 10
+# What the page takes of nb-lifeline's answer (App.way_in).
+WAY_IN = ("at", "up", "watching", "down_s", "cause", "held", "tried", "home", "events")
 # A close of the home network that ran out is asked of the host this often
 # until the host answers.
 LAN_ASK_S = 30
@@ -509,6 +513,27 @@ def raised_apart(message: str, model: dict | None) -> dict:
     return {"text": text, "items": items}
 
 
+# What the home network reads once the owner closed it.
+CLOSED_HERE = f"""NullBill is closed to this network; open it over Tailscale.
+
+If Tailscale is down on the server, it tries to repair that and then opens this page here by itself.
+To open it here at once, sign in at the server's own keyboard and run {lifeline.OPEN_COMMAND}.
+""".encode()
+
+
+def edits(change: Callable) -> Callable:
+    """A method that reads config.yaml, changes it and writes it back. One
+    at a time: of two saves at once (a phone and a desk, or the agent) the
+    later would undo the earlier."""
+
+    @functools.wraps(change)
+    def alone(self: "App", *args: object, **kwargs: object) -> object:
+        with self.editing:
+            return change(self, *args, **kwargs)
+
+    return alone
+
+
 @dataclass
 class App:
     home: Path
@@ -533,6 +558,7 @@ class App:
     # Worlds: making one takes minutes, and a world file is bytes, not text.
     host_long: Callable[[str, str], tuple[int, str, str]] = functools.partial(ssh_run, timeout=GAME_TIMEOUT_S)
     host_pipe: Callable[[str, str], subprocess.Popen] = ssh_pipe
+    home_mark: Path = lan.OPENED
     # Modrinth's list of plugins and mods (nullbill/mods.py).
     modrinth: Callable[..., object] = mods.fetch
     game_seen: dict[str, tuple[float, dict]] = field(default_factory=dict)
@@ -540,6 +566,7 @@ class App:
     power_seen: tuple[float, dict | None] | None = None
     power_acting: dict[str, str] = field(default_factory=dict)
     path_seen: tuple[float, dict | None] | None = None
+    way_in_seen: tuple[float, dict] | None = None
     lan_asked: float = 0.0
     # What each finished run's checks came to, read from its log once.
     checked: dict = field(default_factory=dict, repr=False)
@@ -556,14 +583,13 @@ class App:
     agent_cwd: Path = REPO
     # The checkout this NullBill runs from (nullbill/version.py).
     repo: Path = REPO
-    version_seen: tuple[tuple, dict] | None = None
-    foreseen: tuple[tuple, dict | None] | None = None
-    update_seen: tuple[tuple, dict | None] | None = None
     checking: bool = False
     # When this page started: after the host's restart it is a new one.
     began: float = field(default_factory=time.time)
 
     def __post_init__(self) -> None:
+        # Held from reading config.yaml to writing it (edits).
+        self.editing = threading.RLock()
         if self.codec is None:
             self.codec = functools.partial(KeptSops, memo=self.memo)
         self.chat = chat.Chat(self)
@@ -696,6 +722,15 @@ class App:
         # secrets file now.
         Secrets(self.codec(self.home)).ensure("ntfy_topic", ntfy_topic)
 
+    @contextlib.contextmanager
+    def changing_secrets(self) -> Iterator[Secrets]:
+        """The secrets, for the page to change: never while a run goes on,
+        which saves the ones it makes itself."""
+        with self.lock:
+            if any(job.state() == "running" for job in self.jobs.values()):
+                raise NullBillError("wait until the running job finishes")
+            yield Secrets(self.codec(self.home))
+
     # Status, from Prometheus on the monitoring guest.
     def status(self) -> dict:
         plan = self.saved_plan()
@@ -805,10 +840,7 @@ class App:
         url = str(body.get("healthchecks_url", "")).strip()
         if url and not HEALTHCHECKS.fullmatch(url):
             raise NullBillError("paste the ping URL from your Healthchecks.io check, like https://hc-ping.com/<uuid>")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             if url:
                 store.set("healthchecks_url", url)
             elif "healthchecks_url" in store.data:
@@ -867,10 +899,7 @@ class App:
             )
         if len(value) > 512:
             raise NullBillError(f"the pasted {kind[1]} is {len(value)} characters long; copy only the token itself")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             for name, _ in AGENT_CREDENTIALS.values():
                 store.data.pop(name, None)
             store.data[kind[0]] = value
@@ -884,10 +913,8 @@ class App:
         value = str(body.get("key", "")).strip()
         if not TAILSCALE_KEY.fullmatch(value):
             raise NullBillError("paste the auth key Tailscale shows once you generate it (tskey-auth-...)")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            Secrets(self.codec(self.home)).set("tailscale_auth_key", value)
+        with self.changing_secrets() as store:
+            store.set("tailscale_auth_key", value)
 
     # The OAuth client apply pushes the tailnet policy with: whether one is
     # saved, never the values.
@@ -899,10 +926,7 @@ class App:
         client_id, secret = (str(body.get(k, "")).strip() for k in ("client_id", "secret"))
         if not TAILSCALE_CLIENT_ID.fullmatch(client_id) or not TAILSCALE_CLIENT_SECRET.fullmatch(secret):
             raise NullBillError("paste the client ID and the secret (tskey-client-...) Tailscale shows once you generate the OAuth client")
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             store.data |= {"tailscale_client_id": client_id, "tailscale_client_secret": secret}
             store.codec.save(store.data)
 
@@ -926,10 +950,7 @@ class App:
             if not (repo.get("permissions") or {}).get("push"):
                 raise NullBillError(f"the token cannot push to {GITHUB_REPO}; give it Contents and Pull requests, read and write")
             found = {"agent_github_token": token, "agent_github_login": str(user["login"]), "agent_github_id": str(user["id"])}
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             store.data = {k: v for k, v in store.data.items() if not k.startswith("agent_github_")} | found
             store.codec.save(store.data)
         return found.get("agent_github_login")
@@ -1140,6 +1161,7 @@ class App:
         forgejo_user = data.get("forgejo_owner_user") if data.get("forgejo_owner_password") else None
         return services(plan, names.active(self.home), forgejo_user=forgejo_user, ssh_keys=len(owner.keys(self.config() or {})))
 
+    @edits
     def save_ssh_keys(self, body: dict) -> list[str]:
         """The owner's SSH public keys, for the workspace and their Forgejo user
         at the next setup run."""
@@ -1152,8 +1174,7 @@ class App:
             person["ssh_keys"] = keys
         else:
             person.pop("ssh_keys", None)
-        self.model(config)
-        _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
+        self._write_config(config)
         return keys
 
     def path(self) -> dict | None:
@@ -1183,10 +1204,56 @@ class App:
                 self.path_seen = seen
         return seen[1] | {"live": True} if seen[1] else None
 
+    def way_in(self) -> dict | None:
+        """What the host's watch over the way in saw last (lifeline.py), read
+        on the host at most every PATH_CACHE_S while the page shows it. None
+        before a setup run built it, or without Tailscale."""
+        target = self.host_target() if self.built() else None
+        if target is None or "vpn" not in (self.saved_plan().get("guests") or {}):
+            return None
+        now = time.monotonic()
+        with self.lock:
+            seen = self.way_in_seen
+        if seen is None or now - seen[0] > PATH_CACHE_S:
+            rc, out, _ = self.host_run(target, f"{lifeline.COMMAND} status --json")
+            try:
+                told = json.loads(out) if rc == 0 else None
+                found = {"state": "ok", "faults": (told["router"] or {}).get("faults", [])} | {k: told[k] for k in WAY_IN}
+            except (ValueError, KeyError, TypeError):
+                # 127: a server set up before the host had it.
+                found = {"state": "not set up" if rc == 127 else "no answer"}
+            seen = (now, found)
+            with self.lock:
+                self.way_in_seen = seen
+        return seen[1]
+
+    def home_fallback(self) -> int:
+        """Minutes Tailscale may be down before the page and Proxmox open at
+        home by themselves; 0 is never."""
+        return int(self.model(self.config() or {})["tailnet"]["home_fallback_minutes"])
+
+    @edits
+    def save_home_fallback(self, body: dict) -> int:
+        """The owner's choice; the next setup run tells the host."""
+        asked = body.get("minutes")
+        if type(asked) is not int or not 0 <= asked <= 1440:
+            raise NullBillError("choose a time of at most a day, or never")
+        config = self.config()
+        if config is None:
+            raise NullBillError("save your choices under Setup, What to run, first")
+        config.setdefault("tailnet", {}).pop("home_fallback_minutes", None)
+        if asked != int(self.model(config)["tailnet"]["home_fallback_minutes"]):
+            config["tailnet"]["home_fallback_minutes"] = asked
+        if not config["tailnet"]:
+            del config["tailnet"]
+        self._write_config(config)
+        return asked
+
     def port_mapping(self) -> bool:
         """Whether the router asks the home router for Tailscale's port (direct.py)."""
         return (self.config() or {}).get("tailnet", {}).get("port_mapping", True) is not False
 
+    @edits
     def save_port_mapping(self, body: dict) -> bool:
         """Off for an owner who forwards the port by hand, or wants none open;
         the next setup run tells the router."""
@@ -1201,8 +1268,7 @@ class App:
             tailnet["port_mapping"] = False
         if not tailnet:
             del config["tailnet"]
-        self.model(config)
-        _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
+        self._write_config(config)
         return asked
 
     # Backups (web/backupview.py): where they go, what the host measured,
@@ -1232,6 +1298,23 @@ class App:
             return {}
         return found if isinstance(found, dict) else {}
 
+    def fired(self) -> dict:
+        """What fired in the last week (web/fired.py), asked when the owner
+        opens Alerts and when the agent asks for the server's state."""
+        monitoring = (self.saved_plan().get("guests") or {}).get("monitoring")
+        if not monitoring or not self.built():
+            return {"state": "none", "rows": []}
+        api = f"http://{monitoring['ip']}:9090/api/v1/query_range?"
+
+        def query_range(query: str, start: float, end: float, step: int) -> list[dict]:
+            asked = {"query": query, "start": round(start), "end": round(end), "step": step}
+            return self.fetch(api + urllib.parse.urlencode(asked))["data"]["result"]
+
+        try:
+            return {"state": "ok", "days": fired.DAYS, "rows": fired.read(query_range, time.time())}
+        except (OSError, ValueError, KeyError):
+            return {"state": "no answer", "rows": []}
+
     def backups_live(self) -> dict:
         """The host's last reading of the backups, from Prometheus."""
         built = self.built_plan()
@@ -1242,6 +1325,7 @@ class App:
         api = f"http://{monitoring['ip']}:9090/api/v1/query?"
         return backupview.live(plan, lambda expr: self.fetch(api + urllib.parse.urlencode({"query": expr}))["data"]["result"])
 
+    @edits
     def save_backups(self, body: dict) -> None:
         """Backups on, at the place the owner picked. Saved only when the
         plan still holds with the backup server in it; a setup run then
@@ -1468,6 +1552,7 @@ class App:
             names = sorted({*stopped, *planned})
             _write_private(path, json.dumps({"guests": names, "gone": sorted({*gone, *planned})}, indent=2) + "\n")
 
+    @edits
     def save_choices(self, body: dict) -> None:
         config = self._choices_config(body)
         pasted = self._pasted_vpn(config, body.get("torrents"), socket.gethostbyname)
@@ -1476,22 +1561,16 @@ class App:
         # The file first: a server the firewall opens to without its file
         # would stop the next setup run, a file without that does nothing.
         self.model(config)
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError(
-                    "a WireGuard file is saved with NullBill's secrets, which the running job holds; wait until it finishes"
-                )
-            Secrets(self.codec(self.home)).set(torrents.VPN_SECRET, pasted)
+        with self.changing_secrets() as store:
+            store.set(torrents.VPN_SECRET, pasted)
         self._save_config(config)
 
+    @edits
     def forget_torrents_vpn(self) -> None:
         """Drop the saved WireGuard file and the server the firewall opens
         to. Downloads set to go through the VPN then wait for a new file."""
         config = self.config()
-        with self.lock:
-            if any(job.state() == "running" for job in self.jobs.values()):
-                raise NullBillError("wait until the running job finishes")
-            store = Secrets(self.codec(self.home))
+        with self.changing_secrets() as store:
             if torrents.VPN_SECRET in store.data:
                 del store.data[torrents.VPN_SECRET]
                 store.codec.save(store.data)
@@ -1573,6 +1652,10 @@ class App:
         existing = self.existing_guests()
         if existing is not None and not (self.home / GUESTS).exists():
             _write_private(self.home / GUESTS, json.dumps({"guests": sorted(existing)}, indent=2) + "\n")
+        self._write_config(config)
+
+    def _write_config(self, config: dict) -> None:
+        self.model(config)
         _write_private(self.home / "config.yaml", yaml.safe_dump(config, sort_keys=False))
 
     # Services of the owner's own (nullbill/custom.py): ones NullBill has no
@@ -1637,6 +1720,7 @@ class App:
             "same": new == config and text == before,
         }
 
+    @edits
     def save_service(self, name: str, config: dict, script: str | None) -> None:
         """Keep what service_change made: the script first, so config.yaml
         never names a service whose script is the one before. The plan
@@ -1649,6 +1733,7 @@ class App:
         self._save_config(config)
         self.plan()
 
+    @edits
     def forget_service(self, name: str, save: bool = True) -> str:
         """Take a service of the owner's own out of config.yaml and set its
         setup script aside (custom/.removed). Only one that is off and has
@@ -1682,6 +1767,7 @@ class App:
     # game, config.yaml can name more (games.<name>.game): the page's Add a
     # game server and the agent's add_game_server make one, and every
     # server's row carries its own settings, admins and memory.
+    @edits
     def add_game(self, game: str, title: str, form: dict | None = None, on: bool = True, save: bool = True) -> dict:
         """One more server of a game, saved and planned. form: what the
         page's `games` form takes for a server (_games_config). on False
@@ -1708,6 +1794,7 @@ class App:
         self.plan()
         return out
 
+    @edits
     def forget_game(self, name: str, save: bool = True) -> str:
         """Take a further game server out of config.yaml. Only one that is
         off and has no guest on the server: deleting a guest, and the world
@@ -1832,6 +1919,12 @@ class App:
         return view
 
     def mods_act(self, name: str, body: dict, by: str = "the page") -> dict:
+        # Modrinth can take seconds, and these two change nothing.
+        asks = body.get("action") in ("search", "check")
+        with contextlib.nullcontext() if asks else self.editing:
+            return self._mods_act(name, body, by)
+
+    def _mods_act(self, name: str, body: dict, by: str) -> dict:
         """Search Modrinth, or change a Minecraft server's kind or its
         list of plugins or mods. A change of kind that costs something (the
         list, or which servers open the world) changes nothing and says
@@ -2250,7 +2343,7 @@ class App:
         try:
             found = {"devices": people.devices(api.devices()), "policy": api.policy()[0]}
         except TailscaleError as exc:
-            found = {"error": "; ".join(exc.messages)}
+            found = {"error": exc.messages[0], "refused": isinstance(exc, ClientRefused)}
         self.tailnet_seen = (time.time(), found)
         return found
 
@@ -2275,11 +2368,12 @@ class App:
             "people": rows,
             "shareable": people.shareable(model, plan),
             "limit": {"used": len(model["people"]), "max": model["tailnet"]["free_limits"]["users"]},
-            "tailscale": {"waits": wait, "in_place": in_place, "error": now.get("error")},
+            "tailscale": {"waits": wait, "in_place": in_place, "error": now.get("error"), "refused": now.get("refused", False)},
             "strangers": people.strangers(model, on_tailnet) if on_tailnet is not None else [],
             "users_page": people.USERS_PAGE,
         }
 
+    @edits
     def change_people(self, change: Callable[[dict, dict], dict]) -> bool:
         """Save what `change(config, model)` returns, which differs from the
         config in `people` only. True when Tailscale has it already; False
@@ -2375,8 +2469,10 @@ class App:
 
     def refused(self, client: str) -> bool:
         """Once the LAN is closed, the page answers only inside the NullBill
-        network: over Tailscale, through the vpn guest, or the on-site screen."""
-        if lan.state(self.home) != lan.CLOSED:
+        network: over Tailscale, through the vpn guest, or the on-site screen.
+        The home network too while the host opened it for now, since
+        Tailscale is down (lifeline.py)."""
+        if lan.state(self.home) != lan.CLOSED or lan.opened_at_home(self.home_mark) is not None:
             return False
         base, _ = self.network()
         return base is not None and not lan.inside(client, base)
@@ -3076,6 +3172,9 @@ class App:
             # Seconds until the host opens the LAN again; 0 once that time has come.
             "left_s": max(0, round(found["deadline"] - time.time())) if closing else None,
             "lapsed": found.get("lapsed") if found["state"] == lan.OPEN else None,
+            # Closed, and open for now all the same: Tailscale is down, or by hand.
+            "opened": lan.opened_at_home(self.home_mark) if found["state"] == lan.CLOSED else None,
+            "fallback_minutes": self.home_fallback(),
         }
 
     def built(self) -> bool:
@@ -3137,6 +3236,43 @@ class App:
         _write_private(self.home / UPDATE_CHECK, json.dumps(found) + "\n")
         return found
 
+    def _version(self, head: str, newest: str | None, built: Job | None, moved: Path) -> dict:
+        """What git says of the version that runs (version_view): `view`, and
+        `then`, the pins the server was built with."""
+        ahead = bool(newest) and version.behind(self.repo, head, newest)
+        server: dict = {"built": None, "follows": None, "changes": []}
+        then: dict[str, str] = {}
+        if built is not None:
+            commit, digest = self.built_with(built)
+            server["built"] = version.describe(self.repo, commit) if commit else None
+            table = pins.table()
+            then = pins.current(version.texts(self.repo, commit, {pin["file"] for pin in table.values()}).get, table) if commit else {}
+            if digest is not None:
+                server["follows"] = digest == version.setup_digest(self.repo)
+            if server["follows"] is False and commit:
+                server["changes"] = [c for c in version.changes(self.repo, commit, head) if c["setup"]]
+        last = None
+        try:
+            record = json.loads(moved.read_text()) if moved.exists() else None
+            if record and record["to"] == head:
+                last = {"at": record["at"], "from": record["from"][:12], "changes": version.changes(self.repo, record["from"], head)}
+                # False: the checkout moved and tools/finish-upgrade did not end well.
+                last["finished"] = record.get("finished") is not False
+        except (ValueError, KeyError, TypeError):
+            last = None
+        view = {
+            "current": version.describe(self.repo, head),
+            "available": version.changes(self.repo, head, newest) if ahead else [],
+            # The versions the waiting update moves; `asks` waits for the owner.
+            "steps": self.update_steps(head, newest) if ahead else [],
+            # Pin data alone installs at night; anything else waits for Update NullBill.
+            "pins_only": not version.not_pins(self.repo, head, newest) if ahead else None,
+            "server": server,
+            "last": last,
+            "docs": version.docs(self.repo, head),
+        }
+        return {"view": view, "then": then}
+
     def version_view(self) -> dict | None:
         """Which NullBill runs here, what main holds beyond it, and whether
         the server was built with it. None when this is not a checkout."""
@@ -3147,39 +3283,8 @@ class App:
         built = self.last_setup()
         moved = self.home / upgrade.LAST
         key = (head, check.get("commit"), built.id if built else None, moved.stat().st_mtime if moved.exists() else None)
-        if self.version_seen is None or self.version_seen[0] != key:
-            newest = check.get("commit")
-            ahead = bool(newest) and version.behind(self.repo, head, newest)
-            server: dict = {"built": None, "follows": None, "changes": []}
-            if built is not None:
-                commit, digest = self.built_with(built)
-                server["built"] = version.describe(self.repo, commit) if commit else None
-                if digest is not None:
-                    server["follows"] = digest == version.setup_digest(self.repo)
-                if server["follows"] is False and commit:
-                    server["changes"] = [c for c in version.changes(self.repo, commit, head) if c["setup"]]
-            last = None
-            try:
-                record = json.loads(moved.read_text()) if moved.exists() else None
-                if record and record["to"] == head:
-                    last = {"at": record["at"], "from": record["from"][:12], "changes": version.changes(self.repo, record["from"], head)}
-                    # False: the checkout moved and tools/finish-upgrade did not end well.
-                    last["finished"] = record.get("finished") is not False
-            except (ValueError, KeyError, TypeError):
-                last = None
-            view = {
-                "current": version.describe(self.repo, head),
-                "available": version.changes(self.repo, head, newest) if ahead else [],
-                # The versions the waiting update moves; `asks` waits for the owner.
-                "steps": self.update_steps(head, newest) if ahead else [],
-                # Pin data alone installs at night; anything else waits for Update NullBill.
-                "pins_only": not version.not_pins(self.repo, head, newest) if ahead else None,
-                "server": server,
-                "last": last,
-                "docs": version.docs(self.repo, head),
-            }
-            self.version_seen = (key, view)
-        view = self.version_seen[1] | {"checked": check.get("checked"), "check_error": check.get("error")}
+        seen = self.memo.get("version", key, lambda: self._version(head, check.get("commit"), built, moved))
+        view = seen["view"] | {"checked": check.get("checked"), "check_error": check.get("error")}
         night = self.nightly()
         view["nightly"] = {
             "enabled": night["enabled"],
@@ -3194,13 +3299,24 @@ class App:
         repo = localpins.checkout()
         moved = localpins.current(self.home, repo)
         table = pins.table()
+        waits = localpins.pending(self.home, repo)
+        own = {n: found for n, found in localpins.read(self.home)["installed"].items() if n in moved and moved[n] != repo.get(n)}
+        built_from = self.built_plan()
+        view["programs"] = versions.programs(
+            self.memo.get("built", built_from, lambda: parse(built_from)) if built_from else None,
+            self.config() or {},
+            moved,
+            own,
+            seen["then"],
+            waits,
+        )
         view["own"] = {
             "installed": [
                 {"name": n, "title": table[n]["title"], "version": moved[n], "checkout": repo.get(n)}
                 for n in table
                 if n in moved and moved[n] != repo.get(n)
             ],
-            "pending": [{"name": n} | step for n, step in localpins.pending(self.home, repo).items()],
+            "pending": [{"name": n} | step for n, step in waits.items()],
         }
         # What installing the waiting update, and the setup run after it, does to each machine.
         view["effect"] = self.update_effect(head, check["commit"]) if view["available"] and self.built() else None
@@ -3317,42 +3433,40 @@ class App:
         runs; the server is asked nothing. None where it cannot be said."""
         # The hour too: a CI image comes due for its weekly bake by the clock.
         key = (review, int(time.time() // 3600), *self._seen(*FORESEEN_FROM))
-        if self.foreseen is None or self.foreseen[0] != key:
-            found = None
-            try:
-                ctx = self.quiet()
-                if ctx is not None:
-                    built = self.last_setup()
-                    commit = self.built_with(built)[0] if built is not None else None
-                    base = preview.Baseline(
-                        ctx.secrets.data.get("applied_key"), applied.record(self.home), (self.home / FULL_NEXT).exists(), self.repo, commit
-                    )
-                    found = preview.machines(ctx, base, guests)
-            except (NullBillError, KeyError, OSError, ValueError, TypeError):
-                # The review stands without it: guests and disks, as before.
-                found = None
-            self.foreseen = (key, found)
-        return self.foreseen[1]
+        return self.memo.get("foreseen", key, lambda: self._foresee(guests))
+
+    def _foresee(self, guests: list[dict]) -> dict | None:
+        try:
+            ctx = self.quiet()
+            if ctx is None:
+                return None
+            built = self.last_setup()
+            commit = self.built_with(built)[0] if built is not None else None
+            key = ctx.secrets.data.get("applied_key")
+            base = preview.Baseline(key, applied.record(self.home), (self.home / FULL_NEXT).exists(), self.repo, commit)
+            return preview.machines(ctx, base, guests)
+        except (NullBillError, KeyError, OSError, ValueError, TypeError):
+            # The review stands without it: guests and disks, as before.
+            return None
 
     def update_effect(self, head: str, newest: str) -> dict | None:
         """What the waiting update changes for the host and each guest, read
         from the files the two commits hold. None where git cannot say."""
         key = (head, newest, *self._seen(applied.RECORD, "plan.yaml", "config.yaml", localpins.FILE))
-        if self.update_seen is None or self.update_seen[0] != key:
-            found = None
-            try:
-                ctx = self.quiet()
-                record = applied.record(self.home)
-                ran = [(s.machine, s.playbook) for s in preview.steps(ctx)[0]] if ctx is not None else []
-                if not ran:
-                    # No plan yet: the machines the last runs wrote down.
-                    ran = [(None if m == applied.HOST else m, pb) for m, pb in (entry.split("/", 1) for entry in record)]
-                    ran = [(m, pb) for m, pb in ran if pb != applied.IMAGE]
-                found = preview.update(self.repo, head, newest, ran, record)
-            except (NullBillError, KeyError, OSError, ValueError, TypeError):
-                found = None
-            self.update_seen = (key, found)
-        return self.update_seen[1]
+        return self.memo.get("update effect", key, lambda: self._update_effect(head, newest))
+
+    def _update_effect(self, head: str, newest: str) -> dict | None:
+        try:
+            ctx = self.quiet()
+            record = applied.record(self.home)
+            ran = [(s.machine, s.playbook) for s in preview.steps(ctx)[0]] if ctx is not None else []
+            if not ran:
+                # No plan yet: the machines the last runs wrote down.
+                ran = [(None if m == applied.HOST else m, pb) for m, pb in (entry.split("/", 1) for entry in record)]
+                ran = [(m, pb) for m, pb in ran if pb != applied.IMAGE]
+            return preview.update(self.repo, head, newest, ran, record)
+        except (NullBillError, KeyError, OSError, ValueError, TypeError):
+            return None
 
     def hardware(self) -> dict | None:
         """The last probe, in a line or two."""
@@ -3581,7 +3695,7 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
         def closed(self) -> bool:
             if not app.refused(self.client()):
                 return False
-            self.send(403, b"NullBill is closed to this network; open it over Tailscale.\n", "text/plain; charset=utf-8")
+            self.send(403, CLOSED_HERE, "text/plain; charset=utf-8")
             return True
 
         def do_GET(self) -> None:
@@ -3623,10 +3737,14 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 return self.json(401, {"error": "sign in first"})
             if path == "/api/status":
                 return self.json(200, app.status() | {"stamp": app.stamp()})
+            if path == "/api/way-in":
+                return self.json(200, {"way_in": app.way_in()})
             if path == "/api/path":
                 return self.json(200, {"direct": app.path()})
             if path == "/api/on-demand":
                 return self.json(200, {"view": app.on_demand()})
+            if path == "/api/alerts/fired":
+                return self.json(200, app.fired())
             if path == "/api/backups":
                 return self.json(200, {"backups": app.backups_view(), "live": app.backups_live()})
             if path == "/api/backups/key":
@@ -3863,7 +3981,7 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 if self.path == "/api/chat/settings":
                     return self.json(200, {"ok": True, **app.chat.save_settings(body)})
                 if self.path == "/api/chat/notes":
-                    notes = app.chat.save_notes(str(body.get("notes", "")))
+                    notes = app.chat.save_notes(str(body.get("notes", "")), str(body["was"]) if "was" in body else None)
                     app.chat.audit(action="notes", by="owner", chars=len(notes))
                     return self.json(200, {"ok": True, "notes": notes})
                 if self.path == "/api/agent-github":
@@ -3897,6 +4015,8 @@ def make_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
                 if self.path == "/api/torrents/forget-vpn":
                     app.forget_torrents_vpn()
                     return self.json(200, {"ok": True})
+                if self.path == "/api/home-fallback":
+                    return self.json(200, {"ok": True, "minutes": app.save_home_fallback(body), "lan": app.lan_view(self.client())})
                 if self.path == "/api/port-mapping":
                     return self.json(200, {"ok": True, "port_mapping": app.save_port_mapping(body)})
                 if self.path == "/api/password-reveal":
@@ -3985,7 +4105,8 @@ def tools_handler(app: App) -> type[http.server.BaseHTTPRequestHandler]:
             # Read the body first: a reply before it is read can reach a
             # client still sending it as a broken pipe.
             length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(min(length, 256 * 1024))
+            # A file to write comes whole, with JSON's escapes around it.
+            raw = self.rfile.read(min(length, 1024 * 1024))
             if self.path != "/call":
                 return self.reply(404, {"error": "not found"})
             if not chat.valid_token(app.chat, self.headers.get("Authorization")):
@@ -4052,6 +4173,15 @@ def schedule(app: App, tls: ssl.SSLContext, cert: Path, key: Path) -> None:
             print(f"nullbill-web: schedule: {exc!r}", file=sys.stderr, flush=True)
 
 
+def warm(app: App) -> None:
+    """Works out the first look at the page before anyone asks for it: after
+    an update every open page reloads at once, and each waited for all of it."""
+    try:
+        app.state(True)
+    except Exception as exc:  # the page answers whoever asks, with the same error
+        print(f"nullbill-web: first look: {exc!r}", file=sys.stderr, flush=True)
+
+
 def serve(home: Path, listen: str) -> None:
     host, _, port = listen.rpartition(":")
     # This server's own pins (localpins.py) in every model the page builds.
@@ -4065,6 +4195,7 @@ def serve(home: Path, listen: str) -> None:
     print(f"nullbill web on https://{listen}, certificate SHA-256 {fingerprint(cert)}", flush=True)
 
     threading.Thread(target=schedule, args=(app, tls, cert, key), daemon=True).start()
+    threading.Thread(target=warm, args=(app,), daemon=True).start()
     try:
         serve_tools(app)
     except (OSError, KeyError) as exc:

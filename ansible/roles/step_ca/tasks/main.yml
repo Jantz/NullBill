@@ -6,6 +6,8 @@
     name:
       - "step-ca={{ step_ca_version }}"
       - "step-cli={{ step_cli_version }}"
+    # A night's update taken back installs the earlier version again.
+    allow_downgrade: true
     update_cache: "{{ step_ca_repo.changed }}"
 
 - name: CA user

@@ -17,6 +17,7 @@ import hashlib
 import re
 import subprocess
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 from nullbill import pins
@@ -65,6 +66,34 @@ def reader(root: Path, commit: str):
         return _git(root, "show", f"{commit}:{path}")
 
     return read
+
+
+def texts(root: Path, commit: str, paths: Iterable[str]) -> dict[str, str | None]:
+    """What `reader` gives for each path, from one git process: a page that
+    asks for a dozen files would otherwise start a dozen."""
+    asked = sorted(paths)
+    found: dict[str, str | None] = dict.fromkeys(asked)
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "--batch"],
+            input="".join(f"{commit}:{path}\n" for path in asked).encode(),
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return found
+    rest = done.stdout
+    for path in asked:
+        # "<id> <kind> <size>" and what it holds, or "<what was asked> missing"
+        line, _, rest = rest.partition(b"\n")
+        said = line.rsplit(b" ", 2)
+        if len(said) == 3 and said[2].isdigit():
+            size = int(said[2])
+            if said[1] == b"blob":
+                found[path] = rest[:size].decode(errors="replace")
+            rest = rest[size + 1 :]
+    return found
 
 
 def describe(root: Path, commit: str) -> dict | None:

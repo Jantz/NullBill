@@ -191,6 +191,10 @@ answered items move to the decisions list at the bottom.
 
 ## Decisions
 
+- When Tailscale has been down for 30 minutes and the server could not
+  repair it, the page and Proxmox open on the home network by themselves,
+  both behind their sign-in, and close once it is back (owner, 2026-12-22;
+  docs/adr/0024-lifeline.md).
 - The review before a setup run, and the Updates page for a waiting
   update, say for each machine whether the run leaves it alone, sets it up
   again and what may restart, creates or deletes it, and how long its

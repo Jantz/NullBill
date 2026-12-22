@@ -117,6 +117,7 @@ function duration(s) {
 }
 function clock(t) { return new Date(t * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}); }
 function day(t) { return new Date(t * 1000).toLocaleDateString([], {month: "short", day: "numeric"}); }
+function clockTime(t) { return new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}); }
 // When something was read: to the second today, with the day before that.
 function readAt(t) {
   const d = new Date(t * 1000);
@@ -194,24 +195,31 @@ function greetUpdated() {
   toast("NullBill was updated, and this page reloaded with the new version.", currentView === "updates" ? null : {text: "What changed", href: "#updates"}, 20);
 }
 
+// How long an answer may take before the page says the server is away: a
+// phone that lost its network otherwise waits for minutes, saying nothing.
+const LOOK_LIMIT = 30000, READ_LIMIT = 90000;
+const LOOKS = new Set(["/api/state", "/api/status", "/api/chat"]);
 async function api(path, body) {
-  const options = body === undefined ? {} : {
+  const options = body === undefined ? {signal: AbortSignal.timeout(LOOKS.has(path.split("?")[0]) ? LOOK_LIMIT : READ_LIMIT)} : {
     method: "POST",
     headers: {"Content-Type": "application/json", "X-NullBill": "1"},
     body: JSON.stringify(body),
+  };
+  const lost = () => {
+    connection(false);
+    return new ApiError("The page cannot reach the NullBill server. While NullBill updates it is away for about a minute; then try again.", 0);
   };
   let response;
   try {
     response = await fetch(path, {credentials: "same-origin", cache: "no-store", ...options});
   } catch {
-    connection(false);
-    throw new ApiError("The page cannot reach the NullBill server. While NullBill updates it is away for about a minute; then try again.", 0);
+    throw lost();
   }
   connection(true);
   const shell = response.headers.get("X-NullBill-Shell");
   if (SHELL && shell && shell !== SHELL && outdated(shell)) return new Promise(() => {});
   let data = {};
-  try { data = await response.json(); } catch { /* not JSON */ }
+  try { data = await response.json(); } catch { if (response.ok) throw lost(); /* cut off halfway; else not JSON */ }
   if (response.status === 401 && path !== "/api/login") {
     signedOut();
     throw new ApiError("You were signed out. Sign in again; nothing you saved is lost.", 401);
@@ -229,9 +237,36 @@ async function api(path, body) {
   return data;
 }
 
-// Said only when it is lost: a connected page needs no word for it.
+// Said only when it is lost: a connected page needs no word for it. Then the
+// page asks again every few seconds, not at its usual half minute.
+let heardAt = Date.now() / 1000, lostTimer = null;
 function connection(ok) {
+  if (ok) heardAt = Date.now() / 1000;
+  else $("conn-text").textContent = `No answer since ${clockTime(heardAt)}`;
   show("conn", !ok);
+  $("app").classList.toggle("lost", !ok);
+  clearTimeout(lostTimer);
+  lostTimer = !ok && state ? setTimeout(() => refreshStatus().catch(() => {}), 5000) : null;
+}
+
+// The first look. Until the server answers, the page says what that can be
+// and tries again by itself.
+let bootTimer = null;
+async function boot() {
+  clearTimeout(bootTimer);
+  const slow = setTimeout(() => { $("loading-text").textContent = "Still waiting for the server…"; }, 6000);
+  try {
+    await refresh();
+  } catch (error) {
+    show("loading", false);
+    $("offline-title").textContent = error.status ? "The server answers with an error" : "The server does not answer";
+    $("offline-why").textContent = error.status ? error.message : "This page keeps trying.";
+    show("offline-hints", !error.status);
+    show("offline", true);
+    bootTimer = setTimeout(boot, 5000);
+  } finally {
+    clearTimeout(slow);
+  }
 }
 
 // A line at the bottom until it is closed, or for `seconds` when it only
@@ -562,6 +597,7 @@ function route(focus) {
   }
   if (view === "services" && viewChanged) loadDemand().catch(() => {});
   if (view === "backups" && viewChanged) loadBackups().catch(() => {});
+  if (view === "alerts" && viewChanged) loadFired().catch(() => {});
   if (view === "updates" && viewChanged) say("update-result", "", "");
   placeChat();
   placeJob();
@@ -622,6 +658,7 @@ function showAgentTab(tab) {
   show("agent-settings", agentTab === "settings");
   show("agent-log", agentTab === "log");
   if (agentTab === "log") loadAgentLog();
+  if (agentTab === "settings" && currentView === "agent") loadNotes();
   if (agentTab === "chat") { markSeen(); requestAnimationFrame(scrollChatToNews); }
 }
 
@@ -651,6 +688,7 @@ function showAccessTab(tab) {
   if (phone.matches) $(`tab-${chosen}`).scrollIntoView({block: "nearest", inline: "nearest"});
   if (chosen === "people") loadPeople(false).catch((error) => say("people-result", "error", error.message));
   if (chosen === "tailscale") loadPath().catch(() => {});
+  if (chosen === "lan") loadWayIn().catch(() => {});
 }
 
 function showPlatform(name) {
@@ -2043,6 +2081,31 @@ function renderFiring() {
   }));
 }
 
+// What fired this week (nullbill/web/fired.py). A rule's name, spelled out:
+// what it said at the time is on the phone.
+function alertTitle(name) { return sentence(name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase()).replace(/\.$/, ""); }
+// How long, no finer than it is measured (every five minutes).
+function roughly(s) {
+  const minutes = Math.round(s / 60);
+  return minutes < 90 ? `${minutes} min` : minutes < 2880 ? `${Math.round(minutes / 60)} h` : `${Math.round(minutes / 1440)} days`;
+}
+async function loadFired() {
+  const got = await api("/api/alerts/fired");
+  // One that fires for the first time stands above already.
+  const rows = got.rows.filter((r) => r.ended !== null || r.times > 1);
+  show("fired", got.state === "ok");
+  show("fired-table", rows.length > 0);
+  show("fired-empty", rows.length === 0);
+  $("fired-empty").textContent = got.rows.length ? "Nothing else fired." : "Nothing fired.";
+  $("fired-rows").replaceChildren(...rows.map((r) => make("tr", {},
+    make("td", {}, make("span", {className: "fired-name"}, make("span", {className: `dot ${r.severity === "page" ? "bad" : "warn"}`, ariaHidden: "true"}),
+      make("span", {}, make("span", {className: "name", textContent: alertTitle(r.name)}), r.instance ? make("span", {className: "meta", textContent: ` ${r.instance}`}) : null,
+        make("span", {className: "sr-only", textContent: r.severity === "page" ? ", urgent" : ""})))),
+    make("td", {textContent: r.ended === null ? "Firing now" : clock(r.began)}),
+    make("td", {className: "num", textContent: String(r.times)}),
+    make("td", {className: "num", textContent: roughly(r.total_s)}))));
+}
+
 // The agent's settings.
 function renderAgentSignin(st) {
   const kind = st.agent_credential;
@@ -2099,25 +2162,57 @@ function renderRemoteAgents(names, ready) {
   }
 }
 
+// What the agent remembers. A text being edited is never painted over.
+let notesWere = null;
+async function loadNotes() {
+  const field = $("agent-notes");
+  if (notesWere !== null && field.value !== notesWere) return;
+  try {
+    notesWere = field.value = (await api("/api/chat/notes")).notes;
+  } catch (error) {
+    say("notes-result", "error", error.message);
+  }
+}
+
 let logEntries = [];
 async function loadAgentLog() {
   try {
-    logEntries = (await api("/api/agent-log")).entries.slice().reverse();
+    logEntries = (await api("/api/agent-log")).entries;
     paintAgentLog();
   } catch (error) {
     $("log-rows").replaceChildren(make("tr", {}, make("td", {colSpan: 5, textContent: error.message})));
   }
 }
+// Each kind of entry: its word, and what it was about when it names neither a command nor a title.
+const LOG_WORDS = {
+  run: ["Ran"], refused: ["Blocked"], approve: ["You approved"], decline: ["You declined"], "ask-owner": ["Asked you"], ask: ["Asked you"],
+  task: ["Task began"], "task-end": ["Task ended"], notes: ["Notes", "You changed what the agent remembers"],
+  settings: ["Settings", (e) => `${({manual: "Manual", auto: "Auto", yolo: "YOLO"})[e.mode] || e.mode} mode, model ${e.model}, thinking ${e.effort}`],
+  metrics: ["Read", (e) => `Measurements: ${e.query}`], "check-service": ["Looked", (e) => `at ${shareName(e.where)}`],
+  "check-updates": ["Looked", "for updates of NullBill"], "check-reach": ["Looked", "how your devices reach the server"],
+  "test-alert": ["Sent", "a test alert to your phone"], "simulate-upgrade": ["Looked", (e) => `at what apt would upgrade on ${shareName(e.where)}`],
+};
+const shareName = (where) => where === "host" ? "Proxmox" : where || "";
 function paintAgentLog() {
-  const WORD = {run: "Ran", refused: "Blocked", approve: "Approved", decline: "Declined", "ask-owner": "Asked you", ask: "Asked you", notes: "Notes"};
   const q = $("log-filter").value.trim().toLowerCase();
-  const what = (e) => `${e.where && e.where !== "host" ? `${e.where}: ` : ""}${e.command || e.what || e.question || e.kind || ""}`;
-  const rows = logEntries.filter((e) => !q || `${WORD[e.action] || e.action} ${what(e)} ${e.tier || ""}`.toLowerCase().includes(q)).map((e) => make("tr", {},
-    make("td", {className: "muted", textContent: clock(e.t)}),
-    make("td", {textContent: WORD[e.action] || e.action}),
-    make("td", {}, e.command ? make("code", {textContent: what(e)}) : make("span", {textContent: what(e)})),
-    make("td", {className: "hide-phone", textContent: e.by === "owner" ? "You" : "Agent"}),
-    make("td", {className: "hide-phone"}, e.tier ? make("span", {className: `tier ${e.tier}`, textContent: e.tier}) : null)));
+  const word = (e) => (LOG_WORDS[e.action] || [e.action])[0];
+  const about = (e) => { const said = (LOG_WORDS[e.action] || [])[1]; return typeof said === "function" ? said(e) : said || ""; };
+  const what = (e) => e.what || e.question || about(e) || e.kind || "";
+  const found = logEntries.filter((e) => !q || `${word(e)} ${what(e)} ${e.command || ""} ${e.where || ""} ${e.tier || ""}`.toLowerCase().includes(q));
+  $("log-count").textContent = !logEntries.length ? "" : q ? `${found.length} of ${logEntries.length}` : logEntries.length >= 200 ? "The newest 200" : `${logEntries.length} so far`;
+  show("log-hint", logEntries.length > 0);
+  const rows = found.map((e) => {
+    const bad = e.rc !== undefined && e.rc !== 0;
+    const lines = [e.command ? make("code", {textContent: e.command}) : make("span", {textContent: what(e)})];
+    const where = e.command ? [`On ${shareName(e.where)}`, e.what && e.what !== e.command && !/^Run on /.test(e.what) ? e.what : "", e.reason].filter(Boolean).join(" · ") : e.reason || "";
+    if (where || bad) lines.push(make("span", {className: "sub"}, where, bad ? make("span", {className: "log-bad", textContent: `${where ? " · " : ""}ended with exit code ${e.rc}`}) : null));
+    return make("tr", {},
+      make("td", {className: "muted", textContent: clock(e.t)}),
+      make("td", {textContent: word(e)}),
+      make("td", {}, ...lines),
+      make("td", {className: "hide-phone", textContent: e.by === "owner" ? "You" : "Agent"}),
+      make("td", {className: "hide-phone"}, e.tier ? make("span", {className: `tier ${e.tier}`, textContent: e.tier}) : null));
+  });
   const empty = q ? "Nothing matches the filter." : "Nothing yet. Each action the agent takes shows here before it runs.";
   $("log-rows").replaceChildren(...(rows.length ? rows : [make("tr", {}, make("td", {colSpan: 5, className: "muted", textContent: empty}))]));
 }
@@ -2176,14 +2271,18 @@ function renderPeople() {
   const others = view.people.length - 1;
   $("people-state").replaceChildren(
     ts.waits ? status("", "Waits for setup")
-      : ts.error ? status("warn", "Tailscale did not answer")
+      : ts.error ? status(ts.refused ? "bad" : "warn", ts.refused ? "Tailscale refused the saved client" : "Tailscale did not answer")
         : ts.in_place === false ? status("bad", "Changed in Tailscale")
           : status("good", "In force", others ? `${others} ${others > 1 ? "people" : "person"} besides you` : "only you"));
   show("people-waits", Boolean(ts.waits));
   $("people-waits").querySelector("span").textContent = ts.waits || "";
   show("people-drift", !ts.waits && ts.in_place === false);
   show("people-error", Boolean(ts.error));
-  $("people-error").querySelector("span").textContent = ts.error ? `${ts.error.split("; ").map(sentence).join(" ")} Who is listed here still holds. Their devices show again once Tailscale answers.` : "";
+  $("people-error-text").textContent = ts.refused
+    ? "People keep the access they have. To change it, or to see their devices, make a new OAuth client in Tailscale and paste it on the Tailscale tab."
+    : "People keep the access they have. Their devices show here again once Tailscale answers.";
+  $("people-error-why").textContent = ts.error ? sentence(ts.error) : "";
+  show("people-client", Boolean(ts.refused));
   $("people-count").textContent = `${view.limit.used} of ${view.limit.max} people on Tailscale's free plan, you included`;
   const full = view.limit.used >= view.limit.max;
   $("person-add").setAttribute("aria-disabled", full ? "true" : "false");
@@ -2393,6 +2492,10 @@ function wirePeople() {
     }
     return "Copied.";
   }));
+  $("people-client").addEventListener("click", () => {
+    location.hash = "#access/tailscale";
+    requestAnimationFrame(() => $("tailscale-client-form").querySelector("[data-unsettle]").click());
+  });
   $("people-sync").addEventListener("click", () => press($("people-sync"), "people-result", "Sending the policy to Tailscale…", async () => {
     peopleView = await peopleAsk("/api/people/sync", {});
     renderPeople();
@@ -2498,7 +2601,59 @@ function lanLeftText() {
   return left > 90 ? `within ${Math.ceil(left / 60)} minutes` : left > 0 ? "within a minute" : "now";
 }
 
+// How long Tailscale may be down before the server opens at home by itself.
+const FALLBACKS = [[30, "After 30 minutes"], [60, "After 1 hour"], [180, "After 3 hours"], [0, "Never"]];
+let wayIn = null;
+function lanShown() { return currentView === "access" && !$("sec-lan").hidden; }
+async function loadWayIn() {
+  if (!state || !built()) return;
+  wayIn = (await api("/api/way-in")).way_in;
+  renderWayIn();
+}
+function renderWayIn() {
+  const w = wayIn;
+  const down = w && w.state === "ok" && w.up === false && w.watching;
+  show("way-in-row", Boolean(w) && !(w.state === "ok" && w.up === null));
+  if (w) {
+    const lines = [w.state === "not set up" ? status("", "Not watched yet", "the next setup run adds that")
+      : w.state !== "ok" ? status("warn", "Not known", "the server did not answer")
+      : w.up ? status("good", "Up", w.at ? `looked ${ago(w.at)}` : "")
+      : !w.watching ? status("", "Not up yet")
+      : status("bad", w.down_s < 90 ? "Down since a moment ago" : `Down for ${w.down_s < 7200 ? count(Math.round(w.down_s / 60), "minute") : `${Math.round(w.down_s / 3600)} hours`}`, w.at ? `looked ${ago(w.at)}` : "")];
+    if (down) {
+      if (w.cause) lines.push(make("p", {className: "sub", textContent: sentence(w.cause)}));
+      for (const did of w.tried) lines.push(make("p", {className: "sub", textContent: `Tried: ${did}`}));
+      if (w.held) lines.push(make("p", {className: "sub", textContent: `Waits: ${w.held}`}));
+    } else for (const fault of w.faults || []) lines.push(make("p", {className: "sub", textContent: `On the router: ${fault}`}));
+    $("way-in").replaceChildren(...lines);
+  }
+  const events = (w && w.events) || [];
+  show("way-in-events", events.length > 0);
+  $("way-in-list").replaceChildren(...events.slice().reverse().map((e) => make("li", {}, make("span", {className: "muted", textContent: `${clock(e.at)}  `}), sentence(e.text))));
+}
+function renderFallback(lan) {
+  show("fallback", lan.state !== "open");
+  const now = lan.fallback_minutes;
+  const known = FALLBACKS.some(([m]) => m === now) ? FALLBACKS : [[now, `After ${now} minutes`], ...FALLBACKS];
+  $("fallback-minutes").replaceChildren(...known.map(([m, text]) => make("option", {value: String(m), textContent: text})));
+  $("fallback-minutes").value = String(now);
+}
+
 function renderLan(lan) {
+  if (document.activeElement !== $("fallback-minutes")) renderFallback(lan);
+  renderWayIn();
+  if (lan.opened) {
+    // Closed as the owner set it, and open for now.
+    const tailscale = lan.opened.why === "tailscale";
+    $("lan-state").replaceChildren(status("warn", "Open for now", `since ${clock(lan.opened.since)}`));
+    $("lan-status").textContent = tailscale ? "Tailscale is down, so this page and Proxmox's web page answer on your home network. Both close by themselves once Tailscale is back."
+      : "Opened by hand at the server. This page and Proxmox's web page answer on your home network until it closes them again.";
+    $("lan-open").querySelector("span").textContent = "Keep it open";
+    show("lan-close", false);
+    show("lan-keep", false);
+    show("lan-open", true);
+    return;
+  }
   const [kind, word, text] = LAN[lan.state];
   const left = lanLeft();
   const over = left === 0;
@@ -2510,6 +2665,7 @@ function renderLan(lan) {
   $("lan-minutes").textContent = lan.minutes;
   show("lan-close", lan.state === "open");
   show("lan-keep", lan.state === "closing");
+  $("lan-open").querySelector("span").textContent = "Reopen to the home network";
   show("lan-open", lan.state !== "open");
 }
 
@@ -2632,10 +2788,13 @@ function renderGuide(items) {
 }
 
 // Each count, the guide, the overview and the banner, from state and the run.
-// A runbook the page names in code, such as docs/runbooks/media.md, opens
-// as that file of the NullBill that runs here (version.docs), wherever it
-// is drawn; without a GitHub origin it stays the path it was.
+// A runbook the page names, such as docs/runbooks/media.md, opens as that
+// file of the NullBill that runs here (version.docs), wherever it is drawn:
+// in code as the path, in a sentence as "the media guide". Without a GitHub
+// origin it stays the path it was.
 const DOC_PATH = /^docs\/(?:[\w-]+\/)*[\w.-]+\.md$/;
+const DOC_IN_TEXT = /docs\/(runbooks|adr)\/(?:\d+-)?([\w-]+)\.md/;
+const docLink = (base, path) => make("a", {href: base + path, target: "_blank", rel: "noopener", title: path});
 function linkDocs(root) {
   const base = state && state.version && state.version.docs;
   if (!base || !root.querySelectorAll) return;
@@ -2643,13 +2802,27 @@ function linkDocs(root) {
   for (const code of found) {
     if (code.dataset.doc || !DOC_PATH.test(code.textContent.trim()) || code.closest("a")) continue;
     code.dataset.doc = "1";
-    const a = make("a", {href: base + code.textContent.trim(), target: "_blank", rel: "noopener"});
+    const a = docLink(base, code.textContent.trim());
     code.replaceWith(a);
     a.append(code);
   }
+  if (!DOC_IN_TEXT.test(root.textContent)) return;
+  const texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const named = [];
+  while (texts.nextNode()) if (DOC_IN_TEXT.test(texts.currentNode.data) && !texts.currentNode.parentElement.closest("a, code, pre, textarea, script")) named.push(texts.currentNode);
+  for (let text of named) {
+    for (let at = DOC_IN_TEXT.exec(text.data); at; at = DOC_IN_TEXT.exec(text.data)) {
+      const link = docLink(base, at[0]);
+      link.textContent = `${at.index ? "the" : "The"} ${at[2].replaceAll("-", " ")} ${at[1] === "adr" ? "decision" : "guide"}`;
+      const rest = text.splitText(at.index);
+      rest.data = rest.data.slice(at[0].length);
+      rest.before(link);
+      text = rest;
+    }
+  }
 }
 new MutationObserver((changes) => {
-  for (const c of changes) for (const n of c.addedNodes) if (n.nodeType === 1) linkDocs(n);
+  for (const c of changes) for (const n of c.addedNodes) if (n.nodeType === 1) linkDocs(n); else if (n.nodeType === 3 && n.parentElement) linkDocs(n.parentElement);
 }).observe(document.body, {childList: true, subtree: true});
 
 // A step that is done shows its state and one button, which brings its
@@ -2981,7 +3154,7 @@ function renderUpdates() {
   $("nightly-host").checked = parts.host !== false;
   $("nightly-reboot").checked = parts.reboot !== false;
   renderNightlyLast(v.nightly);
-  renderOwnPins(v.own || {installed: [], pending: []});
+  renderPrograms(v.programs || []);
   renderUpdateEffect(n > 0 ? v.effect : null);
   // The server.
   const b = v.server.built;
@@ -3007,38 +3180,50 @@ function renderUpdates() {
 }
 // Last night, as the morning's message said it: what installed, what was
 // rolled back, what waits, each a line of its own (nullbill/nightly.py).
-const NIGHT_HEADS = [["installed", "Installed"], ["rolled_back", "Rolled back"], ["waits", "Waits for you"], ["failed", "Failed"], ["later", "Tries again next night"]];
+const NIGHT_HEADS = [["installed", "Installed", "installed"], ["rolled_back", "Put back after a failed check", "put back"], ["waits", "Waits for you", "waiting for you"], ["failed", "Failed", "failed"], ["later", "Tries again next night", "for next night"]];
+const nightOpen = {last: false};
 function renderNightlyLast(n) {
   const ended = n.ended;
   show("nightly-last", Boolean(ended));
   if (!ended) return;
   const report = n.report || {};
   const groups = NIGHT_HEADS.filter(([k]) => (report[k] || []).length);
-  $("nightly-last").replaceChildren(make("p", {textContent: `Last night, ${ago(ended.at)}${groups.length ? ":" : `: ${ended.text}`}`}),
-    ...groups.map(([k, head]) => make("div", {}, make("span", {className: "meta", textContent: head}), make("ul", {className: "say-list"}, ...report[k].map((line) => li(line))))));
+  // The numbers in sight; what each was opens under them.
+  const said = groups.length ? groups.map(([k, , word]) => `${report[k].length} ${word}`).join(", ") : ended.text;
+  const more = groups.length ? make("details", {className: "night-more", open: nightOpen.last}, make("summary", {textContent: "What happened"}),
+    ...groups.map(([k, head]) => make("div", {}, make("span", {className: "meta", textContent: head}), make("ul", {className: "say-list"}, ...report[k].map((line) => li(line)))))) : null;
+  if (more) more.addEventListener("toggle", () => { nightOpen.last = more.open; });
+  $("nightly-last").replaceChildren(make("p", {textContent: `Last night, ${ago(ended.at)}: ${said}`}), ...(more ? [more] : []));
 }
-// This server's own versions: newer than the checkout's, and those that
-// wait for a yes or failed here, each with its button.
-function renderOwnPins(own) {
-  show("own-pending", own.pending.length > 0);
-  $("own-pending-list").replaceChildren(...own.pending.map((s) => {
-    const failed = s.why === "failed";
-    const button = make("button", {type: "button", className: "btn small", textContent: failed ? "Try again" : "Install"});
-    button.addEventListener("click", () => press(button, "own-pending-result", "Starting…", async () => {
-      const answer = await api("/api/updates/install", {name: s.name});
-      state.version = answer.version;
-      follow(answer.job, true, $("own-pending-result"));
-      refresh().catch(() => {});
-      return `${s.title} ${shortVersion(s.to)} is installing. Each guest it changes is copied first.`;
-    }));
-    return make("li", {}, make("span", {className: "change-subject", textContent: s.title}),
-      make("span", {className: "meta", textContent: `${shortVersion(s.from || "")} to ${shortVersion(s.to)}`}),
-      make("span", {className: `tag${failed ? " bad" : ""}`, textContent: failed ? "Failed here, put back" : "Waits for your yes"}), button);
+// Every program the server runs, those that wait for the owner first
+// (nullbill/web/versions.py).
+function renderPrograms(rows) {
+  show("programs", rows.length > 0);
+  // Two empty columns say less than none.
+  $("programs").classList.toggle("none-newer", !rows.some((r) => r.next));
+  $("programs-rows").replaceChildren(...rows.map((r) => {
+    const waits = r.why === "yes" || r.why === "failed";
+    const button = waits ? make("button", {type: "button", className: "btn small", textContent: r.why === "failed" ? "Try again" : "Install"}) : null;
+    if (button) {
+      button.setAttribute("aria-label", `${button.textContent} ${r.title} ${shortVersion(r.next)}`);
+      button.addEventListener("click", () => press(button, "programs-result", "Starting…", async () => {
+        const answer = await api("/api/updates/install", {name: r.name});
+        state.version = answer.version;
+        follow(answer.job, true, $("programs-result"));
+        refresh().catch(() => {});
+        return `${r.title} ${shortVersion(r.next)} is installing. Each guest it changes is copied first.`;
+      }));
+    }
+    const note = r.pinned ? "held in config.yaml" : r.at ? `since ${day(r.at)}` : "";
+    const newer = !r.next ? null
+      : make("span", {className: "ver-next"}, make("span", {className: "ver", textContent: shortVersion(r.next)}),
+        status(...{yes: ["warn", "waits for your yes"], failed: ["bad", "failed here, put back"], setup: ["info", "with the next setup run"]}[r.why]));
+    const row = make("tr", {}, make("td", {className: "name", textContent: r.title}),
+      make("td", {className: "prog-version"}, make("span", {className: "ver", textContent: shortVersion(r.version)}), note ? make("span", {className: "meta", textContent: ` ${note}`}) : null),
+      make("td", {className: "prog-next"}, newer, r.said ? make("details", {className: "fail-more"}, make("summary", {textContent: "Why it failed"}), make("p", {className: "help", textContent: sentence(r.said)})) : null),
+      make("td", {className: "actions"}, button));
+    return row;
   }));
-  show("own-installed", own.installed.length > 0);
-  $("own-installed-list").replaceChildren(...own.installed.map((s) => make("li", {},
-    make("span", {className: "change-subject", textContent: s.title}),
-    make("span", {className: "meta", textContent: `${shortVersion(s.version)}, installed here; NullBill pins ${shortVersion(s.checkout || "")}`}))));
 }
 // What the waiting update does to each machine: read from the files it
 // changes (nullbill/preview.py), before anything of it is installed.
@@ -3127,6 +3312,8 @@ function attentionItems() {
     add("warn", pending > 1 ? `The agent waits for your OK on ${pending} requests` : "The agent waits for your OK",
       card ? card.querySelector(".card-title").textContent : "", [b]);
   }
+  if (state.lan.opened) add("warn", state.lan.opened.why === "tailscale" ? "Tailscale is down on the server" : "Opened to the home network by hand",
+    "This page and Proxmox are open on your home network for now.", [link("Access", "#access/lan")]);
   const apply = state.last_jobs.apply;
   if (apply && apply.state === "failed" && !apply.stopped && !runningAction()) {
     const e = apply.error;
@@ -3280,8 +3467,9 @@ function renderOverview() {
     const [bKind, bWord, bSub] = backupsWord(st.backups);
     cell("Backups", bWord, bKind, bSub, "#backups");
     const lan = st.lan.state;
-    cell("Home network", lan === "closed" ? "Closed" : lan === "closing" ? "Closing" : "Open", lan === "closed" ? "good" : "warn",
-      lan === "closed" ? "Proxmox only over Tailscale" : "Proxmox answers on your LAN", "#access/lan");
+    const openNow = Boolean(st.lan.opened);
+    cell("Home network", openNow ? "Open for now" : lan === "closed" ? "Closed" : lan === "closing" ? "Closing" : "Open", lan === "closed" && !openNow ? "good" : "warn",
+      openNow ? (st.lan.opened.why === "tailscale" ? "Tailscale is down" : "Opened at the server") : lan === "closed" ? "Proxmox only over Tailscale" : "Proxmox answers on your LAN", "#access/lan");
     // The checks of the last run that got as far as them: a setup run ends
     // with them. What they found then, with when; nothing checks in between.
     const c = st.checks;
@@ -4468,7 +4656,10 @@ async function demandAct(button, feedback, body) {
         acting(false);
         const ok = await confirmDialog({
           title: `Stop ${andList(g.stop.map((o) => o.title))} to start ${g.title}?`,
-          text: `While ${g.title} runs, the ${g.card} is its own. ${andList(g.stop.map((o) => o.title))} uses it now; it shuts down cleanly and starts again by itself when ${g.title} stops.`,
+          // The desktop gives the card back when it stops, and its users start
+          // again by themselves; the other way round nothing brings it back.
+          text: g.name && g.name !== "desktop" ? `${g.title} needs the ${g.card}, which ${andList(g.stop.map((o) => o.title))} uses now. Stopping shuts down cleanly; nothing is deleted.`
+            : `While ${g.title} runs, the ${g.card} is its own. ${andList(g.stop.map((o) => o.title))} uses it now; it shuts down cleanly and starts again by itself when ${g.title} stops.`,
           points: g.stop.map((o) => `${o.title}: ${o.busy.length ? `in use (${o.busy.join("; ")})` : "not in use"}`),
           yes: `Stop ${g.stop.length > 1 ? "them" : "it"} and start ${g.title}`,
           danger: g.stop.some((o) => o.busy.length),
@@ -4531,13 +4722,16 @@ async function refreshStatus() {
   paintStates();
   if (currentView === "services" && !$("confirm").open) loadDemand().catch(() => {});
   if (pathShown()) loadPath().catch(() => {});
+  if (lanShown()) loadWayIn().catch(() => {});
   if (currentView === "backups") loadBackups().catch(() => {});
+  if (currentView === "alerts") loadFired().catch(() => {});
   if (state && lastStatus.stamp && lastStatus.stamp !== state.stamp) refreshSoon();
 }
 
 async function refresh() {
   const st = await api("/api/state");
   show("loading", false);
+  show("offline", false);
   if (!st.auth || !st.has_password) {
     clearInterval(statusTimer);
     stopChat();
@@ -5126,7 +5320,7 @@ function signInAgent(event, fieldId, resultId) {
 // The chat with the agent.
 const chat = {
   seq: 0, timer: null, running: false, busy: false, pending: [], asks: new Set(), nodes: new Map(),
-  typing: null, seen: 0, latest: 0, mode: "manual", failures: 0,
+  typing: null, live: null, writing: "", waiting: "", seen: 0, latest: 0, mode: "manual", failures: 0,
   // The agent's checklist that is still current, and pictures waiting to be sent.
   plan: null, pictures: [], task: null,
 };
@@ -5146,7 +5340,7 @@ function scheduleChat() {
   clearTimeout(chat.timer);
   if (!chat.running) return;
   const quick = chat.busy || chat.pending.length;
-  const delay = chat.failures ? Math.min(15000, 2000 * chat.failures) : quick ? 1200 : chatVisible() ? 4000 : 12000;
+  const delay = chat.failures ? Math.min(15000, 2000 * chat.failures) : chat.writing && chatVisible() ? 500 : quick ? 1200 : chatVisible() ? 4000 : 12000;
   chat.timer = setTimeout(pollChat, delay);
 }
 
@@ -5168,6 +5362,7 @@ function clearChatLog() {
   chat.nodes.clear();
   chat.asks.clear();
   chat.typing = null;
+  chat.live = null;
   chat.plan = null;
 }
 
@@ -5195,6 +5390,10 @@ function applyChat(view) {
   const hadPending = chat.pending.length;
   chat.busy = view.busy;
   chat.queued = view.queued || 0;
+  chat.writing = view.busy ? view.writing || "" : "";
+  const waiting = view.busy ? view.waiting || "" : "";
+  if (waiting && !chat.waiting) announce(waiting);
+  chat.waiting = waiting;
   chat.pending = view.pending || [];
   // A request that is no longer pending on the server has expired.
   for (const [id, node] of chat.nodes) {
@@ -5210,7 +5409,7 @@ function applyChat(view) {
   if (state && state.chat) { state.chat.busy = view.busy; state.chat.pending = chat.pending.length; }
   paintTyping();
   paintChatShell();
-  if (news && atEnd || view.events.some((e) => e.kind === "user")) log.scrollTop = log.scrollHeight;
+  if (atEnd && (news || chat.writing) || view.events.some((e) => e.kind === "user")) log.scrollTop = log.scrollHeight;
   if (news && chatVisible()) markSeen();
   if (news && !chatVisible()) {
     const last = view.events.filter((e) => ["assistant", "proposal", "ask"].includes(e.kind)).at(-1);
@@ -5255,10 +5454,10 @@ function paintChatShell() {
   show("chat-copy", signed);
   const missing = signed && c.installed === false;
   show("chat-notice", missing);
-  if (missing) $("chat-notice").textContent = "The agent's program is not on the server yet. Press Update NullBill in the menu beside Run setup, then ask again.";
+  if (missing) $("chat-notice").textContent = "The agent's program is not on the server yet. Press Update NullBill on the Updates page, then ask again.";
   const log = $("chat-log");
   const empty = log.querySelector(".chat-empty");
-  const hasMessages = [...log.children].some((n) => !n.classList.contains("chat-empty") && !n.classList.contains("typing"));
+  const hasMessages = [...log.children].some((n) => !["chat-empty", "typing", "live"].some((c) => n.classList.contains(c)));
   if (signed && !hasMessages && !empty) log.prepend(chatEmpty());
   if (hasMessages && empty) empty.remove();
   $("chat").classList.toggle("blank", signed && !hasMessages);
@@ -5268,14 +5467,36 @@ function paintChatShell() {
   show("chat-stop", chat.busy);
 }
 
+// What the agent is writing right now. The paragraph itself follows as a
+// message of its own and is what a screen reader reads, once.
+function paintWriting() {
+  const log = $("chat-log");
+  if (!chat.writing) {
+    if (chat.live) chat.live.remove();
+    chat.live = null;
+    return;
+  }
+  if (!chat.live) {
+    chat.live = make("div", {className: "msg assistant live"});
+    chat.live.setAttribute("aria-hidden", "true");
+  }
+  if (chat.live.dataset.text !== chat.writing) {
+    chat.live.dataset.text = chat.writing;
+    chat.live.replaceChildren(...markdown(chat.writing));
+  }
+  log.append(chat.live);
+}
+
 function paintTyping() {
+  paintWriting();
   const log = $("chat-log");
   if (chat.busy) {
     if (!chat.typing) {
       chat.typing = make("div", {className: "typing"}, make("i"), make("i"), make("i"), make("span"));
       chat.typing.setAttribute("aria-hidden", "true");
     }
-    chat.typing.lastChild.textContent = chat.queued ? `Working, then ${chat.queued} more message${chat.queued === 1 ? "" : "s"} of yours` : "Working";
+    const doing = chat.waiting || (chat.writing ? "Writing" : "Working");
+    chat.typing.lastChild.textContent = chat.queued ? `${doing}, then ${chat.queued} more message${chat.queued === 1 ? "" : "s"} of yours` : doing;
     log.append(chat.typing);
   } else if (chat.typing) {
     chat.typing.remove();
@@ -5287,7 +5508,8 @@ function addToLog(node) {
   const log = $("chat-log");
   const empty = log.querySelector(".chat-empty");
   if (empty) empty.remove();
-  if (chat.typing && chat.typing.parentElement === log) log.insertBefore(node, chat.typing);
+  const tail = [chat.live, chat.typing].find((n) => n && n.parentElement === log);
+  if (tail) log.insertBefore(node, tail);
   else log.append(node);
   return node;
 }
@@ -5388,8 +5610,9 @@ function renderEvent(e) {
       if (!node) break;
       node.dataset.state = e.ok ? "ok" : "fail";
       node.querySelector(".t-mark").replaceChildren(icon(e.ok ? "check" : "x"));
+      if (e.rc) node.querySelector(".t-label").after(make("span", {className: "t-rc", textContent: `exit code ${e.rc}`}));
       if (e.output) node.append(...shownOutput(e.output, e.full));
-      else node.querySelector("summary").addEventListener("click", (ev) => ev.preventDefault());
+      else node.append(make("p", {className: "out-note", textContent: "It printed nothing."}));
       break;
     }
     case "proposal":
@@ -5397,7 +5620,7 @@ function renderEvent(e) {
       break;
     case "proposal_update": {
       const node = chat.nodes.get(e.id);
-      if (node) settleRequest(node, e.state, e.output, e.full, e.says);
+      if (node) settleRequest(node, e.state, e);
       break;
     }
     case "ask":
@@ -5527,19 +5750,27 @@ const SETTLED = {
   declined: ["", "Declined"], expired: ["", "Expired: not answered in 30 minutes"],
 };
 
-function settleRequest(card, stateName, output, full, says) {
+function settleRequest(card, stateName, {output = "", full = "", says = "", rc = 0} = {}) {
   card.dataset.state = stateName;
   if (stateName === "pending") return;
   card.classList.add("settled");
   const actions = card.querySelector(".actions");
   if (actions) actions.remove();
   const body = card.querySelector(".card-body");
+  // Decided: what it would change is there to look up, not to read past.
+  const diff = body.querySelector(":scope > .diff");
+  if (diff) {
+    const more = make("details", {className: "ran-diff"}, make("summary", {textContent: "What it changes"}));
+    diff.replaceWith(more);
+    more.append(diff);
+  }
   let line = card.querySelector(".settled-line");
   if (!line) {
     line = make("p", {className: "settled-line"});
     body.append(line);
   }
-  const [kind, text] = SETTLED[stateName] || ["", stateName];
+  // A command that ran and said no is neither "Done" nor the page's failure.
+  const [kind, text] = stateName === "done" && rc ? ["warn", `Ended with exit code ${rc}`] : SETTLED[stateName] || ["", stateName];
   line.replaceChildren(status(kind, text));
   if (says) {
     // The page's own word on what it did: a sentence, not a terminal's output.
@@ -6120,7 +6351,8 @@ document.addEventListener("DOMContentLoaded", () => {
   // Back in sight after minutes or hours in the background, where timers
   // sleep: everything is asked again at once.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && state) { refreshSoon(); refreshStatus().catch(() => {}); pollChat(); }
+    if (document.hidden) return;
+    if (state) { refreshSoon(); refreshStatus().catch(() => {}); pollChat(); } else if (!$("offline").hidden) boot();
   });
   document.addEventListener("input", (event) => { if (event.target.removeAttribute) event.target.removeAttribute("aria-invalid"); });
   // Buttons that hand a question to the agent.
@@ -6359,6 +6591,18 @@ document.addEventListener("DOMContentLoaded", () => {
       say("port-mapping-result", "error", error.message);
     }
   });
+  $("fallback-minutes").addEventListener("change", async () => {
+    const asked = Number($("fallback-minutes").value);
+    say("fallback-result", "busy", "Saving…");
+    try {
+      state.lan = (await api("/api/home-fallback", {minutes: asked})).lan;
+      say("fallback-result", "ok", asked ? "Saved. The next setup run puts it in place." : "Saved. After the next setup run it stays closed; at the server's own keyboard, nb-open-lan opens it.");
+      refresh();
+    } catch (error) {
+      renderFallback(state.lan);
+      say("fallback-result", "error", error.message);
+    }
+  });
   $("auto-fix").addEventListener("change", async () => {
     try {
       await saveSettings({auto_fix: $("auto-fix").checked});
@@ -6512,6 +6756,14 @@ document.addEventListener("DOMContentLoaded", () => {
       return "Saved. The next setup run puts the policy in place with it.";
     }, missing || id);
   });
+  $("notes-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const field = $("agent-notes");
+    press(submitter(event), "notes-result", "Saving…", async () => {
+      notesWere = field.value = (await api("/api/chat/notes", {notes: field.value, was: notesWere || ""})).notes;
+      return field.value.trim() ? "Saved. It knows from its next answer on." : "Saved: nothing to remember.";
+    }, field);
+  });
   $("ssh-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const field = $("ssh-keys");
@@ -6614,8 +6866,7 @@ document.addEventListener("DOMContentLoaded", () => {
   paintInstall();
   checkTrust();
 
-  refresh().catch((error) => {
-    show("loading", false);
-    toast(error.message);
-  });
+  $("offline-retry").addEventListener("click", () => { $("offline-why").textContent = "Asking the server…"; boot(); });
+  window.addEventListener("online", () => { if (state) refreshStatus().catch(() => {}); else boot(); });
+  boot();
 });

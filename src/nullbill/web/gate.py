@@ -1779,6 +1779,23 @@ def r_nb_power(args, _p):
     return change("changes what the host runs on demand")
 
 
+def r_nb_lifeline(args, _p):
+    """The host's watch over the way in (nullbill/lifeline.py). Opening the
+    server to the home network, or closing the only way in, is the owner's."""
+    verb = next((a for a in args if not a.startswith("-")), "")
+    if verb in ("status", "look"):
+        return read()
+    if verb == "open":
+        return risky("opens the page and Proxmox to the home network", "open")
+    if verb == "close":
+        return risky("closes the page and Proxmox to the home network, which may be the only way in now", "close")
+    return change("repairs the server's way in as it does every two minutes")
+
+
+def r_nb_open_lan(_args, _p):
+    return risky("opens the page and Proxmox to the home network", "open")
+
+
 def r_nvidia(args, _p):
     return (
         change("changes the graphics card's settings or writes a file")
@@ -2458,6 +2475,8 @@ RULES = {
     "smartctl": r_smartctl,
     "nvidia-smi": r_nvidia,
     "nb-power": r_nb_power,
+    "nb-lifeline": r_nb_lifeline,
+    "nb-open-lan": r_nb_open_lan,
     "nvme": r_nvme,
     "parted": r_parted,
     "fdisk": r_fdisk,
