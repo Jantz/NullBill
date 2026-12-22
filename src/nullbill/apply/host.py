@@ -3,9 +3,9 @@ screen, and closing it to the home network (lan.py)."""
 
 from pathlib import Path
 
-from nullbill import desktop, lan, legacy, power
+from nullbill import desktop, lan, legacy, lifeline, power
 from nullbill.apply.certs import BROWSER_CERT, browser_cert, page_spki, page_url
-from nullbill.apply.core import PVE_FIREWALL, PVE_HOST_FIREWALL, Context, Step, host_files, host_out, run_playbook, step
+from nullbill.apply.core import NTFY, PVE_FIREWALL, PVE_HOST_FIREWALL, Context, Step, host_files, host_out, run_playbook, step
 from nullbill.artifacts import write_build
 from nullbill.errors import NullBillError
 
@@ -16,12 +16,16 @@ def stage_render(ctx: Context) -> None:
 
 
 def host_inputs(ctx: Context) -> dict:
+    topic = ctx.secrets.data.get("ntfy_topic")
     return {
         "host_baseline_api_name": f"pve.{ctx.bare['domain']}",
         "host_baseline_api_address": ctx.bare["zones"]["mgmt"]["host_ip"],
         "host_baseline_ntfs": any(m["fstype"] == "ntfs" for m in legacy.mounts(ctx.bare)),
         # What runs on demand, for the host's nb-power.
         "host_baseline_power": power.render_policy(ctx.plan),
+        # What its nb-lifeline watches, and the phone it tells by itself.
+        "host_baseline_lifeline": lifeline.render(ctx.plan, ctx.model),
+        "host_baseline_ntfy_url": NTFY + topic if topic else "",
     } | desktop_host_inputs(ctx)
 
 

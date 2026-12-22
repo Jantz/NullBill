@@ -404,6 +404,14 @@ def test_a_page_that_stopped_answering_is_restarted(server):
     assert server.calls == [again]
 
 
+def test_a_page_the_host_never_reached_is_left_alone(server):
+    """Before a first setup run gives the container its leg in the mgmt
+    zone, the page works at home and the host cannot ask it."""
+    server.page = False
+    server.ticks(90)
+    assert server.calls == []
+
+
 def test_the_hosts_route_to_the_zones_is_put_back(server):
     server.armed().route = False
     server.ticks(12)

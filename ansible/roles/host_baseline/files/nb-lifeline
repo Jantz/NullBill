@@ -710,6 +710,12 @@ def mend_page(settings: dict, state: dict, seen: dict, now: float, passed: float
     away = bool(seen["up"]) and "page" not in seen["vpn"]["reaches"]
     if page is None and not away:
         return
+    if page is not None and page["answers"]:
+        state["page_known"] = True
+    # Until a first setup run gives the container its leg in the mgmt zone,
+    # the page answers at home only, which the host does not ask.
+    if not state.get("page_known"):
+        return
     if page is not None and (not page["there"] or (page["answers"] and not away)):
         state.pop("page", None)
         return
