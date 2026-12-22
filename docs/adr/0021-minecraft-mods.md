@@ -171,11 +171,8 @@ gate: the reach is the game server's, which the owner already runs.
 
 ## Consequences
 
-- When NullBill's pin for Minecraft moves, a server with mods made for
-  the old version fails plan until **Check for updates** took newer ones
-  or they are removed, since Fabric refuses to start otherwise. Until a
-  mod has a version for the new Minecraft, the owner can hold the server
-  back with the old pins under `games.<name>` in config.yaml.
+- When NullBill's pin for Minecraft moves, a server whose plugins or mods
+  are for the old version stays on that one (amended 2026-12-22, below).
 - Paper keeps its own files (`paper-*.yml`, `plugins/<name>/`) in the
   server's home. They stay when the kind changes, unused.
 - A `.jar` put into `/var/lib/minecraft/plugins` by hand still loads on
@@ -195,9 +192,39 @@ gate: the reach is the game server's, which the owner already runs.
 - A mod's own settings on the page: they are files in the server's home.
 - Sending players the mods they need: the page names them, each player
   installs them.
-- Holding Minecraft back by itself while a mod has no version for a new
-  release.
 - Factorio's mod portal, which needs the owner's factorio.com token.
+
+## Amendment, 2026-12-22: a server stays on the Minecraft its mods are for
+
+Until now plan refused a server with a mod that was not for the pinned
+Minecraft. Minecraft 26.4 came out on 2026-12-08 and 26.4.1 on
+2026-12-17; on 2026-12-22 Modrinth had no Voxy and no VoxyServer for
+either. One such mod would have stopped every setup run, of everything on
+the server, from the day the pin moved until its author released one.
+
+- The games stage writes down what each Minecraft server was set up with
+  (`$NULLBILL_HOME/minecraft-pins.json`: Mojang's file, Java, Paper,
+  Fabric), once the server answered.
+- `mods.hold`, while the model is built: a server with a plugin or mod
+  that is not for the catalog's Minecraft gets the pins it was last set up
+  with, if its whole list is for that version. The plan, the Services page
+  and the agent say so and name what holds it back. Everything else moves
+  as before, other Minecraft servers included.
+- A server that no run has written down yet can only have run 26.3, the
+  one Minecraft the catalog pinned until then
+  (`data/minecraft-before.yaml`).
+- Nothing goes back: only the version the server ran last is taken, since
+  an older one does not open its world. When the list is for neither, plan
+  refuses as before.
+- **Check for updates** asks for the newest Minecraft first. Once
+  everything in the list has a version for it, the page offers to take
+  them all and asks before it moves the server; until then it names what
+  is missing and offers newer files for the Minecraft that runs.
+- `games.<name>.version` in config.yaml is the owner's own pin and turns
+  this off for that server.
+
+A held server gets no newer Paper build or Fabric loader: those pins are
+for the newest Minecraft only.
 
 ## Not tested on real hardware
 

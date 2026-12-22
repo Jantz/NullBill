@@ -296,6 +296,12 @@ does not have to exist yet.
   cannot be removed first.
 - **Check for updates** asks Modrinth for newer versions and shows them;
   nothing updates until you press **Take it**. Apply afterwards.
+- **When a new Minecraft comes out**, a server stays on the one it runs
+  until everything in its list has a version for the new one. The row says
+  so and names what it waits for. **Check for updates** offers the move
+  once it is possible and asks first: everyone who plays needs the new
+  version then, and the world does not go back. To move without waiting,
+  remove what it waits for and press **Check for updates** again.
 - Changing between Paper and Fabric, or back to Vanilla, empties the
   list after asking: a plugin is no mod. Things only a plugin or mod put
   into a world may be gone when it is opened without it.

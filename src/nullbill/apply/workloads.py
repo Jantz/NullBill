@@ -5,7 +5,7 @@ import secrets
 import shlex
 import time
 
-from nullbill import applied, custom, desktop, games, legacy, llm, media, power, torrents
+from nullbill import applied, custom, desktop, games, legacy, llm, media, mods, power, torrents
 from nullbill.apply import core
 from nullbill.apply.certs import BROWSER_CERT, browser_cert, trust_ca
 from nullbill.apply.core import (
@@ -321,6 +321,7 @@ def stage_games(ctx: Context) -> None:
             # How long players waited after the role had run: the page's
             # preview says so before the next run that sets the game up.
             applied.note(ctx.home, name, playbook, answered_s=round(time.monotonic() - began, 1))
+        mods.remember(ctx.home, ctx.model, name)
         # Only a game with admins in config.yaml is asked for its list:
         # Terraria keeps none, and nb-game fails there.
         missing = []

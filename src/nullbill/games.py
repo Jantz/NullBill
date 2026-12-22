@@ -294,7 +294,9 @@ def plan_section(model: dict, planned_services: dict, sizes: dict, errors: list[
                 errors.append(f"games.{name}.settings.{key}: NullBill sets this itself")
         number, proto = port(model, name)
         why = f"Players need {CLIENT[of]} {game['version']}, the same version as the server."
-        entry: dict = {"title": game["title"], "version": game["version"], "port": Note(f"{proto}/{number}", why)}
+        stays = mods.held_note(model, name) if of == "minecraft" else ""
+        version = Note(game["version"], stays) if stays else game["version"]
+        entry: dict = {"title": game["title"], "version": version, "port": Note(f"{proto}/{number}", why)}
         if of != name:
             entry["game"] = of
         allow = [*model["proxy"]["allow"], *svc.get("proxy_allow", [])]

@@ -25,6 +25,7 @@ from nullbill import (
     hostroot,
     lan,
     llm,
+    mods,
     names,
     owner,
     power,
@@ -3179,6 +3180,9 @@ def test_games_stage_runs_each_role_waits_and_makes_the_admins(ctx):
     assert f"games: Minecraft {MINECRAFT} answers at 10.42.8.25:25565" in c.log
     assert f"games: Terraria {TERRARIA} answers at 10.42.8.26:7777" in c.log
     assert f"games: Factorio {FACTORIO} answers at 10.42.8.27:34197" in c.log
+    # The Minecraft it was set up with, for when the catalog has moved on and its mods have not.
+    kept = json.loads((c.home / mods.KEPT).read_text())
+    assert list(kept) == ["minecraft"] and kept["minecraft"]["version"] == MINECRAFT
     # Again: the admins are there, and nothing is typed.
     apply.stage_games(c)
     assert servers["2025"]["typed"] == ["op owner_a"] and servers["2027"]["typed"] == ["/promote owner_a"]
