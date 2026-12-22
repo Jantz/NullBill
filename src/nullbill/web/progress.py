@@ -36,6 +36,7 @@ STAGE_TEXT = {
     "media": "Set up Jellyfin",
     "torrents": "Set up the download client",
     "games": "Set up the game servers",
+    "desktop": "Set up the desktop",
     "ci": "Build the CI runner images",
     "agents": "Set up the coding agent",
     "logs": "Send logs to the log store",

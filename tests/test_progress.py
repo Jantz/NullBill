@@ -30,6 +30,8 @@ def test_a_finished_apply_has_every_stage_done_with_its_time():
     view = summarize("apply", "\n".join(lines) + "\n", "done", times(400, 300))
     steps = view["steps"]
     assert [s["name"] for s in steps] == [PREPARE] + [n for n, _ in STAGES]
+    # A stage the page has no words for showed its bare name.
+    assert not [s["name"] for s in steps if s["text"] == s["name"]]
     assert all(s["status"] == "done" for s in steps)
     assert steps[0]["seconds"] == 2 and steps[1]["seconds"] == 10 and steps[-1]["seconds"] == 300 - 10 * (len(STAGES) - 1)
     assert view["verify"]["counts"] == {"PASS": 1, "FAIL": 0, "SKIP": 1, "DEGRADED": 1}
