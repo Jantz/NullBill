@@ -21,9 +21,9 @@ operator_claude_oauth_token: ""
 
 # The agent CLI (docs/adr/0002-agent-cli.md): Claude Code's native Linux
 # binary from its npm platform package, pinned by checksum.
-operator_claude_code_version: 2.1.311
+operator_claude_code_version: 2.1.352
 operator_claude_code_url: "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-{{ operator_claude_code_version }}.tgz"
-operator_claude_code_sha512: 764d6554cb7b9fe36562e70a33b74ba7f3dfacadf6a5aff8a0a42469c7dace54a3f2b1be8641faef09c39da146f46b366a5dce8caf0f4d51e06765861d7a1652
+operator_claude_code_sha512: bd0c72932e224c66c13e4f54f08e0b18ced347b336a6a7f186e32d1a9e676990a3041ea73de08eb3ad4480c98fadc1b0abcf7f43d123367395f54d6b0955b305
 
 # The NullBill page, where nb-page starts verify and reads its output: its
 # URL, the agent's token there, and the page's public key (SHA-256 of the
@@ -41,7 +41,7 @@ operator_loki_url: "https://monitoring.{{ operator_domain }}:3100"
 operator_domain: nullbill.internal
 
 # From ansible/roles/step_ca, for step-cli.
-step_cli_version: 0.31.0-1
+step_cli_version: 0.31.1-1
 
 # The PVE host as the agent reaches it with `ssh pve`: its mgmt address and
 # its ed25519 host key ("ssh-ed25519 AAAA..."). Empty: no `ssh pve`.

@@ -1,7 +1,7 @@
 {
-  "game_factorio_version": "2.1.24",
-  "game_factorio_url": "https://factorio.com/get-download/2.1.24/headless/linux64",
-  "game_factorio_sha256": "c49b66cff90aceff87b30f2973af0df7f51712cb2ee3153e0169d9bed46a964f",
+  "game_factorio_version": "2.1.28",
+  "game_factorio_url": "https://factorio.com/get-download/2.1.28/headless/linux64",
+  "game_factorio_sha256": "5f207455970c4cfb9eee40c258c08122c7544a2b1f2bcf9d02bb94d901c33cbb",
   "game_factorio_port": 34197,
   "game_factorio_settings": {
     "name": "Factorio on NullBill",

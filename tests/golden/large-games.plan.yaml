@@ -292,13 +292,13 @@ games:
       - owner_a
   terraria:
     title: Terraria
-    version: 1.4.5.8
-    # Players need Terraria (PC) 1.4.5.8, the same version as the server.
+    version: 1.4.6.2
+    # Players need Terraria (PC) 1.4.6.2, the same version as the server.
     port: tcp/7777
   factorio:
     title: Factorio
-    version: 2.1.24
-    # Players need Factorio 2.1.24, the same version as the server.
+    version: 2.1.28
+    # Players need Factorio 2.1.28, the same version as the server.
     port: udp/34197
     # The base game: anyone who owns Factorio can join.
     space_age: false

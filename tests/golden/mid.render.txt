@@ -1375,9 +1375,9 @@ provider "registry.opentofu.org/bpg/proxmox" {
         "node_name": "${var.node_name}",
         "datastore_id": "local",
         "content_type": "iso",
-        "file_name": "debian-13-genericcloud-amd64-20261111-2659.img",
-        "url": "https://cloud.debian.org/images/cloud/trixie/20261111-2659/debian-13-genericcloud-amd64-20261111-2659.qcow2",
-        "checksum": "3247873136ba09b060fab45e9c115239f81c1d401fce00b8fa9b872013f7135d6a40b12462ab5ac03b9fa4ed5955dd0e8d1c900109a939ad7a0a4dafe7dea47b",
+        "file_name": "debian-13-genericcloud-amd64-20261217-2695.img",
+        "url": "https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-amd64-20261217-2695.qcow2",
+        "checksum": "95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42",
         "checksum_algorithm": "sha512"
       }
     },

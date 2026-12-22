@@ -727,17 +727,17 @@ games:
     title: Terraria
     # The file https://terraria.org/api/get/dedicated-servers-names lists
     # first. Re-Logic publishes no checksum; this is the download's.
-    version: 1.4.5.8
-    url: https://terraria.org/api/download/pc-dedicated-server/terraria-server-1458.zip
-    sha256: f513a4ac9789d34af766291ae217c9cd7d9472e13782a0e2b17512f70d7a8334
+    version: 1.4.6.2
+    url: https://terraria.org/api/download/pc-dedicated-server/terraria-server-1462.zip
+    sha256: 51a1f96c9f2c781cfaa28bd2467d4d11427fad3da90c3e6d21984ba6278deb80
     settings: {}
   factorio:
     title: Factorio
     # The stable headless release in https://factorio.com/api/latest-releases,
     # with its checksum from https://factorio.com/download/sha256sums/.
-    version: 2.1.24
-    url: https://factorio.com/get-download/2.1.24/headless/linux64
-    sha256: c49b66cff90aceff87b30f2973af0df7f51712cb2ee3153e0169d9bed46a964f
+    version: 2.1.28
+    url: https://factorio.com/get-download/2.1.28/headless/linux64
+    sha256: 5f207455970c4cfb9eee40c258c08122c7544a2b1f2bcf9d02bb94d901c33cbb
     # false: the base game, which everyone who owns Factorio can join.
     # true: the Space Age expansion, which every player must own. Decided
     # when the map is made.
@@ -810,8 +810,8 @@ images:
     sha512: 4c0c27ca6ceab5ef0b84db57825a00f26157ef1854bafe97297813e1cbe8ecb8cc9c453cab6b3b0efe1ba193a50c47ece1e41d950e411b8730b835b71e9e754b
   # From https://cloud.debian.org/images/cloud/trixie/20261026-2643/SHA512SUMS
   debian-cloud:
-    url: https://cloud.debian.org/images/cloud/trixie/20261111-2659/debian-13-genericcloud-amd64-20261111-2659.qcow2
-    sha512: 3247873136ba09b060fab45e9c115239f81c1d401fce00b8fa9b872013f7135d6a40b12462ab5ac03b9fa4ed5955dd0e8d1c900109a939ad7a0a4dafe7dea47b
+    url: https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-amd64-20261217-2695.qcow2
+    sha512: 95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
 
   # The desktop's Fedora (docs/adr/0023-desktop.md): Fedora's Generic cloud
   # image of its newest release, with the SHA-256 the release's CHECKSUM

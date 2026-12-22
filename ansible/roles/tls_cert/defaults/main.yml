@@ -18,4 +18,4 @@ tls_cert_manage_services: true
 # The step-cli every guest with a certificate runs: the one the step_ca and
 # operator roles install, so a guest that has two of these roles is not asked
 # for two versions (tools/pins moves the three together).
-tls_cert_step_cli_version: 0.31.0-1
+tls_cert_step_cli_version: 0.31.1-1
