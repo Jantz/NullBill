@@ -61,6 +61,14 @@ def clear_work(folder: Path | None = None) -> list[Path]:
     return gone
 
 
+# What ssh says when it never got as far as running the command: only then
+# may the same command be sent again.
+NEVER_RAN = re.compile(r"^(ssh: connect to host |kex_exchange_identification: |Connection timed out during banner exchange)", re.MULTILINE)
+# Seconds before each further try: a firewall reload, sshd restarting, or a
+# moment without the network, which used to end a whole run.
+CONNECT_AGAIN_S = (3, 10, 20)
+
+
 class SshReach:
     """The real Reach: ssh and ansible-playbook on the controller."""
 
@@ -73,11 +81,15 @@ class SshReach:
 
     def host(self, command: str, stdin: str | None = None, timeout: int = 900) -> tuple[int, str, str]:
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", self.target, command]
-        try:
-            proc = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            # A stage error like any other, so the run stops with its stage named.
-            return 124, "", f"no answer from the host within {timeout} s"
+        for pause in (*CONNECT_AGAIN_S, None):
+            try:
+                proc = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                # A stage error like any other, so the run stops with its stage named.
+                return 124, "", f"no answer from the host within {timeout} s"
+            if pause is None or proc.returncode != 255 or not NEVER_RAN.search(proc.stderr):
+                break
+            time.sleep(pause)
         return proc.returncode, proc.stdout, proc.stderr
 
     def local(self, argv: list[str], cwd: Path, env: dict[str, str], capture: bool = False) -> tuple[int, str]:

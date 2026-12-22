@@ -2466,6 +2466,29 @@ def test_a_host_that_stops_answering_fails_the_stage_instead_of_crashing(monkeyp
     assert reach.host("vzdump 2010", timeout=5) == (124, "", "no answer from the host within 5 s")
 
 
+@pytest.mark.parametrize(
+    ("said", "tries"),
+    [
+        ("ssh: connect to host 192.0.2.10 port 22: Connection refused\n", 4),
+        ("kex_exchange_identification: read: Connection reset by peer\n", 4),
+        # The command may have run: sending it again could do it twice.
+        ("client_loop: send disconnect: Broken pipe\n", 1),
+        ("Connection to 192.0.2.10 closed by remote host.\n", 1),
+    ],
+)
+def test_a_command_is_sent_again_only_when_ssh_never_reached_the_host(monkeypatch, tmp_path, said, tries):
+    sent, slept = [], []
+
+    def refused(argv, **kwargs):
+        sent.append(argv)
+        return apply.reach.subprocess.CompletedProcess(argv, 255, "", said)
+
+    monkeypatch.setattr(apply.reach.subprocess, "run", refused)
+    monkeypatch.setattr(apply.reach.time, "sleep", slept.append)
+    assert apply.SshReach("root@192.0.2.10", tmp_path).host("pct start 2010") == (255, "", said)
+    assert len(sent) == tries and slept == list(apply.reach.CONNECT_AGAIN_S[: tries - 1])
+
+
 def test_ansible_waits_for_a_vm_that_is_still_booting(monkeypatch, tmp_path):
     seen = {}
 
