@@ -75,9 +75,8 @@ class Context:
     known_hosts: Path | None = None  # the controller's own, ~/.ssh/known_hosts
     run: Runner | None = None  # verify's runner; the real one is ssh_run
     log: list[str] = field(default_factory=list)
-    files_stopped: bool = False  # apply stopped the files guest for a disk change
-    media_stopped: bool = False  # likewise the Jellyfin guest
-    torrents_stopped: bool = False  # and the download client's
+    disks_change: set[str] = field(default_factory=set)  # guests that must (re)start to see their kept disks (kept.py)
+    copying: str | None = None  # the kept files the host copies right now
     legacy_mounted: bool = False  # a kept disk was mounted in this run
     kept_before: set[str] | None = None  # disks disks.json protects, as this run found it
     full: bool = False  # run every playbook, even where its inputs are unchanged (applied.py)

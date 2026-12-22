@@ -4,8 +4,10 @@ they are erased, and the mount points of the guests that show them."""
 import json
 import shlex
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 
-from nullbill import legacy, media, power, torrents
+from nullbill import legacy, media, torrents
 from nullbill.apply import core
 from nullbill.apply.core import ApplyError, Context, host_out, see_changes, shut_down
 from nullbill.home import write_record
@@ -86,65 +88,231 @@ def converted(ctx: Context, disk_id: str) -> None:
         ctx.kept_before.discard(disk_id)
 
 
-def files_vmid(ctx: Context) -> int:
-    return ctx.model["network"]["vmid_base"] + ctx.model["services"][FILES]["id"]
+@dataclass(frozen=True)
+class Sharer:
+    """A guest that kept disks are bind-mounted into. A container keeps its
+    own copy of a mount, so it must not run while the host unmounts one, and
+    sees a new one only once it has started again. `shows` gives the plan's
+    mount points for it, as the host's path and pct's line for it."""
+
+    name: str
+    title: str
+    seconds: int  # what a clean shutdown and a start may take
+    shows: Callable[[Context], list[tuple[str, str]]]
+
+    def vmid(self, ctx: Context) -> int:
+        """By the model: the plan may no longer hold the guest."""
+        return ctx.model["network"]["vmid_base"] + ctx.model["services"][self.name]["id"]
 
 
-def files_running(ctx: Context) -> bool:
-    rc, out, _ = ctx.reach.host(f"pct status {files_vmid(ctx)}")
+def _files_shows(ctx: Context) -> list[tuple[str, str]]:
+    # backup=0 says so in the config; PVE never backs up a bind mount anyway.
+    return [
+        (m["mount"], f"{m['mount']},mp={legacy.SHARE_ROOT}/{m['name']},backup=0,ro={'1' if m['mode'] == 'ro' else '0'}")
+        for m in legacy.shares(ctx.bare)
+    ]
+
+
+def _media_shows(ctx: Context) -> list[tuple[str, str]]:
+    return [(m["mount"], media.mount_point(m)) for m in legacy.shares(ctx.bare)]
+
+
+def _torrents_shows(ctx: Context) -> list[tuple[str, str]]:
+    want = torrents.store(ctx.bare)
+    return [(want["path"], torrents.mount_point(want))] if want else []
+
+
+FILES_GUEST = Sharer(FILES, "the files guest", 60, _files_shows)
+SHARERS = (
+    FILES_GUEST,
+    Sharer(media.JELLYFIN, "the Jellyfin guest", 60, _media_shows),
+    # qBittorrent writes what it holds in memory before it ends.
+    Sharer(torrents.QBITTORRENT, "the download client's guest", 120, _torrents_shows),
+)
+
+
+@dataclass
+class MountPoints:
+    """A container's mpN entries: index and value by what they mount."""
+
+    binds: dict[str, tuple[int, str]]  # a kept disk's path on the host, or a folder's below it
+    volumes: dict[str, tuple[int, str]]  # a volume of a PVE storage
+    used: set[int]
+
+    def by_path(self) -> dict[str, str]:
+        """The volumes by their path in the guest."""
+        return {_mp_fields(value)[1]: volume for volume, (_, value) in self.volumes.items()}
+
+    def setting(self, now: str | None, line: str) -> str | None:
+        """What `pct set` takes for line to be the mount point of what is
+        mounted as `now` (keeping its index), or None when it is already."""
+        index, value = (self.binds | self.volumes).get(now or "", (None, ""))
+        if value and _mp_fields(value) == _mp_fields(line):
+            return None
+        if index is None:
+            index = min(i for i in range(256) if i not in self.used)
+            self.used.add(index)
+        return f"--mp{index} {shlex.quote(line)}"
+
+
+def _mp_fields(value: str) -> tuple[str, ...]:
+    """What matters in a mount point line, however PVE orders it: what it
+    mounts, the path in the guest, read-only and whether it is backed up."""
+    head, *rest = value.split(",")
+    opts = dict(item.split("=", 1) for item in rest if "=" in item)
+    return head, opts.get("mp", ""), opts.get("ro", "0"), opts.get("backup", "0")
+
+
+def mount_points(ctx: Context, guest: Sharer) -> MountPoints | None:
+    """None while no such guest of NullBill's exists (a container of the
+    owner's own may hold the VMID)."""
+    rc, config, _ = ctx.reach.host(f"pct config {guest.vmid(ctx)}")
+    if rc != 0 or f"hostname: {guest.name}" not in config.splitlines():
+        return None
+    found = MountPoints({}, {}, set())
+    for line in config.splitlines():
+        key, _, value = line.partition(": ")
+        if not (key.startswith("mp") and key[2:].isdigit()):
+            continue
+        index, head = int(key[2:]), value.split(",", 1)[0]
+        found.used.add(index)
+        if head.startswith(legacy.LEGACY_ROOT + "/"):
+            found.binds[head] = (index, value)
+        elif not head.startswith("/"):
+            found.volumes[head] = (index, value)
+    return found
+
+
+def running(ctx: Context, guest: Sharer) -> bool:
+    rc, out, _ = ctx.reach.host(f"pct status {guest.vmid(ctx)}")
     return rc == 0 and "running" in out
 
 
-def stop_files(ctx: Context) -> None:
-    """Before a kept mount changes under it: a container keeps its own copy of
-    the mount, so it must not run while the host unmounts."""
-    if not ctx.files_stopped and files_mount_points(ctx) is not None and files_running(ctx):
-        shut_down(ctx, "tofu", FILES, files_vmid(ctx))
-        ctx.say("tofu: stopped the files guest while its disks change")
-    ctx.files_stopped = True
+def stop(ctx: Context, guest: Sharer) -> None:
+    """Before what is mounted into it changes; attach starts it again."""
+    if guest.name not in ctx.disks_change and running(ctx, guest):
+        shut_down(ctx, "tofu", guest.name, guest.vmid(ctx), timeout=guest.seconds)
+        ctx.say(f"tofu: stopped {guest.title} while its disks change")
+    ctx.disks_change.add(guest.name)
 
 
-def stop_users(ctx: Context, path: str) -> None:
+def stop_users(ctx: Context, path: str = legacy.LEGACY_ROOT) -> None:
     """Every guest that bind-mounts the kept partition at path, or a folder
-    of it: the files guest, Jellyfin and the download client (which writes
-    there), so that nothing changes the files while they are copied."""
-    stop_files(ctx)
-    for found, stop in ((media_mount_points, stop_media), (torrents_mount_points, stop_torrents)):
-        mounts = found(ctx)
-        if mounts is not None and any(p == path or p.startswith(path + "/") for p in mounts[0]):
-            stop(ctx)
+    of it, so that nothing changes the files under it."""
+    for guest in SHARERS:
+        found = mount_points(ctx, guest)
+        if found and any(p == path or p.startswith(path + "/") for p in found.binds):
+            stop(ctx, guest)
+
+
+def resume_guests(ctx: Context) -> None:
+    """After a run that stopped on the way: start the guests it had shut
+    down for their disks, so that a refused change does not leave the shares
+    and Jellyfin down. Not while a copy still reads their files."""
+    if ctx.copying:
+        ctx.say(f"tofu: the guests that use {ctx.copying} stay off until it is copied; the next run starts them")
+        return
+    for guest in SHARERS:
+        if guest.name in ctx.disks_change & ctx.shut_down and mount_points(ctx, guest) is not None and not running(ctx, guest):
+            rc, _, _ = ctx.reach.host(f"pct start {guest.vmid(ctx)}")
+            ctx.say(f"tofu: {'started' if rc == 0 else 'could not start'} {guest.title} again")
+
+
+def detach(ctx: Context) -> None:
+    """Before the host unmounts anything or OpenTofu removes a guest: take
+    off each mount point the plan no longer shows in it."""
+    for guest in SHARERS:
+        found = mount_points(ctx, guest)
+        if found is None:
+            continue
+        keep = {path for path, _ in guest.shows(ctx)} if guest.name in ctx.bare["guests"] else set()
+        stale = [f"mp{found.binds[path][0]}" for path in sorted(set(found.binds) - keep)]
+        if stale:
+            stop(ctx, guest)
+            host_out(ctx, "tofu", f"pct set {guest.vmid(ctx)} --delete {','.join(stale)}")
+            ctx.say(f"tofu: took {len(stale)} folder(s) of kept disks off {guest.title}")
+
+
+def attach(ctx: Context) -> None:
+    """Give each guest the kept disks the plan shows in it, set as root
+    (PVE refuses bind mounts to API tokens), and have it see them."""
+    for guest in SHARERS:
+        if guest.name not in ctx.bare["guests"]:
+            continue
+        vmid = guest.vmid(ctx)
+        found = mount_points(ctx, guest)
+        if found is None:
+            raise ApplyError("tofu", f"container {vmid} is not {guest.title} of NullBill's")
+        if guest.name == torrents.QBITTORRENT:
+            make_downloads(ctx)
+        lines: list[tuple[str | None, str]] = [*guest.shows(ctx)]
+        if guest is FILES_GUEST:
+            lines += copy_lines(ctx, found)
+        if sets := [s for now, line in lines if (s := found.setting(now, line))]:
+            stop(ctx, guest)
+            host_out(ctx, "tofu", f"pct set {vmid} {' '.join(sets)}")
+            ctx.say(f"tofu: gave {guest.title} {len(sets)} folder(s) of kept disks")
+        if guest is FILES_GUEST:
+            free_moved(ctx)
+        # A disk mounted on the host after the guest started shows up in it
+        # only once the guest starts again.
+        if guest.name in ctx.disks_change or (ctx.legacy_mounted and lines):
+            see_changes(ctx, "tofu", guest.name, guest.seconds, wake=False)
+            ctx.disks_change.discard(guest.name)
+
+
+def make_downloads(ctx: Context) -> None:
+    """The downloads folder, on the kept disk itself and never under an
+    empty mount point: the host script leaves that immutable while the disk
+    is away."""
+    want = torrents.store(ctx.bare)
+    if want is None:
+        return
+    made = f"findmnt -rno TARGET --mountpoint {shlex.quote(want['mount'])} >/dev/null && mkdir -p {shlex.quote(want['path'])}"
+    rc, _, err = ctx.reach.host(made)
+    if rc != 0:
+        why = (err.strip() or "it is not mounted")[:200]
+        raise ApplyError("tofu", f"could not make {want['path']} on the kept disk {want['share']}: {why}")
+
+
+def copy_lines(ctx: Context, found: MountPoints) -> list[tuple[str | None, str]]:
+    """The copies of converted kept disks: volumes the files guest owns,
+    backed up with it. apply never takes one off; that is the owner's call.
+    Found by their path in the guest: a copy the owner moved in PVE is a new
+    volume at the same path, and stays. A copy apply moved (move_copies)
+    takes its new volume here."""
+    records = copy_records(ctx)
+    at, olds = found.by_path(), moved_volumes(ctx) if records else set()
+    lines: list[tuple[str | None, str]] = []
+    for name, record in sorted(records.items()):
+        path = f"{legacy.SHARE_ROOT}/{name}"
+        now = at.get(path)
+        volume = record["volume"] if now is None or now in olds else now
+        lines.append((now, f"{volume},mp={path},backup=1"))
+    return lines
 
 
 def copy_disks(ctx: Context) -> None:
     """Before a kept disk the plan converts is unmounted or wiped: copy each
     of its kept partitions to a volume of the files guest (evacuate), and
-    wait until nb-legacy-copy has checked and recorded each copy. A copy
-    that fails starts again what it stopped: the disk is as it was."""
-    try:
-        _copy_disks(ctx)
-    except ApplyError:
-        resume_guests(ctx)
-        raise
-
-
-def _copy_disks(ctx: Context) -> None:
+    wait until nb-legacy-copy has checked and recorded each copy."""
     todo = [(disk_id, d["converts"]) for disk_id, d in sorted(ctx.bare["disks"].items()) if (d.get("converts") or {}).get("evacuate")]
     if not todo:
         return
     copied = {line.split()[0] for line in host_out(ctx, "tofu", f"{COPY} list").splitlines() if line.strip()}
-    vmid = str(files_vmid(ctx))
+    vmid = str(FILES_GUEST.vmid(ctx))
     for disk_id, converts in todo:
         for c in converts["copies"]:
             if c["name"] in copied:
                 continue
-            # Nothing may change the files while they are copied.
-            stop_users(ctx, f"{legacy.LEGACY_ROOT}/{c['name']}")
+            where = f"{legacy.LEGACY_ROOT}/{c['name']}"
+            stop_users(ctx, where)
             unit = f"nb-legacy-copy-{c['name']}"
-            argv = [COPY, "copy", c["name"], converts["evacuate"], vmid, str(c["size_gib"]), disk_id]
-            run_unit(ctx, unit, argv)
-            where = f"{legacy.LEGACY_ROOT}/{c['name']} ({c['used_gib']} GiB)"
-            ctx.say(f"tofu: copying {where} to {converts['evacuate']} before {disk_id} is converted")
+            run_unit(ctx, unit, [COPY, "copy", c["name"], converts["evacuate"], vmid, str(c["size_gib"]), disk_id])
+            ctx.copying = where
+            ctx.say(f"tofu: copying {where} ({c['used_gib']} GiB) to {converts['evacuate']} before {disk_id} is converted")
             wait_unit(ctx, unit, c["used_gib"])
+            ctx.copying = None
             record = copy_records(ctx).get(c["name"])
             if record is None:
                 why = host_out(ctx, "tofu", f"journalctl -q -u {unit} -n 5 -o cat || true").strip()
@@ -185,37 +353,33 @@ def move_copies(ctx: Context) -> None:
     """Copies of a disk that is storage now move onto it (phase 3): each is
     copied again and checked, then the files guest takes the new volume and
     the old one is freed. A copy the owner moved in PVE stays where it is.
-    Only the files guest mounts a copy (Jellyfin and the download client
-    bind-mount kept partitions on the host alone), so only it stops."""
+    Only the files guest mounts a copy, so only it stops."""
     targets = {disk_id: d["storage"] for disk_id, d in ctx.bare["disks"].items() if d.get("use") == "storage"}
     if not targets or FILES not in ctx.bare["guests"]:
         return
-    found = files_mount_points(ctx)
-    at = volume_paths(found[2]) if found else {}
+    found = mount_points(ctx, FILES_GUEST)
+    at = found.by_path() if found else {}
     olds = moved_volumes(ctx)
-    vmid = str(files_vmid(ctx))
+    vmid = str(FILES_GUEST.vmid(ctx))
     for name, record in sorted(copy_records(ctx).items()):
         target = targets.get(record["disk"])
         current = at.get(f"{legacy.SHARE_ROOT}/{name}", record["volume"])
         if target is None or record["volume"].split(":", 1)[0] == target:
-            continue  # not for a storage disk, or moved already (attach_shares swaps it)
+            continue  # not for a storage disk, or moved already (attach swaps it)
         if current != record["volume"] and current not in olds:
             continue  # the owner moved it in PVE
-        stop_files(ctx)
+        stop(ctx, FILES_GUEST)
         unit = f"nb-legacy-copy-{name}"
         run_unit(ctx, unit, [COPY, "move", name, current, target, vmid])
+        ctx.copying = f"the copy {name}"
         ctx.say(f"tofu: moving the copy {name} from {current} to {target}")
         wait_unit(ctx, unit, int(record["bytes"]) // 2**30)
+        ctx.copying = None
         moved = copy_records(ctx).get(name, {}).get("volume", "")
         if not moved.startswith(f"{target}:"):
             why = host_out(ctx, "tofu", f"journalctl -q -u {unit} -n 5 -o cat || true").strip()
             raise ApplyError("tofu", f"moving the copy {name} to {target} failed; it stays on {current}: {why}")
         ctx.say(f"tofu: {name}: moved to {moved} and checked")
-
-
-def volume_paths(volumes: "MountPoints") -> dict[str, str]:
-    """The files guest's volume mount points: path in the guest -> volume."""
-    return {_mp_fields(value)[1]: volume for volume, (_, value) in volumes.items()}
 
 
 def moved_volumes(ctx: Context) -> set[str]:
@@ -228,13 +392,13 @@ def free_moved(ctx: Context) -> None:
     moved = [line.split() for line in host_out(ctx, "tofu", f"{COPY} moved").splitlines() if line.strip()]
     if not moved:
         return
-    vmid = files_vmid(ctx)
+    vmid = FILES_GUEST.vmid(ctx)
     config = host_out(ctx, "tofu", f"pct config {vmid}")
     for _, old in moved:
         holders = [line.split(":", 1)[0] for line in config.splitlines() if line.split(": ", 1)[-1].split(",", 1)[0] == old]
         if any(not h.startswith("unused") for h in holders):
-            continue  # still mounted; attach_shares swaps it first
-        stop_files(ctx)
+            continue  # still mounted; attach swaps it first
+        stop(ctx, FILES_GUEST)
         if holders:
             host_out(ctx, "tofu", f"pct set {vmid} --delete {','.join(holders)}")
         else:
@@ -256,21 +420,6 @@ def check_writable(ctx: Context, m: dict) -> None:
         raise ApplyError("tofu", f"{problem} Nothing was changed.")
 
 
-def resume_guests(ctx: Context) -> None:
-    """After a mount or a copy was refused: start the guests this run stopped
-    for it, so a refused change does not leave the share and Jellyfin down."""
-    for name, stopped, exists, running, vmid in (
-        (FILES, ctx.files_stopped, files_mount_points, files_running, files_vmid),
-        (media.JELLYFIN, ctx.media_stopped, media_mount_points, media_running, media_vmid),
-        (torrents.QBITTORRENT, ctx.torrents_stopped, torrents_mount_points, torrents_running, torrents_vmid),
-    ):
-        # One that runs on demand and was off before the run stays off.
-        was_off = name in power.on_demand(ctx.bare) and name not in ctx.shut_down
-        if stopped and not was_off and exists(ctx) is not None and not running(ctx):
-            rc, _, _ = ctx.reach.host(f"pct start {vmid(ctx)}")
-            ctx.say(f"tofu: {'started' if rc == 0 else 'could not start'} guest {vmid(ctx)} again after the refused mount")
-
-
 def legacy_disks(ctx: Context) -> None:
     """Mount each kept partition and unmount those the plan dropped. The
     host script refuses anything unsafe (nb-legacy-disk)."""
@@ -284,13 +433,9 @@ def legacy_disks(ctx: Context) -> None:
     for name, m in sorted(want.items()):
         if m["mode"] == "rw" and m["fstype"] == "ntfs" and (name not in listed or name in changed):
             check_writable(ctx, m)
-    detach_stale(ctx)
-    detach_media(ctx)
-    detach_torrents(ctx)
+    detach(ctx)
     if gone or changed:
-        stop_files(ctx)
-        stop_media(ctx)
-        stop_torrents(ctx)
+        stop_users(ctx)
     for name in gone:
         host_out(ctx, "tofu", shlex.join([LEGACY, "unmount", name]))
         ctx.say(f"tofu: stopped keeping {legacy.LEGACY_ROOT}/{name}; its disk is left as it is")
@@ -299,11 +444,7 @@ def legacy_disks(ctx: Context) -> None:
         argv = [LEGACY, "mount", m["disk"], str(m["n"]), m["uuid"], m["fstype"], m["mode"], name, host_id, host_id]
         # The one journal the owner let apply discard, if Windows left it.
         argv += [m["discard_journal"]] if "discard_journal" in m else []
-        try:
-            out = host_out(ctx, "tofu", shlex.join(argv))
-        except ApplyError:
-            resume_guests(ctx)
-            raise
+        out = host_out(ctx, "tofu", shlex.join(argv))
         if out.strip().endswith("mounted"):
             how = "read-write" if m["mode"] == "rw" else "read-only"
             cleared = ", after discarding the journal Windows left" if "discarded" in out else ""
@@ -323,293 +464,3 @@ def record_disks(ctx: Context, mounts: list[dict]) -> None:
         out.append({k: m[k] for k in keys} | {"used_bytes": sizes.get("used"), "size_bytes": sizes.get("size")})
     mounted = {m["disk"] for m in out}
     write_disks(ctx, {"mounts": out, "unconverted": sorted(kept_disks(ctx) - mounted)})
-
-
-def media_vmid(ctx: Context) -> int:
-    return ctx.model["network"]["vmid_base"] + ctx.model["services"][media.JELLYFIN]["id"]
-
-
-def media_mount_points(ctx: Context) -> tuple["MountPoints", set[int]] | None:
-    """The Jellyfin guest's kept-disk bind mount points (host path -> index,
-    value) and every mpN index in use; None while no Jellyfin guest of
-    NullBill's exists."""
-    rc, config, _ = ctx.reach.host(f"pct config {media_vmid(ctx)}")
-    if rc != 0 or f"hostname: {media.JELLYFIN}" not in config.splitlines():
-        return None
-    current, used = {}, set()
-    for line in config.splitlines():
-        key, _, value = line.partition(": ")
-        if key.startswith("mp") and key[2:].isdigit():
-            used.add(int(key[2:]))
-            if value.startswith(legacy.LEGACY_ROOT + "/"):
-                current[value.split(",", 1)[0]] = (int(key[2:]), value)
-    return current, used
-
-
-def media_running(ctx: Context) -> bool:
-    rc, out, _ = ctx.reach.host(f"pct status {media_vmid(ctx)}")
-    return rc == 0 and "running" in out
-
-
-def stop_media(ctx: Context) -> None:
-    """Like stop_files, for Jellyfin, which bind-mounts the same kept disks."""
-    if ctx.media_stopped:
-        return
-    found = media_mount_points(ctx)
-    if found is None or not found[0]:
-        return
-    if media_running(ctx):
-        shut_down(ctx, "tofu", media.JELLYFIN, media_vmid(ctx))
-        ctx.say("tofu: stopped the Jellyfin guest while its disks change")
-    ctx.media_stopped = True
-
-
-def detach_media(ctx: Context) -> None:
-    """Before the host unmounts anything or OpenTofu removes the guest: take
-    each kept disk the plan no longer shares off the Jellyfin guest."""
-    found = media_mount_points(ctx)
-    if found is None:
-        return
-    current, _ = found
-    keep = {m["mount"] for m in legacy.shares(ctx.bare)} if media.enabled(ctx.bare) else set()
-    stale = [f"mp{current[path][0]}" for path in sorted(set(current) - keep)]
-    if stale:
-        stop_media(ctx)
-        host_out(ctx, "tofu", f"pct set {media_vmid(ctx)} --delete {','.join(stale)}")
-        ctx.say(f"tofu: took {len(stale)} kept disk(s) off the Jellyfin guest")
-
-
-def attach_media(ctx: Context) -> None:
-    """Each shared kept disk as a read-only bind mount point of the Jellyfin
-    guest, set as root like the files guest's, then a start so it sees them."""
-    if not media.enabled(ctx.bare):
-        return
-    vmid = media_vmid(ctx)
-    found = media_mount_points(ctx)
-    if found is None:
-        raise ApplyError("tofu", f"container {vmid} is not NullBill's Jellyfin guest")
-    current, used = found
-    sets = []
-    for m in legacy.shares(ctx.bare):
-        if m["mount"] in current:
-            index, value = current[m["mount"]]
-        else:
-            index = min(i for i in range(256) if i not in used)
-            used.add(index)
-            value = ""
-        line = media.mount_point(m)
-        if not value or _mp_fields(value) != _mp_fields(line):
-            sets.append(f"--mp{index} {shlex.quote(line)}")
-    if sets:
-        if not ctx.media_stopped and media_running(ctx):
-            shut_down(ctx, "tofu", media.JELLYFIN, vmid)
-        ctx.media_stopped = True
-        host_out(ctx, "tofu", f"pct set {vmid} {' '.join(sets)}")
-        ctx.say(f"tofu: gave the Jellyfin guest {len(sets)} kept disk(s), read-only")
-    # A disk mounted on the host after the guest started shows up in it only
-    # once the guest starts again.
-    if not ctx.media_stopped and not (ctx.legacy_mounted and legacy.shares(ctx.bare)):
-        return
-    see_changes(ctx, "tofu", media.JELLYFIN, 60, wake=False)
-    ctx.media_stopped = False
-
-
-def torrents_vmid(ctx: Context) -> int:
-    return ctx.model["network"]["vmid_base"] + ctx.model["services"][torrents.QBITTORRENT]["id"]
-
-
-def torrents_mount_points(ctx: Context) -> tuple["MountPoints", set[int]] | None:
-    """The download client's guest: its bind mount points of kept disks
-    (host path -> index, value) and every mpN index in use; None while no
-    such guest of NullBill's exists."""
-    rc, config, _ = ctx.reach.host(f"pct config {torrents_vmid(ctx)}")
-    if rc != 0 or f"hostname: {torrents.QBITTORRENT}" not in config.splitlines():
-        return None
-    current, used = {}, set()
-    for line in config.splitlines():
-        key, _, value = line.partition(": ")
-        if key.startswith("mp") and key[2:].isdigit():
-            used.add(int(key[2:]))
-            if value.startswith(legacy.LEGACY_ROOT + "/"):
-                current[value.split(",", 1)[0]] = (int(key[2:]), value)
-    return current, used
-
-
-def torrents_running(ctx: Context) -> bool:
-    rc, out, _ = ctx.reach.host(f"pct status {torrents_vmid(ctx)}")
-    return rc == 0 and "running" in out
-
-
-def stop_torrents(ctx: Context) -> None:
-    """Like stop_files, for the download client, which writes to a folder
-    of a kept disk."""
-    if ctx.torrents_stopped:
-        return
-    found = torrents_mount_points(ctx)
-    if found is None or not found[0]:
-        return
-    if torrents_running(ctx):
-        # qBittorrent writes what it holds in memory before it ends.
-        shut_down(ctx, "tofu", torrents.QBITTORRENT, torrents_vmid(ctx), timeout=120)
-        ctx.say("tofu: stopped the download client's guest while its disk changes")
-    ctx.torrents_stopped = True
-
-
-def detach_torrents(ctx: Context) -> None:
-    """Before the host unmounts anything or OpenTofu removes the guest: take
-    off the downloads folder when the plan puts it elsewhere or nowhere."""
-    found = torrents_mount_points(ctx)
-    if found is None:
-        return
-    current, _ = found
-    want = torrents.store(ctx.bare) if torrents.enabled(ctx.bare) else None
-    stale = [f"mp{current[path][0]}" for path in sorted(current) if want is None or path != want["path"]]
-    if stale:
-        stop_torrents(ctx)
-        host_out(ctx, "tofu", f"pct set {torrents_vmid(ctx)} --delete {','.join(stale)}")
-        ctx.say("tofu: took the downloads folder off the download client's guest")
-
-
-def attach_torrents(ctx: Context) -> None:
-    """The downloads folder of the kept disk, made if it is missing, as the
-    one bind mount point of the download client's guest, read-write."""
-    want = torrents.store(ctx.bare) if torrents.enabled(ctx.bare) else None
-    if want is None:
-        return
-    vmid = torrents_vmid(ctx)
-    found = torrents_mount_points(ctx)
-    if found is None:
-        raise ApplyError("tofu", f"container {vmid} is not NullBill's download client")
-    current, used = found
-    # On the kept disk itself, never under an empty mount point: the host
-    # script leaves that immutable while the disk is away.
-    made = f"findmnt -rno TARGET --mountpoint {shlex.quote(want['mount'])} >/dev/null && mkdir -p {shlex.quote(want['path'])}"
-    rc, _, err = ctx.reach.host(made)
-    if rc != 0:
-        raise ApplyError(
-            "tofu", f"could not make {want['path']} on the kept disk {want['share']}: {(err.strip() or 'it is not mounted')[:200]}"
-        )
-    line = torrents.mount_point(want)
-    index, value = current.get(want["path"], (None, ""))
-    if index is None:
-        index = min(i for i in range(256) if i not in used)
-    if not value or _mp_fields(value) != _mp_fields(line):
-        if not ctx.torrents_stopped and torrents_running(ctx):
-            shut_down(ctx, "tofu", torrents.QBITTORRENT, vmid, timeout=120)
-        ctx.torrents_stopped = True
-        host_out(ctx, "tofu", f"pct set {vmid} --mp{index} {shlex.quote(line)}")
-        ctx.say(f"tofu: gave the download client the folder {want['folder']} of the kept disk {want['share']}")
-    # A disk mounted on the host after the guest started shows up in it only
-    # once the guest starts again.
-    if not ctx.torrents_stopped and not ctx.legacy_mounted:
-        return
-    see_changes(ctx, "tofu", torrents.QBITTORRENT, 120, wake=False)
-    ctx.torrents_stopped = False
-
-
-def mount_point(m: dict) -> str:
-    ro = "1" if m["mode"] == "ro" else "0"
-    # backup=0 says so in the config; PVE never backs up a bind mount anyway.
-    return f"{m['mount']},mp={legacy.SHARE_ROOT}/{m['name']},backup=0,ro={ro}"
-
-
-def _mp_fields(value: str) -> tuple[str, str, str]:
-    """What matters in a mount point line, however PVE orders it: the host
-    path, the path in the guest and read-only."""
-    head, *rest = value.split(",")
-    opts = dict(item.split("=", 1) for item in rest if "=" in item)
-    return head, opts.get("mp", ""), opts.get("ro", "0")
-
-
-MountPoints = dict[str, tuple[int, str]]
-
-
-def files_mount_points(ctx: Context) -> tuple[MountPoints, set[int], MountPoints] | None:
-    """The files guest's kept-disk bind mount points (host path -> index,
-    value), every mpN index in use, and its volume mount points (volume ->
-    index, value); None while no files guest of NullBill's exists (a
-    container of the owner's own may hold the VMID)."""
-    vmid = files_vmid(ctx)
-    rc, config, _ = ctx.reach.host(f"pct config {vmid}")
-    if rc != 0 or "hostname: files" not in config.splitlines():
-        return None
-    current, volumes = {}, {}
-    used = set()
-    for line in config.splitlines():
-        key, _, value = line.partition(": ")
-        if key.startswith("mp") and key[2:].isdigit():
-            used.add(int(key[2:]))
-            head = value.split(",", 1)[0]
-            if value.startswith(legacy.LEGACY_ROOT + "/"):
-                current[head] = (int(key[2:]), value)
-            elif not head.startswith("/"):
-                volumes[head] = (int(key[2:]), value)
-    return current, used, volumes
-
-
-def detach_stale(ctx: Context) -> None:
-    """Before the host unmounts anything or OpenTofu removes the guest: take
-    off each mount point the plan no longer shares."""
-    found = files_mount_points(ctx)
-    if found is None:
-        return
-    current, _, _ = found
-    keep = {m["mount"] for m in legacy.shares(ctx.bare)} if FILES in ctx.bare["guests"] else set()
-    stale = [f"mp{current[path][0]}" for path in sorted(set(current) - keep)]
-    if stale:
-        stop_files(ctx)
-        host_out(ctx, "tofu", f"pct set {files_vmid(ctx)} --delete {','.join(stale)}")
-        ctx.say(f"tofu: took {len(stale)} kept disk(s) off the files guest")
-
-
-def attach_shares(ctx: Context) -> None:
-    """Each shared mount as a bind mount point of the files guest, set as
-    root (PVE refuses bind mounts to API tokens), keeping each mpN index."""
-    if FILES not in ctx.bare["guests"]:
-        return
-    vmid = files_vmid(ctx)
-    found = files_mount_points(ctx)
-    if found is None:
-        raise ApplyError("tofu", f"container {vmid} is not NullBill's files guest")
-    current, used, volumes = found
-    want = legacy.shares(ctx.bare)
-    sets = []
-    for m in want:
-        if m["mount"] in current:
-            index, value = current[m["mount"]]
-        else:
-            index = min(i for i in range(256) if i not in used)
-            used.add(index)
-            value = ""
-        line = mount_point(m)
-        if not value or _mp_fields(value) != _mp_fields(line):
-            sets.append(f"--mp{index} {shlex.quote(line)}")
-    # Copies of converted kept disks: volumes the files guest owns, backed
-    # up with it. apply never takes one off; that is the owner's call. Found
-    # by their path in the guest: a copy the owner moved in PVE is a new
-    # volume at the same path, and stays. A copy apply moved (move_copies)
-    # takes its new volume here.
-    at = volume_paths(volumes)
-    olds = moved_volumes(ctx) if copy_records(ctx) else set()
-    for name, record in sorted(copy_records(ctx).items()):
-        path = f"{legacy.SHARE_ROOT}/{name}"
-        current = at.get(path)
-        volume = record["volume"] if current is None or current in olds else current
-        line = f"{volume},mp={path},backup=1"
-        index, value = volumes.get(current, (None, "")) if current else (None, "")
-        if index is None:
-            index = min(i for i in range(256) if i not in used)
-        used.add(index)
-        if not value or _mp_fields(value) != _mp_fields(line) or "backup=1" not in value.split(","):
-            sets.append(f"--mp{index} {shlex.quote(line)}")
-    if sets:
-        stop_files(ctx)
-        host_out(ctx, "tofu", f"pct set {vmid} {' '.join(sets)}")
-        ctx.say(f"tofu: gave the files guest {len(sets)} mount point(s) for kept disks and their copies")
-    free_moved(ctx)
-    if not ctx.files_stopped and not ctx.legacy_mounted:
-        return
-    # A disk mounted on the host after the guest started shows up in it
-    # only once the guest starts again.
-    see_changes(ctx, "tofu", FILES, 60, wake=False)
-    ctx.files_stopped = False

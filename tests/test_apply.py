@@ -2656,7 +2656,7 @@ def test_a_mount_refused_after_the_share_stopped_starts_it_again(ctx, monkeypatc
     with pytest.raises(ApplyError, match="Windows did not shut it down fully"):
         apply.stage_tofu(c)
     assert c.reach.files_ct["status"] == "running"
-    assert [line for line in c.log if "started guest 2023 again after the refused mount" in line]
+    assert [line for line in c.log if "started the files guest again" in line]
 
 
 def test_dropping_a_kept_disk_detaches_it_then_unmounts_it_and_wipes_nothing(ctx, monkeypatch):
@@ -2894,7 +2894,7 @@ def test_every_guest_that_mounts_the_disk_is_stopped_while_it_is_copied(ctx, fac
     seen = users_of_the_disk(c)
     apply.copy_disks(c)
     assert seen == [("stopped", "stopped", "stopped")]
-    assert c.media_stopped and c.torrents_stopped
+    assert c.disks_change == c.shut_down == {"files", "jellyfin", "qbittorrent"}
 
 
 def test_a_copy_that_fails_starts_again_what_it_stopped(ctx, facts, monkeypatch):
@@ -2904,9 +2904,43 @@ def test_a_copy_that_fails_starts_again_what_it_stopped(ctx, facts, monkeypatch)
     seen = users_of_the_disk(c)
     c.reach.copy_fails = True
     with pytest.raises(ApplyError, match="copying data failed"):
-        apply.copy_disks(c)
+        apply.stage_tofu(c)
     assert seen == [("stopped", "stopped", "stopped")]
     assert (c.reach.files_ct["status"], c.reach.media_ct["status"], c.reach.torrents_ct["status"]) == ("running",) * 3
+
+
+def test_a_run_that_fails_after_the_disks_leaves_the_shares_up(ctx, monkeypatch):
+    """OpenTofu refuses: the guests stopped to unmount a disk run again."""
+    monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
+    c = ctx("large", config=legacy_config())
+    apply.stage_tofu(c)
+    replan(c, legacy_config(mode="rw"))
+
+    def refuses(*args, **kwargs):
+        assert c.reach.files_ct["status"] == "stopped"
+        raise ApplyError("tofu", "no")
+
+    monkeypatch.setattr(apply.guests, "run_tofu", refuses)
+    with pytest.raises(ApplyError, match="no"):
+        apply.stage_tofu(c)
+    assert c.reach.files_ct["status"] == "running"
+
+
+def test_guests_stay_off_while_a_copy_reads_their_files(ctx, facts, monkeypatch):
+    """The page's Stop this run, or a copy slower than its deadline, ends
+    apply and not the copy, whose files must not change under it."""
+    monkeypatch.setenv("TF_VAR_windows_iso", "local:iso/windows.iso")
+    c = converting(facts, ctx)
+    users_of_the_disk(c)
+
+    def stopped(seconds):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(apply.core, "sleep", stopped)
+    with pytest.raises(SystemExit):
+        apply.stage_tofu(c)
+    assert (c.reach.files_ct["status"], c.reach.media_ct["status"], c.reach.torrents_ct["status"]) == ("stopped",) * 3
+    assert any("stay off until it is copied" in line for line in c.log)
 
 
 def test_a_copy_still_running_is_waited_for_not_started_twice(ctx, facts, monkeypatch):

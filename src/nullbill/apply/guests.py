@@ -10,15 +10,14 @@ from nullbill import sizes as sizing
 from nullbill.apply.core import ApplyError, Context, guest_out, host_files, host_out, in_guest
 from nullbill.apply.kept import (
     STORAGE_DISK,
-    attach_media,
-    attach_shares,
-    attach_torrents,
+    attach,
     converted,
     copy_disks,
     keep_files,
     kept_disks,
     legacy_disks,
     move_copies,
+    resume_guests,
 )
 from nullbill.apply.provision import PBS, ever_built, forget_remade_vms, run_tofu, windows_iso
 from nullbill.flows import mac
@@ -193,8 +192,21 @@ def stage_tofu(ctx: Context) -> None:
     (work / "main.tf.json").write_text(unprotected(ctx, ctx.files["tofu/main.tf.json"]))
     (work / LOCK_FILE).write_text(ctx.files[f"tofu/{LOCK_FILE}"])
     windows_iso(ctx, "tofu", say=True)
-    ctx.legacy_mounted = ctx.files_stopped = ctx.torrents_stopped = False
-    ctx.kept_before = kept_disks(ctx)
+    ctx.legacy_mounted, ctx.copying, ctx.kept_before = False, None, kept_disks(ctx)
+    ctx.disks_change.clear()
+    try:
+        make_guests(ctx)
+    except (ApplyError, SystemExit):  # SystemExit: the page's Stop this run
+        resume_guests(ctx)
+        raise
+    # The host reaches the zones through the router, not its LAN gateway.
+    host_files(ctx, "tofu", "/etc/systemd/system", {ROUTES_UNIT: routes_unit(ctx)})
+    host_out(ctx, "tofu", f"systemctl daemon-reload && systemctl enable -q {ROUTES_UNIT} && systemctl restart {ROUTES_UNIT}")
+    mgmt_leg(ctx)
+
+
+def make_guests(ctx: Context) -> None:
+    """Disks first, then the guests, then what only root may give a guest."""
     copy_disks(ctx)
     legacy_disks(ctx)
     backup_disk(ctx)
@@ -207,14 +219,8 @@ def stage_tofu(ctx: Context) -> None:
         forget_remade_vms(ctx)
     grow_disks(ctx)
     move_copies(ctx)
-    attach_shares(ctx)
-    attach_media(ctx)
-    attach_torrents(ctx)
+    attach(ctx)
     give_usb(ctx)
-    # The host reaches the zones through the router, not its LAN gateway.
-    host_files(ctx, "tofu", "/etc/systemd/system", {ROUTES_UNIT: routes_unit(ctx)})
-    host_out(ctx, "tofu", f"systemctl daemon-reload && systemctl enable -q {ROUTES_UNIT} && systemctl restart {ROUTES_UNIT}")
-    mgmt_leg(ctx)
 
 
 def unprotected(ctx: Context, text: str) -> str:
