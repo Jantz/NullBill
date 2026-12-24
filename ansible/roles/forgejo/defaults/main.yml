@@ -2,8 +2,8 @@
 # taken from a download whose detached signature verified against Forgejo's
 # release key EB114F5E6C0DC2BCDD183550A4B61A2DC5923710. The newest stable
 # release, moved daily (docs/adr/0022-latest-stable.md).
-forgejo_version: 17.0.4
-forgejo_sha256: 729c637657b305cc8ad60feadeef1f9774cfee07399a6c3299558033d1e7249e
+forgejo_version: 17.0.5
+forgejo_sha256: 01d198eadd0f992aea4c8de3a4719f2639e3475f2252d691f506663e490c865d
 forgejo_url: "https://codeberg.org/forgejo/forgejo/releases/download/v{{ forgejo_version }}/forgejo-{{ forgejo_version }}-linux-amd64"
 
 # The name people and runners use. nginx serves HTTPS on 443; Forgejo's own
