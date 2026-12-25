@@ -4,8 +4,8 @@
 # unless it is still this commit. It builds against Debian's Qt, libtorrent,
 # Boost and OpenSSL, whose security updates arrive with the guest's own.
 qbittorrent_repo: https://github.com/qbittorrent/qBittorrent.git
-qbittorrent_version: 5.3.1
-qbittorrent_commit: f3cfbccd42dc07e7aa174b525f6d6dfd2d0595a0
+qbittorrent_version: 5.3.2
+qbittorrent_commit: 63f379494f2a95a49a977b235e5f48f06e883877
 # One compiler at a time: two need more memory than apply lends the guest.
 qbittorrent_build_jobs: 1
 # uid and gid 1000, which own the kept disks' files in an unprivileged
