@@ -810,8 +810,8 @@ images:
     sha512: 4c0c27ca6ceab5ef0b84db57825a00f26157ef1854bafe97297813e1cbe8ecb8cc9c453cab6b3b0efe1ba193a50c47ece1e41d950e411b8730b835b71e9e754b
   # From https://cloud.debian.org/images/cloud/trixie/20261026-2643/SHA512SUMS
   debian-cloud:
-    url: https://cloud.debian.org/images/cloud/trixie/20261217-2695/debian-13-genericcloud-amd64-20261217-2695.qcow2
-    sha512: 95353a3ba8480eb3560ccbb6cff82738d9d0fb066cc30fff9ce8d6978468f8cb82d5b935b8f150d3f481f33dba62be6b2236e7a79111e33569762269867a2e42
+    url: https://cloud.debian.org/images/cloud/trixie/20261231-2709/debian-13-genericcloud-amd64-20261231-2709.qcow2
+    sha512: 4ed4ca0324d7467c10414767eb175df9f72e8e848c3d5fcc708de1809980fadbda640d108b25124ec2b575391229f24392d95e6ee3c7f4039f7c42dbf70ab4cd
 
   # The desktop's Fedora (docs/adr/0023-desktop.md): Fedora's Generic cloud
   # image of its newest release, with the SHA-256 the release's CHECKSUM
